@@ -376,3 +376,11 @@ Opus found one blocker in the layout: independently rounded exit parameters can 
 The fixed repro and deterministic 24,000-movement sweep near all four corners, with destination origins zero, positive and negative, now assert containment for every arrival. Coordinator also separated duplicate-key validation from overlap checks to honor documented error precedence, corrected rectangle validation-order documentation and described corner ties as comparisons of rounded floating-point parameters. Infinity from axis division is documented without claiming boundary-difference overflow for contained starts.
 
 Corrected layout passes fifty tests on Windows and Linux. Workspace formatting and strict all-target host clippy pass, as does Windows-to-Apple Silicon cross-clippy. The independent review's blocker is resolved and covered; acceptance is for the standalone pure geometry component only. Standard rebuild scripts now include layout. Native inventory, mixed-DPI adapters, physical handoff and performance remain unfinished. Gate and press ledger remain unaccepted pending independent review. No native capture/sharing was activated.
+
+## Review and measurement lanes resumed, 2026-11-17
+
+After refreshing orchestration capabilities, coordinator successfully started a new independent Opus review of the session gate and press ledger together. The earlier cancelled requests delivered no verdict and are not acceptance evidence. Review explicitly covers the updated identity allocator, reopen-before-join race, separate atomic state/count proof and callback disposition API misuse. Neither component is accepted yet.
+
+GLM has a separate scoped assignment to add opt-in host-local batch microbenchmarks for the accepted keymap and layout components. That work must receive coordinator-owned Opus review before acceptance. It will not measure native latency or certify allocation behavior without instrumentation. Native integration remains pending review, and no capture, sharing or screenshot inspection was activated.
+
+The ADR index now includes rebuild records 0003 through 0009 and distinguishes accepted standalone components from proposed/reviewing work. Identity storage remains cancelled. Layout and keymap ADR headers now point to their acceptance commits.

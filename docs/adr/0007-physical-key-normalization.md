@@ -1,6 +1,7 @@
 # Explicit HID key normalization before native input
 
-Status: coordinator implementation direction, 2026-11-17. The existing user
+Status: Accepted standalone component after Opus review and corrections in
+5acf8ab, 2026-11-17. The existing user
 authorization for the ground-up rebuild covers this pure mapping increment.
 It does not authorize automatically running a global input hook or probe.
 

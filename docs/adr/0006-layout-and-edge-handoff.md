@@ -1,6 +1,7 @@
 # Display layout and explicit edge handoff
 
-Status: replacement implementation direction, 2026-11-17. This component does
+Status: Accepted standalone component after Opus review and corner-containment
+correction in 7876331, 2026-11-17. This component does
 not start capture, establish peer trust or authorize input suppression.
 
 ## Geometry contract
