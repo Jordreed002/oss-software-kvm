@@ -162,6 +162,28 @@ fn concurrent_open_has_one_winner() {
 }
 
 #[test]
+fn concurrent_gate_construction_never_reuses_instance_identity() {
+    let start = Barrier::new(16);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    Gate::new().unwrap().open().unwrap()
+                })
+            })
+            .collect();
+        let epochs: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        for (index, epoch) in epochs.iter().enumerate() {
+            assert!(epochs[index + 1..].iter().all(|other| other != epoch));
+        }
+    });
+}
+
+#[test]
 fn competing_acquire_close_and_reopen_leave_no_live_old_guard() {
     let gate = Gate::new().unwrap();
     for _ in 0..200 {
@@ -195,4 +217,51 @@ fn opaque_debug_does_not_reveal_epoch_identity() {
     assert_eq!(format!("{epoch:?}"), "Epoch([REDACTED])");
     assert_eq!(format!("{work:?}"), "Reservation([REDACTED])");
     assert_eq!(format!("{gate:?}"), "Snapshot { mode: Open, in_flight: 1 }");
+}
+
+#[test]
+fn reopen_racing_old_acquisitions_never_overlaps_a_successful_old_guard() {
+    let gate = Gate::new().unwrap();
+    for _ in 0..200 {
+        let old = gate.open().unwrap();
+        let start = Barrier::new(5);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        gate.reserve(old)
+                    })
+                })
+                .collect();
+            start.wait();
+            gate.close(old).unwrap();
+            // Do not join before reopening: a worker can still be between
+            // its first state read, count CAS and second state read.
+            let reopened = gate.open();
+            let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            if let Ok(next) = reopened {
+                // Successful old guards are retained in results, not dropped
+                // by workers, so none may coexist with a successful reopen.
+                assert!(results.iter().all(Result::is_err));
+                assert!(!gate.is_drained(old));
+                assert!(gate.is_current(next));
+                gate.close(next).unwrap();
+                assert!(gate.is_drained(next));
+            } else {
+                assert_eq!(reopened, Err(Rejected::ReservationsActive));
+            }
+            for result in &results {
+                match result {
+                    Ok(guard) => assert!(!guard.is_current()),
+                    Err(error) => assert!(matches!(
+                        error,
+                        Rejected::Contended | Rejected::NotOpen | Rejected::StaleEpoch
+                    )),
+                }
+            }
+            drop(results);
+        });
+        assert_eq!(gate.snapshot().in_flight, 0);
+    }
 }

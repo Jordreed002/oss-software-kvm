@@ -20,10 +20,17 @@ const MAX_RESERVATIONS: u64 = u32::MAX as u64;
 static LAST_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 fn allocate_instance(counter: &AtomicU64) -> Result<u64, Rejected> {
-    counter
-        .fetch_update(SeqCst, SeqCst, |last| last.checked_add(1))
-        .map(|last| last + 1)
-        .map_err(|_| Rejected::InstanceExhausted)
+    // Construction only, never the reservation path. Use the original CAS
+    // primitives to support the workspace MSRV and newer Rust toolchains
+    // where fetch_update is deprecated in favor of a newer API.
+    let mut last = counter.load(SeqCst);
+    loop {
+        let next = last.checked_add(1).ok_or(Rejected::InstanceExhausted)?;
+        match counter.compare_exchange_weak(last, next, SeqCst, SeqCst) {
+            Ok(_) => return Ok(next),
+            Err(observed) => last = observed,
+        }
+    }
 }
 
 /// Closed categories contain no event, account or opaque identity data.
