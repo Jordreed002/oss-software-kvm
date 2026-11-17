@@ -93,6 +93,8 @@ pub mod worker_core;
 
 #[cfg(test)]
 mod sim;
+#[cfg(test)]
+mod two_ended_tests;
 
 pub use chord::RawChord;
 // Curated re-exports of the accepted component types this crate's adapters

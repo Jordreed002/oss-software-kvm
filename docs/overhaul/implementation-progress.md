@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Two-ended keyboard software ordering accepted, 2026-11-17
+
+Sol delivered seven synthetic source/receiver tests with a cfg(test) module registration only. Independent Sol review found no blockers. The harness distinguishes successful bounded source writes from receiver insertion and cleanup, uses separate gates and receiver-held state, rejects stale fixture identities and sequences, and proves a blocked fake receiver effect fences drain. Root added peer/link mismatch checks to terminal acknowledgement tests. No production function, public API, dependency or existing test changed.
+
+The full Windows rebuild passed. The first full WSL run found a test setup atomic method deprecated by its newer Rust toolchain; root replaced it with a checked setup-only mutex counter. The full WSL script then exited zero. After the final acknowledgement checks, the route's 78 unit tests, 10 allocation tests and one doctest pass on WSL, the seven focused cases pass on Windows, strict host clippy passes on both, and Apple cross-clippy and formatting pass. Source guard lifetime inside send is also reviewed by inspection; the channel interior is not instrumented.
+
+ADR0022 slice 1 is accepted as software ordering with fixture identities and fake effects. Authenticated negotiation, production transport fault propagation, endpoint controls and native evidence remain unfinished. The native observation probe is a separate active source-only implementation lane.
+
 ## Read-only blocked-store diagnostics accepted, 2026-11-17
 
 Independent Sol review found no blockers at fe82f63. Root closed its two minor coverage gaps: malformed future-version headers now have direct rejection checks and the content-Indeterminate fixture is compared with the complete expected R2 encoding. Focused Windows and native WSL suites, strict clippy, formatting, doctests and the process-kill loop pass after those test additions. The full Windows script also passed with the new keyboard harness. The full WSL script reached a separate deprecated-atomic lint in that harness, recorded for correction rather than misreported as a full pass.

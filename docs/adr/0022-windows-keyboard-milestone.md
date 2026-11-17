@@ -50,6 +50,24 @@ Current authorization covers this design and software work within accepted scope
 
 ## Consequences and acceptance
 
+### Synthetic slice 1 acceptance, 2026-11-17
+
+Independent Sol review found no blockers in the seven in-crate two-ended tests. Root added
+peer/link mismatch checks for terminal acknowledgements and replaced a setup-only deprecated
+atomic operation with a checked mutex counter compatible with the minimum toolchain. No
+production API, loopback behavior, dependency or existing test changed.
+
+The rig demonstrates source/receiver reservation separation, receiver-held ownership, stale
+binding and sequence refusal, late-ack refusal, failure after sender success and receiver drain
+fencing a blocked fake effect. Source reservation lifetime through the write is established by
+code inspection and assertions around the send, rather than an instrumented channel interior.
+The fixture acknowledgements and peer identities are test data, not authentication evidence.
+
+Full Windows and native WSL rebuild scripts pass after the compatibility correction. Focused
+checks after acknowledgement-test strengthening also pass as recorded in implementation
+progress. This accepts only slice 1 software ordering. The remainder of this milestone stays
+Proposed, including trust selection, production transport, native endpoints and physical tests.
+
 | Check | Software | Separately authorized two-machine test |
 | --- | --- | --- |
 | Start, ordering, held keys | Wrong pin, role, generation and sequence refuse. Full/stalled queues fault. Stale acknowledgments cannot activate or settle. Verify press, repeat and up with pre-Start and mid-Stop holds. | Both directions, 1,000 supported transitions each in an unelevated test app with no loss, duplicates or local leaks. Test held modifiers, AltGr, unsupported keys and a receiver-local key collision. Use the receiver keyboard after Stop. |
