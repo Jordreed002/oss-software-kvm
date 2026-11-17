@@ -427,9 +427,9 @@ mod tests {
 
     #[test]
     fn numlock_pause_and_f12_split_the_0x45_and_0x58_bytes() {
-        // Windows reports NumLock only with the E0 prefix (the plain PS/2
-        // NumLock byte 0x45 never appears from the hook), so plain 0x45 is
-        // deliberately unmapped and fails closed. F12's usage is 0x45 but
+        // The hook can report Pause as plain 0x45 with virtual key 0x13.
+        // The adapter must infer E1; missing inference must fail closed
+        // rather than becoming NumLock. F12's usage is 0x45 but
         // its Set-1 byte is 0x58 — the two must not be conflated.
         assert_eq!(hid_from_windows(WinScan::Plain(0x45)), None);
         assert_eq!(hid_from_windows(WinScan::E0(0x45)), Some(key(NUM_LOCK)));
@@ -553,6 +553,10 @@ mod tests {
 
     #[test]
     fn printscreen_fake_shift_and_consumer_media_scans_are_unsupported() {
+        // Modifier-dependent encodings remain unsupported, without guessing
+        // an ordinary PrintScreen/Pause identity. Hardware is unvalidated.
+        assert_eq!(hid_from_windows(WinScan::Plain(0x54)), None);
+        assert_eq!(hid_from_windows(WinScan::E0(0x46)), None);
         // E0 0x2A is the fake Shift Windows emits around PrintScreen (the
         // vk 0xFF records the adapter filters); it must have no mapping of
         // its own. The remaining bytes are the legacy consumer/media and

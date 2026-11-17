@@ -340,3 +340,9 @@ The session-gate draft and its lockfile node are separate pending work. No captu
 Coordinator inspected the session-gate draft, corrected one test lint, and added a two-reservation regression. Dropping one guard after close must leave drain false and reopening rejected until the second guard drops. Windows now passes ten tests, focused formatting and strict all-target clippy; strict Apple Silicon cross-clippy passes. No native execution or timing claim follows.
 
 An independent Opus session-gate review request returned "user cancelled". That assignment did not start and has not been retried. Session-gate implementation is retained as an unaccepted draft, with review of the separate atomic state/count interleavings required before integration. The keymap Opus review and GLM layout completion remain separate assignments. Committing these draft sources preserves work and does not mark either component accepted.
+
+## Pure keymap accepted after Opus review, 2026-11-17
+
+Opus independently accepted the mapping implementation subject to three small documentation/test corrections. Coordinator completed them and documented the legacy comparison in reuse-register.md. Alt+PrintScreen/SysRq and Ctrl+Pause/Break special scans explicitly return None in tests. Plain 0x45 remains unmapped so missing E1 inference for Pause fails closed. Unsupported system and extended-keypad usages, including keypad parentheses, are documented along with the non-US 0x32 reverse ambiguity.
+
+Windows 32 unit tests and two doctests, workspace formatting and strict Windows/Apple Silicon cross-clippy passed on the corrected source. The standard rebuild scripts now include kvm-keymap. Acceptance is limited to the pure mapping and physical-side modifier component. Native behavior, functional modifier-role remapping, Mac tables and physical validation remain unfinished. Session gate remains unaccepted and layout completion remains in progress.

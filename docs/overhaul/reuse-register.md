@@ -17,3 +17,11 @@ For every accepted component add source revision, exact retained files/symbols, 
 ## Initial baseline check
 
 Coordinator ran `cargo test -p kvm-router -p kvm-topology -p kvm-input -p kvm-security --lib` on Windows on 2026-11-17. All four library suites passed. This establishes a limited legacy regression reference; it does not cover the full workspace or native input stacks. No new capture engine was activated.
+
+## Accepted Set-1 table adaptation, 2026-11-17
+
+Only table values are adapted into kvm-keymap, under the repository's MIT OR Apache-2.0 licence. Sources are scan_code in crates/kvm-windows/src/mapping.rs at 5c343d2, blob 2cb1f43dd4f4960985e7937ef809356548b4f53b, and key_from_scan_code plus translate_low_level_keyboard in crates/kvm-windows/src/capture.rs at 173682b, blob 93d91ce0961157150282ca5d31b7b4e216d9ea79. The enum at crates/kvm-input/src/key.rs, 2afc958, blob 8d4967a057c6395f40b047ca1528cd18d86ee1dc, is only a coverage checklist.
+
+Coordinator-owned Opus review independently compared all 129 legacy capture rows. All 121 shared injectable scan identities agree with their HID usage; seven media rows and Power are deliberately omitted. Pause remains capture-only in the new crate, with explicit E1 inference required before lookup. No legacy crate dependency is introduced. Automated round-trip and exhaustive usage/scan sweeps cover the new tables; the legacy differential comparison is reviewer evidence, not an automated regression test.
+
+The coordinator addressed all three review conditions: explicit rejection tests for plain 0x54 and E0 0x46, corrected Pause/plain-0x45 adapter guidance, and documented unsupported system/extended-keypad ranges. The non-US usage 0x32 ambiguity with 0x31 is also documented. Windows 32 unit tests and two doctests, workspace formatting, and strict host/Apple cross-clippy pass after corrections. No benchmark or native input behavior is certified. Acceptance is for the standalone pure keymap only.

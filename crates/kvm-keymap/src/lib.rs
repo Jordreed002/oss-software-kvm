@@ -66,7 +66,8 @@
 //!   four arrows) — E0-prefixed, never conflated with the keypad keys that
 //!   share their Set-1 byte.
 //! * Keypad 0x53–0x63: `NumLock` (E0 0x45 — plain 0x45 is deliberately
-//!   unmapped, because Windows reports `NumLock` only with the E0 prefix),
+//!   unmapped so Pause fails closed if its virtual-key-based E1 inference
+//!   is missing),
 //!   divide, multiply, subtract, add, keypad enter, `0`–`9`, decimal point.
 //! * Application/ContextMenu (0x65).
 //! * International/JIS: 0x87 Ro, 0x88 Kana, 0x89 Yen, 0x8A Convert
@@ -92,7 +93,15 @@
 //!   Copy/Paste/Find (0x74–0x7E), volume mute/down/up (0x7F–0x81), locking
 //!   Caps/Num/Scroll (0x82–0x84), keypad comma (0x85), International6–9
 //!   (0x8C–0x8F), LANG1–5 (0x90–0x94), and every other reserved slot up to
-//!   0xE7's neighbours.
+//!   0xE7's neighbours. Also unsupported are `SysReq` through `ExSel`
+//!   (0x9A through 0xA4) and extended keypad usages (0xB0 through 0xDD),
+//!   including keypad left/right parentheses (0xB6/0xB7).
+//! * Non-US `#` (0x32) shares Set-1 0x2B with usage 0x31. It is rejected
+//!   to keep reverse lookup unambiguous. A future Mac adapter needs an
+//!   explicit policy for this identity.
+//! * Modifier-dependent special encodings: Alt+`PrintScreen` / `SysRq`
+//!   (plain 0x54) and Ctrl+Pause / Break (E0 0x46) return `None`.
+//!   These outcomes need separate physical hardware validation.
 //! * Consumer page (0x0C) media keys: they have no page-0x07 identity and
 //!   are never overloaded onto a high bit. The legacy E0 translations for
 //!   play/pause (E0 0x22), stop (E0 0x24), next track (E0 0x19), previous
@@ -139,7 +148,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod hid;
-pub mod modifier;
+pub(crate) mod modifier;
 pub(crate) mod windows;
 
 pub use hid::HidKey;
