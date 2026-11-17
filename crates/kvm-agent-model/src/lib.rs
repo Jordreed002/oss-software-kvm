@@ -4,17 +4,29 @@
 //! no I/O, capture, injection or resource cleanup.
 
 /// Operation identity, bound to an owner-supplied agent instance epoch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Ticket {
     instance: u128,
     generation: u64,
 }
 
 /// Unique cleanup attempt within a preparation/session generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct DrainTicket {
     ticket: Ticket,
     attempt: u64,
+}
+
+impl core::fmt::Debug for Ticket {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("Ticket([REDACTED])")
+    }
+}
+
+impl core::fmt::Debug for DrainTicket {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("DrainTicket([REDACTED])")
+    }
 }
 
 /// A precondition verified by the authoritative owner.
@@ -99,7 +111,7 @@ enum State {
 /// cancelled preparation complete. A successful drain additionally means that
 /// no resource acquisition for that generation can occur later. A stale result
 /// cannot substitute for cancellation/fencing of the underlying native work.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Lifecycle {
     instance: u128,
     next_generation: u64,
@@ -107,6 +119,12 @@ pub struct Lifecycle {
     state: State,
     latched: bool,
     cleanup_failed: bool,
+}
+
+impl core::fmt::Debug for Lifecycle {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("Lifecycle([REDACTED])")
+    }
 }
 
 impl Lifecycle {
@@ -551,5 +569,30 @@ mod tests {
         let cleanup = drain(model.prepared(ticket, false, READY).unwrap());
         assert!(!model.waiting_for_preparation());
         model.drained(cleanup, true).unwrap();
+    }
+
+    #[test]
+    fn debug_redacts_owner_generation_and_cleanup_attempt() {
+        let mut model = Lifecycle::new(u128::MAX);
+        assert_eq!(format!("{model:?}"), "Lifecycle([REDACTED])");
+        let ticket = start(&mut model);
+        assert_eq!(format!("{ticket:?}"), "Ticket([REDACTED])");
+        assert_eq!(format!("{model:?}"), "Lifecycle([REDACTED])");
+        assert_eq!(
+            format!("{:?}", Effect::Prepare(ticket)),
+            "Prepare(Ticket([REDACTED]))"
+        );
+        model.prepared(ticket, true, READY).unwrap();
+        assert_eq!(format!("{model:?}"), "Lifecycle([REDACTED])");
+        let cleanup = drain(model.pause());
+        assert_eq!(format!("{cleanup:?}"), "DrainTicket([REDACTED])");
+        assert_eq!(
+            format!("{:?}", Effect::Drain(cleanup)),
+            "Drain(DrainTicket([REDACTED]))"
+        );
+        model.drained(cleanup, false).unwrap();
+        let retry = drain(model.retry_cleanup().unwrap());
+        assert_eq!(format!("{retry:?}"), "DrainTicket([REDACTED])");
+        assert_eq!(format!("{model:?}"), "Lifecycle([REDACTED])");
     }
 }

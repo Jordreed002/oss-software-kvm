@@ -413,7 +413,7 @@ acceptance.
   under a latch, and it would stop the latch reason from masking `CleanupIncomplete`.
 - [ ] **K2:** Decide ADR 0011 D3 (rebaseline) and whether observation loss in the
   product should pause rather than latch (the plan treats lock and sleep as pause).
-- [ ] **K3:** Consider redacted `Debug` for `Ticket`, `DrainTicket` and `Lifecycle` in
+- [x] **K3:** Coordinator added redacted `Debug` for `Ticket`, `DrainTicket` and `Lifecycle` in
   `kvm-agent-model` (M11).
 - [ ] **K4:** In 0011b, decide hook-thread lifetime against per-ticket sessions:
   ledger carry-over (`into_core`/`new_with_ledger`) versus fresh hooks, and warm

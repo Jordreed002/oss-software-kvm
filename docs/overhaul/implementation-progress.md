@@ -14,13 +14,15 @@ Windows `scripts/check-rebuild.ps1 -MacOS -WindowsInjection` and WSL Linux `scri
 
 Native 0011b remains blocked on the decisions and physical evidence in ADR0011. No hook, application GUI, screenshot capture or native input was run. The full rebuild remains incomplete. The separate publication timing experiment has now received limited acceptance as recorded below; it closes no native readiness gate.
 
-## Publication benchmark review accepted within scope, 2026-11-17
-
 ## Software lifecycle/session coordination contract, 2026-11-17
 
 Opus wrote ADR0013 against the actual accepted Lifecycle and KeyboardSession APIs. Coordinator review approved it as an implementation contract after correcting cross-coordinator engine identity allocation, sealing the factory against externally supplied real sinks under a simulation label, preserving absent-session teardown evidence, and correcting the pre-opened gate test outcome. Observation loss also latches when no session exists. Invariant failure revokes admission but preserves drain fences rather than immediately tearing down an active session.
 
 The new kvm-keyboard-coordinator will depend only on the lifecycle model and keyboard-route crate, with a test-only simulated factory. No running crate will depend on it. Staged preparation, cancellation fencing, private completion checks, retired-session handling and fake-driven cleanup are the implementation scope. The agent remains read-only with unknown authority and unsupported mutations. ADR0013 stays Proposed until implementation and independent review pass. Native integration, recovery policy and truthful per-close cleanup reporting remain separate follow-ups.
+
+GLM now owns the new crate implementation. A separate Opus design task addresses durable per-close cleanup evidence, ADR0013 K1; it changes no accepted code or coordinator contract. Coordinator closed the small K3 disclosure finding by replacing derived Debug for Ticket, DrainTicket and Lifecycle with fixed redacted output. Effect Debug also inherits ticket redaction. No lifecycle decisions or identities changed.
+
+The redaction correction passes 15 lifecycle and 14 unchanged agent tests on both Windows and native WSL Linux, strict all-target model clippy on each host and Apple Silicon cross-clippy. Exact output assertions cover ticket, drain ticket, nested effects and lifecycle states. These checks activate no keyboard session or native input.
 
 ## Publication benchmark review evidence, 2026-11-17
 
