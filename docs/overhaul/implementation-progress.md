@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Read-only blocked-store diagnostics delivered under review, 2026-11-17
+
+Sol delivered ADR0021 Stage A in the two store crates only. Assessment calls existing recovery before classifying blocked observations; adapter inspection checks metadata and performs bounded reads without changing cached state or the content grant. New pure, prefix, mutation and crash-model tests cover the expected modeled rename-rollback branches. There is no repair operation, coordinator integration, manifest change or new dependency.
+
+Root independently ran focused tests and strict clippy on Windows and native WSL Linux, plus focused formatting and Apple Silicon cross-clippy. Both hosts pass 34 pure-store tests, adapter tests, the existing process-kill loop and doctests. WSL also executes the Unix symlink case. The workspace-wide run is deferred while the separate two-ended keyboard harness is being written. Independent Sol review is active; this is an unaccepted checkpoint.
+
+Torn-prefix classifications are byte-pattern observations with no integrity or write-history guarantee. Inspection assumes stable trusted names; existing open can already follow links or block on a special file. FIFOs, devices and Windows symlinks are not exercised. Stage B reset/quarantine remains blocked, and no native input or readiness fact is enabled.
+
 ## Windows keyboard milestone direction reviewed, 2026-11-17
 
 Sol's ADR0022 proposes the first two-machine Windows keyboard milestone with explicit endpoint consent, bounded authenticated transport, independent Stop and receiver-owned cleanup evidence. Root reviewed the direction and authorized only the initial two-ended synthetic harness. Source write success cannot stand for receiver insertion, and source/receiver reservations and held ledgers remain distinct. Fixture binding is not authentication. Existing loopback behavior, public APIs and dependencies must remain unchanged.

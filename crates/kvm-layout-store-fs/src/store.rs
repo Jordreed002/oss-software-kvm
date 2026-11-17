@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 use kvm_committed_config::WriteReport;
 use kvm_layout::Layout;
 use kvm_layout_store::{
-    classify_content, classify_reserve, content_image, encode, max_encoded_len, recover,
-    reservation_image, Observation, PlanError, Recovery, ReserveOutcome, Step, StoreId, StoreImage,
+    assess, classify_content, classify_reserve, content_image, encode, max_encoded_len, recover,
+    reservation_image, Assessment, Observation, PlanError, Recovery, ReserveOutcome, Step, StoreId,
+    StoreImage,
 };
 
 /// The primary name: the only authoritative content (ADR 0018 §5).
@@ -76,6 +77,25 @@ pub enum OpenError {
     LockUnavailable,
     /// The lock file could not be opened; only the error kind is kept.
     Io(io::ErrorKind),
+}
+
+/// A diagnostic observation made under the store's held lock (ADR 0021).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Inspection {
+    /// The pure assessment of the observations made by inspection.
+    Assessed(Assessment),
+    /// A name selected for reading was non-regular, or its metadata check
+    /// failed with an error other than `NotFound`.
+    NonRegularName,
+}
+
+impl fmt::Debug for Inspection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Assessed(assessment) => f.debug_tuple("Assessed").field(assessment).finish(),
+            Self::NonRegularName => f.write_str("NonRegularName"),
+        }
+    }
 }
 
 /// The adapter's write state (ADR 0018 §7-§8).
@@ -166,6 +186,46 @@ impl<const DISPLAYS: usize, const LINKS: usize> FsLayoutStore<DISPLAYS, LINKS> {
     /// blocked store by itself: the bytes decide, exactly as at `open`.
     pub fn recover(&mut self) -> Recovery<DISPLAYS, LINKS> {
         self.classify_current()
+    }
+
+    /// Assesses the current files under the held lock without changing the
+    /// cached recovery verdict or an outstanding content grant (ADR 0021).
+    /// A non-cooperating writer can cause the observations to differ from
+    /// the cached state.
+    ///
+    /// Reads at most `max_encoded_len + 1` bytes per name and reads staging
+    /// content only when the primary name is absent. The metadata check
+    /// skips non-regular entries when names remain stable through the open.
+    /// The caller's directory and names must already be trusted for
+    /// [`Self::open`]. The lock excludes only cooperating writers.
+    #[must_use]
+    pub fn inspect(&self) -> Inspection {
+        let bound = max_encoded_len::<DISPLAYS, LINKS>();
+        let primary_path = self.dir.join(PRIMARY_NAME);
+        let temp_path = self.dir.join(TEMP_NAME);
+        let (primary, temp) = match fs::symlink_metadata(&primary_path) {
+            Ok(metadata) if metadata.is_file() => {
+                let primary = FileRead::bounded(&primary_path, bound);
+                let temp = match fs::symlink_metadata(&temp_path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => FileRead::Absent,
+                    _ => FileRead::Unreadable,
+                };
+                (primary, temp)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let temp = match fs::symlink_metadata(&temp_path) {
+                    Ok(metadata) if metadata.is_file() => FileRead::bounded(&temp_path, bound),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => FileRead::Absent,
+                    _ => return Inspection::NonRegularName,
+                };
+                (FileRead::Absent, temp)
+            }
+            _ => return Inspection::NonRegularName,
+        };
+        Inspection::Assessed(assess::<DISPLAYS, LINKS>(
+            primary.observation(),
+            temp.observation(),
+        ))
     }
 
     /// Runs the reserve phase for `revision` (ADR 0018 §6, §14).

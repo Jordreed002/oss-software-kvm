@@ -32,6 +32,12 @@
 //! directory during the store's lifetime. Unsupported network/synced/FUSE
 //! filesystems are not detected. Production path policy remains out of scope.
 //!
+//! [`FsLayoutStore::inspect`] reads under the held lock for diagnostics
+//! (ADR 0021, Stage A). It leaves the cached state and content grant intact.
+//! Its metadata check covers names that remain stable through the read's
+//! open. The trusted-directory requirements apply before inspection is
+//! available.
+//!
 //! # What this crate never does
 //!
 //! It resolves no default, per-user, legacy or production path, creates no
@@ -136,7 +142,7 @@
 
 mod store;
 
-pub use store::{DirectorySync, FsLayoutStore, OpenError};
+pub use store::{DirectorySync, FsLayoutStore, Inspection, OpenError};
 
 #[cfg(test)]
 mod tests;

@@ -21,6 +21,10 @@
 //! * [`recovery`]: [`recover`] maps the observed files to fresh, restorable
 //!   or blocked — never to guessed state.
 //!
+//! [`assess`] describes blocked observations for diagnostics (ADR 0021,
+//! Stage A). Recovery remains the authority for the verdict. Assessment
+//! grants no write authority and establishes no commit history.
+//!
 //! # What this crate never does
 //!
 //! It performs no I/O, spawns nothing, reads no clock, allocates nothing and
@@ -74,11 +78,13 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod assess;
 mod codec;
 mod crc;
 mod plan;
 mod recovery;
 
+pub use assess::{assess, Assessment, BlockedClass};
 pub use codec::{
     decode, encode, max_encoded_len, DecodeError, EncodeError, StoreId, StoreImage, FORMAT_VERSION,
 };

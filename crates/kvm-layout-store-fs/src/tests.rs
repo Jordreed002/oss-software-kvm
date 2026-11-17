@@ -761,3 +761,340 @@ fn observe_apple_directory_sync_result_without_durability_claim() {
         result.map_err(|e| e.kind())
     );
 }
+
+mod inspection {
+    use super::*;
+    use crate::Inspection;
+    use kvm_layout_store::{content_image, encode, reservation_image, Assessment, BlockedClass};
+
+    const SYMLINK_TARGET: &str = "symlink-target";
+
+    struct OwnedDir(PathBuf);
+
+    impl OwnedDir {
+        fn new(test: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "kvm-store-inspect-{}-{test}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir(&dir).expect("create a new test-owned directory");
+            Self(dir)
+        }
+
+        fn name(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn open(
+            &self,
+        ) -> (
+            Store,
+            Recovery<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>,
+        ) {
+            Store::open(&self.0).expect("open the test-owned directory")
+        }
+
+        fn snapshot(&self) -> [NameView; 3] {
+            [PRIMARY, TEMP, LOCK].map(|name| {
+                let path = self.name(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => NameView::Directory,
+                    Ok(metadata) if metadata.is_symlink() => {
+                        NameView::Symlink(fs::read_link(path).expect("read the test-owned link"))
+                    }
+                    Ok(metadata) => match fs::read(path) {
+                        Ok(bytes) => NameView::Bytes(bytes),
+                        // Windows can prevent reads of the held lock's bytes.
+                        Err(_) if name == LOCK => NameView::Locked(metadata.len()),
+                        Err(error) => panic!("read the test-owned data file: {error:?}"),
+                    },
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => NameView::Absent,
+                    Err(error) => panic!("read metadata of a test-owned name: {error:?}"),
+                }
+            })
+        }
+
+        fn expect_inspection(&self, store: &Store, expected: Inspection) {
+            let before = self.snapshot();
+            assert_eq!(store.inspect(), expected);
+            assert_eq!(self.snapshot(), before);
+        }
+    }
+
+    impl Drop for OwnedDir {
+        fn drop(&mut self) {
+            for name in [PRIMARY, TEMP, LOCK, SYMLINK_TARGET] {
+                let path = self.name(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => fs::remove_dir(path).unwrap(),
+                    Ok(_) => fs::remove_file(path).unwrap(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => panic!("check an owned name before cleanup: {error:?}"),
+                }
+            }
+            fs::remove_dir(&self.0).expect("the owned directory holds only test fixture names");
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum NameView {
+        Absent,
+        Directory,
+        Symlink(PathBuf),
+        Bytes(Vec<u8>),
+        Locked(u64),
+    }
+
+    fn blocked(class: BlockedClass) -> Inspection {
+        Inspection::Assessed(Assessment::Blocked(class))
+    }
+
+    fn expect_blocked_open(dir: &OwnedDir, reason: BlockReason, expected: Inspection) {
+        let before = dir.snapshot();
+        let (store, recovery) = dir.open();
+        assert_blocked(&recovery, reason, "blocked inspection fixture");
+        dir.expect_inspection(&store, expected);
+        drop(store);
+        let [primary, temp, lock] = dir.snapshot();
+        let [prior_primary, prior_temp, prior_lock] = before;
+        assert_eq!(primary, prior_primary);
+        assert_eq!(temp, prior_temp);
+        assert_eq!(
+            lock,
+            if prior_lock == NameView::Absent {
+                NameView::Bytes(Vec::new())
+            } else {
+                prior_lock
+            }
+        );
+    }
+
+    #[test]
+    fn f1_blocked_classes_preserve_owned_names() {
+        let reserved = reservation_image(None, store_id(), nonzero(1)).unwrap();
+        let content = content_image(&reserved, None, nonzero(1), &two_host_layout(1920.0)).unwrap();
+        let mut reserved_buffer = vec![0; BOUND];
+        let reserved_len = encode(&reserved, &mut reserved_buffer).unwrap();
+        let mut content_buffer = vec![0; BOUND];
+        let content_len = encode(&content, &mut content_buffer).unwrap();
+        let marker = b"\ncommitted ";
+        let committed_value = reserved_buffer[..reserved_len]
+            .windows(marker.len())
+            .position(|bytes| bytes == marker)
+            .unwrap()
+            + marker.len();
+
+        let cases = [
+            (
+                "reservation",
+                TEMP,
+                &reserved_buffer[..=committed_value],
+                BlockedClass::StagedReservationOnly,
+            ),
+            ("empty", TEMP, b"", BlockedClass::StagedLayoutless),
+            (
+                "layoutless",
+                TEMP,
+                &reserved_buffer[..committed_value],
+                BlockedClass::StagedLayoutless,
+            ),
+            (
+                "full-content",
+                TEMP,
+                &content_buffer[..content_len],
+                BlockedClass::StagedContent,
+            ),
+            (
+                "partial-content",
+                TEMP,
+                &content_buffer[..=committed_value],
+                BlockedClass::StagedContent,
+            ),
+            (
+                "future-staging",
+                TEMP,
+                b"software-kvm-committed-layout 2\n",
+                BlockedClass::StagedFutureVersion(2),
+            ),
+            (
+                "unrecognized",
+                TEMP,
+                b"foreign",
+                BlockedClass::StagedUnrecognized,
+            ),
+            (
+                "future-primary",
+                PRIMARY,
+                b"software-kvm-committed-layout 2\n",
+                BlockedClass::PrimaryFutureVersion(2),
+            ),
+        ];
+        for (label, name, bytes, class) in cases {
+            let dir = OwnedDir::new(label);
+            fs::write(dir.name(name), bytes).unwrap();
+            let reason = if name == TEMP {
+                BlockReason::PrimaryMissingWithAmbiguousTemp
+            } else {
+                BlockReason::FutureVersion(2)
+            };
+            expect_blocked_open(&dir, reason, blocked(class));
+        }
+
+        let dir = OwnedDir::new("corrupt-primary");
+        let digit = &mut content_buffer[content_len - 2];
+        *digit = if *digit == b'0' { b'1' } else { b'0' };
+        fs::write(dir.name(PRIMARY), &content_buffer[..content_len]).unwrap();
+        expect_blocked_open(
+            &dir,
+            BlockReason::Checksum,
+            blocked(BlockedClass::PrimaryInvalid(BlockReason::Checksum)),
+        );
+    }
+
+    #[test]
+    fn f2_blocked_inspection_is_repeatable_and_the_handle_stays_fenced() {
+        let dir = OwnedDir::new("repeatable");
+        fs::write(dir.name(TEMP), b"").unwrap();
+        let before = dir.snapshot();
+        let (mut store, recovery) = dir.open();
+        assert_blocked(
+            &recovery,
+            BlockReason::PrimaryMissingWithAmbiguousTemp,
+            "empty staging",
+        );
+        let opened = dir.snapshot();
+        for _ in 0..3 {
+            dir.expect_inspection(&store, blocked(BlockedClass::StagedLayoutless));
+        }
+        assert_eq!(
+            store.reserve(nonzero(1), store_id()),
+            ReserveOutcome::NotReserved
+        );
+        assert_eq!(dir.snapshot(), opened);
+        assert_eq!(
+            store.write_content(nonzero(1), None, &two_host_layout(1920.0)),
+            WriteReport::Indeterminate
+        );
+        assert_eq!(dir.snapshot(), opened);
+        drop(store);
+        assert_eq!(dir.snapshot()[..2], before[..2]);
+        assert_eq!(fs::read(dir.name(LOCK)).unwrap(), b"");
+    }
+
+    #[test]
+    fn f3_inspection_preserves_the_content_grant() {
+        let dir = OwnedDir::new("content-grant");
+        let layout = two_host_layout(1920.0);
+        let revision = nonzero(1);
+        let (mut store, recovery) = dir.open();
+        assert!(matches!(recovery, Recovery::Fresh { stale_temp: false }));
+        let expected = Inspection::Assessed(Assessment::NotBlocked);
+        dir.expect_inspection(&store, expected);
+        let before_refused = dir.snapshot();
+        assert_eq!(
+            store.write_content(revision, None, &layout),
+            WriteReport::NotApplied
+        );
+        assert_eq!(dir.snapshot(), before_refused);
+        assert_eq!(
+            store.reserve(revision, store_id()),
+            ReserveOutcome::Reserved
+        );
+        dir.expect_inspection(&store, expected);
+        assert_eq!(
+            store.write_content(revision, None, &layout),
+            WriteReport::Applied
+        );
+    }
+
+    #[test]
+    fn f4_inspection_gates_selected_names_before_opening() {
+        let dir = OwnedDir::new("directories");
+        let (mut store, recovery) = dir.open();
+        assert!(matches!(recovery, Recovery::Fresh { stale_temp: false }));
+        for name in [PRIMARY, TEMP] {
+            let obstacle = dir.name(name);
+            fs::create_dir(&obstacle).unwrap();
+            dir.expect_inspection(&store, Inspection::NonRegularName);
+            fs::remove_dir(obstacle).unwrap();
+        }
+
+        assert_eq!(
+            store.reserve(nonzero(1), store_id()),
+            ReserveOutcome::Reserved
+        );
+        fs::create_dir(dir.name(TEMP)).unwrap();
+        // A regular primary means staging only gets an existence check.
+        dir.expect_inspection(&store, Inspection::Assessed(Assessment::NotBlocked));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn f4_staging_symlink_is_gated_after_open() {
+        let dir = OwnedDir::new("symlink");
+        let (store, recovery) = dir.open();
+        assert!(matches!(recovery, Recovery::Fresh { stale_temp: false }));
+        let target = dir.name(SYMLINK_TARGET);
+        fs::write(&target, b"test-owned target").unwrap();
+        std::os::unix::fs::symlink(&target, dir.name(TEMP)).unwrap();
+        dir.expect_inspection(&store, Inspection::NonRegularName);
+        assert_eq!(fs::read(target).unwrap(), b"test-owned target");
+    }
+
+    #[test]
+    fn f5_content_indeterminate_then_blocked_reopen() {
+        let dir = OwnedDir::new("content-indeterminate");
+        let (mut store, _) = dir.open();
+        commit(&mut store, 1, None, &two_host_layout(1920.0));
+        assert_eq!(
+            store.reserve(nonzero(2), store_id()),
+            ReserveOutcome::Reserved
+        );
+        fs::remove_file(dir.name(PRIMARY)).unwrap();
+        fs::create_dir(dir.name(PRIMARY)).unwrap();
+        assert_eq!(
+            store.write_content(nonzero(2), Some(nonzero(1)), &two_host_layout(2400.0)),
+            WriteReport::Indeterminate,
+            "content replacement onto a directory must fail"
+        );
+        dir.expect_inspection(&store, Inspection::NonRegularName);
+        drop(store);
+
+        expect_blocked_open(&dir, BlockReason::Unreadable, Inspection::NonRegularName);
+        let staged = fs::read(dir.name(TEMP)).expect("synced staging survives the failed replace");
+        fs::remove_dir(dir.name(PRIMARY)).unwrap();
+        expect_blocked_open(
+            &dir,
+            BlockReason::PrimaryMissingWithAmbiguousTemp,
+            blocked(BlockedClass::StagedContent),
+        );
+        assert_eq!(fs::read(dir.name(TEMP)).unwrap(), staged);
+    }
+
+    #[test]
+    fn f6_busy_and_inspection_debug_redaction() {
+        let path_segment = "f6-private-path";
+        let dir = OwnedDir::new(path_segment);
+        let lock_bytes = b"test-owned lock bytes";
+        fs::write(dir.name(LOCK), lock_bytes).unwrap();
+        fs::write(dir.name(TEMP), b"").unwrap();
+        let initial = dir.snapshot();
+        let (store, recovery) = dir.open();
+        assert_blocked(
+            &recovery,
+            BlockReason::PrimaryMissingWithAmbiguousTemp,
+            "empty staging",
+        );
+        let opened = dir.snapshot();
+        assert_eq!(Store::open(&dir.0).err(), Some(OpenError::Busy));
+        assert_eq!(dir.snapshot(), opened);
+        let rendered = format!("{:?}", store.inspect());
+        assert!(!rendered.contains(path_segment));
+        assert_eq!(rendered, "Assessed(Blocked(StagedLayoutless))");
+        assert_eq!(dir.snapshot(), opened);
+        drop(store);
+        assert_eq!(dir.snapshot(), initial);
+    }
+}

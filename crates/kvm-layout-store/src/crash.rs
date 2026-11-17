@@ -1608,3 +1608,91 @@ fn random_phase(rng: &mut Xorshift) -> PhaseScript {
         crash_at,
     }
 }
+
+// ADR 0021 T1/T9: use the C1 scenarios and scripts. Crash after clean
+// reports too, to test B-D1 where the model can lose an acknowledged binding.
+#[test]
+fn t9_assessment_of_c1_crash_states() {
+    let scripts = PhaseScript::enumerate();
+    let scripts_by_phase = scripts
+        .iter()
+        .map(|&reserve| (reserve, PhaseScript::CLEAN))
+        .chain(scripts.iter().map(|&content| (PhaseScript::CLEAN, content)));
+    let mut dir_synced_blocked = false;
+    let mut b_d1_layoutless_after_reserved = false;
+    let mut b_d1_content_after_applied = false;
+
+    for profile in PROFILES {
+        for (start, revision, east_x) in
+            [(None, 1, 2000.0), (Some(committed_image_at(3)), 4, 2100.0)]
+        {
+            let layout = two_host_layout(east_x);
+            let committed = start.as_ref().and_then(StoreImage::committed);
+            for (reserve, content) in scripts_by_phase.clone() {
+                let mut fs = FakeFs::fresh();
+                let mut owner = match &start {
+                    None => new_owner(1),
+                    Some(image) => {
+                        fs.primary_visible = Some(encoded(image));
+                        fs.primary_durable = fs.primary_visible.clone();
+                        restored_owner(1, committed.map(|(r, map)| (r, *map)), image.reserved())
+                    }
+                };
+                let draft = begin_draft(&owner, east_x);
+                let pending = owner.prepare_commit(&draft).expect("prepare");
+                let outcome = run_commit_attempt(
+                    &mut fs,
+                    profile,
+                    start.as_ref(),
+                    nonzero(revision),
+                    &layout,
+                    committed.map(|(r, _)| r),
+                    reserve,
+                    content,
+                    &mut owner,
+                    pending,
+                );
+
+                for state in crashed_states(&fs, profile) {
+                    let primary = state.observe_primary();
+                    let temp = state.observe_temp();
+                    let diagnosis =
+                        assess::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(primary, temp);
+                    let Recovery::Blocked(reason) =
+                        recover::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(primary, temp)
+                    else {
+                        assert_eq!(diagnosis, Assessment::NotBlocked);
+                        continue;
+                    };
+                    let Assessment::Blocked(class) = diagnosis else {
+                        panic!("blocked crash state must have a diagnostic class");
+                    };
+                    assert_eq!(class.reason(), reason);
+                    if profile == Profile::DirSynced {
+                        dir_synced_blocked = true;
+                        assert!(matches!(
+                            class,
+                            BlockedClass::StagedReservationOnly | BlockedClass::StagedLayoutless
+                        ));
+                        assert_ne!(outcome.reserve_report, Some(ReserveOutcome::Reserved));
+                    } else {
+                        b_d1_layoutless_after_reserved |= class == BlockedClass::StagedLayoutless
+                            && outcome.reserve_report == Some(ReserveOutcome::Reserved);
+                        b_d1_content_after_applied |= class == BlockedClass::StagedContent
+                            && outcome.content_report == Some(WriteReport::Applied)
+                            && !outcome.died;
+                    }
+                }
+            }
+        }
+    }
+    assert!(dir_synced_blocked, "DirSynced must exercise blocked states");
+    assert!(
+        b_d1_layoutless_after_reserved,
+        "B-D1: layoutless after Reserved"
+    );
+    assert!(
+        b_d1_content_after_applied,
+        "B-D1: staged content after Applied"
+    );
+}

@@ -1452,3 +1452,347 @@ fn p4_recovery_rows() {
         Recovery::Blocked(_)
     ));
 }
+
+fn checked_assessment(primary: Observation<'_>, temp: Observation<'_>) -> Assessment {
+    let assessment = assess::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(primary, temp);
+    // ADR 0021 T1: each exercised observation pair preserves both verdict and reason.
+    match recover::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(primary, temp) {
+        Recovery::Blocked(reason) => {
+            let Assessment::Blocked(class) = assessment else {
+                panic!("blocked recovery must have a diagnostic class: {reason:?}");
+            };
+            assert_eq!(class.reason(), reason);
+        }
+        Recovery::Fresh { .. } | Recovery::Restorable { .. } => {
+            assert_eq!(assessment, Assessment::NotBlocked);
+        }
+    }
+    assessment
+}
+
+fn staged_assessment(bytes: &[u8]) -> Assessment {
+    checked_assessment(Observation::Absent, present(bytes))
+}
+
+fn committed_value_offset(bytes: &[u8]) -> usize {
+    let marker = b"\ncommitted ";
+    bytes
+        .windows(marker.len())
+        .position(|part| part == marker)
+        .unwrap()
+        + marker.len()
+}
+
+#[test]
+fn t1_recovery_rows_keep_the_same_verdict_and_reason() {
+    let reserved = encoded(&reservation_image(None, store_id(), nonzero(2)).unwrap());
+    let content = encoded(&content_image_at(&two_host_layout(1920.0), 2));
+    let incomplete = Observation::Present {
+        bytes: &reserved,
+        complete: false,
+    };
+    let staged = [
+        (Observation::Absent, Assessment::NotBlocked),
+        (present(&reserved), Assessment::NotBlocked),
+        (
+            present(b"foreign"),
+            Assessment::Blocked(BlockedClass::StagedUnrecognized),
+        ),
+        (
+            present(&content),
+            Assessment::Blocked(BlockedClass::StagedContent),
+        ),
+        (
+            incomplete,
+            Assessment::Blocked(BlockedClass::StagedUnrecognized),
+        ),
+        (
+            Observation::Unreadable,
+            Assessment::Blocked(BlockedClass::StagedUnreadable),
+        ),
+    ];
+    for (temp, expected) in staged {
+        assert_eq!(checked_assessment(Observation::Absent, temp), expected);
+        assert_eq!(
+            checked_assessment(Observation::Unreadable, temp),
+            Assessment::Blocked(BlockedClass::PrimaryUnreadable)
+        );
+        assert_eq!(
+            checked_assessment(present(&content), temp),
+            Assessment::NotBlocked
+        );
+        assert_eq!(
+            checked_assessment(present(b"foreign"), temp),
+            Assessment::Blocked(BlockedClass::PrimaryInvalid(BlockReason::Foreign))
+        );
+    }
+}
+
+#[test]
+fn t2_t3_exact_reservation_prefixes() {
+    let cases = [(1, 1), (u128::MAX, u64::MAX)]
+        .into_iter()
+        .chain((0..=19).map(|power| (1 << 124, 10u64.pow(power))));
+    for (store, reserved) in cases {
+        let image =
+            reservation_image(None, StoreId::new(store).unwrap(), nonzero(reserved)).unwrap();
+        let bytes = encoded(&image);
+        let value_offset = committed_value_offset(&bytes);
+        for len in 0..=value_offset {
+            assert_eq!(
+                staged_assessment(&bytes[..len]),
+                Assessment::Blocked(BlockedClass::StagedLayoutless),
+                "layoutless prefix of length {len}"
+            );
+        }
+        for len in (value_offset + 1)..bytes.len() {
+            assert_eq!(
+                staged_assessment(&bytes[..len]),
+                Assessment::Blocked(BlockedClass::StagedReservationOnly),
+                "reservation-only prefix of length {len}"
+            );
+        }
+        assert_eq!(staged_assessment(&bytes), Assessment::NotBlocked);
+    }
+}
+
+#[test]
+fn t4_content_prefixes_and_checksum_failure() {
+    for layout in [two_host_layout(1920.0), full_capacity_layout()] {
+        let mut bytes = encoded(&content_image_at(&layout, 2));
+        let value_offset = committed_value_offset(&bytes);
+        for len in 0..=bytes.len() {
+            let class = if len <= value_offset {
+                BlockedClass::StagedLayoutless
+            } else {
+                BlockedClass::StagedContent
+            };
+            assert_eq!(
+                staged_assessment(&bytes[..len]),
+                Assessment::Blocked(class),
+                "prefix length {len}"
+            );
+        }
+        flip_checksum_digit(&mut bytes);
+        assert_eq!(
+            staged_assessment(&bytes),
+            Assessment::Blocked(BlockedClass::StagedContent)
+        );
+    }
+}
+
+fn flip_checksum_digit(bytes: &mut [u8]) {
+    let digit = &mut bytes[bytes.len() - 2];
+    *digit = if *digit == b'0' { b'1' } else { b'0' };
+}
+
+#[test]
+fn t5_noncanonical_staging_is_unrecognized() {
+    let prefix = format!(
+        "software-kvm-committed-layout 1\nstore {STORE_VALUE:032x}\nreserved 1\ncommitted n"
+    );
+    let cases = [
+        ("uppercase hex", prefix.replace("ab", "AB")),
+        ("CR", prefix.replace("1\nstore", "1\r\nstore")),
+        ("tab", prefix.replace("store ", "store\t")),
+        ("double space", prefix.replace("store ", "store  ")),
+        ("BOM", format!("\u{feff}{prefix}")),
+        ("NUL", prefix.replace("committed ", "committed \0")),
+        (
+            "zero store",
+            prefix.replace(&format!("{STORE_VALUE:032x}"), &"0".repeat(32)),
+        ),
+        (
+            "zero store without newline",
+            format!("software-kvm-committed-layout 1\nstore {}", "0".repeat(32)),
+        ),
+        ("reserved zero", prefix.replace("reserved 1", "reserved 0")),
+        (
+            "reserved zero without newline",
+            prefix.replace("1\ncommitted n", "0"),
+        ),
+        (
+            "leading-zero decimal",
+            prefix.replace("reserved 1", "reserved 01"),
+        ),
+        (
+            "decimal overflow",
+            prefix.replace("reserved 1", "reserved 18446744073709551616"),
+        ),
+        ("plus sign", prefix.replace("reserved 1", "reserved +1")),
+        ("version zero", prefix.replace("layout 1", "layout 0")),
+        ("foreign magic", prefix.replace("software-kvm", "other-kvm")),
+        (
+            "committed zero",
+            prefix.replace("committed n", "committed 0"),
+        ),
+        ("bad reservation suffix", format!("{prefix}one\ndisplays 1")),
+    ];
+    for (case, text) in cases {
+        assert_eq!(
+            staged_assessment(text.as_bytes()),
+            Assessment::Blocked(BlockedClass::StagedUnrecognized),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn t1_t5_every_single_bit_flip_preserves_the_verdict() {
+    let reserved = reservation_image(None, store_id(), nonzero(2)).unwrap();
+    let content = content_image_at(&two_host_layout(1920.0), 2);
+    for image in [reserved, content] {
+        let mut bytes = encoded(&image);
+        for index in 0..bytes.len() {
+            for bit in 0..8 {
+                bytes[index] ^= 1 << bit;
+                let staged = staged_assessment(&bytes);
+                if image.committed().is_none() {
+                    // A version-digit flip can still be a recognized future version.
+                    assert!(
+                        matches!(
+                            staged,
+                            Assessment::Blocked(
+                                BlockedClass::StagedUnrecognized
+                                    | BlockedClass::StagedFutureVersion(_)
+                            )
+                        ),
+                        "full reservation with bit {bit} flipped at {index}: {staged:?}"
+                    );
+                }
+                checked_assessment(present(&bytes), Observation::Absent);
+                bytes[index] ^= 1 << bit;
+            }
+        }
+    }
+}
+
+#[test]
+fn t6_torn_store_digit_has_no_integrity_and_no_decision_may_use_store_or_reservation() {
+    let image = reservation_image(None, store_id(), nonzero(2)).unwrap();
+    let mut bytes = encoded(&image);
+    bytes.truncate(committed_value_offset(&bytes) + 1);
+    bytes[MAGIC_AND_SPACE.len() + b"1\nstore ".len()] ^= 1;
+    assert_eq!(
+        staged_assessment(&bytes),
+        Assessment::Blocked(BlockedClass::StagedReservationOnly)
+    );
+}
+
+#[test]
+fn t7_future_versions_take_precedence_over_size_and_prefix_classes() {
+    for version in [2, u32::MAX] {
+        let header = format!("software-kvm-committed-layout {version}\n");
+        let mut oversized = header.as_bytes().to_vec();
+        oversized.resize(BOUND + 1, b'x');
+        for observation in [
+            present(header.as_bytes()),
+            present(&oversized),
+            Observation::Present {
+                bytes: &oversized,
+                complete: false,
+            },
+        ] {
+            assert_eq!(
+                checked_assessment(Observation::Absent, observation),
+                Assessment::Blocked(BlockedClass::StagedFutureVersion(version))
+            );
+            assert_eq!(
+                checked_assessment(observation, Observation::Absent),
+                Assessment::Blocked(BlockedClass::PrimaryFutureVersion(version))
+            );
+        }
+    }
+}
+
+#[test]
+fn t8_unreadable_oversized_and_invalid_observations() {
+    assert_eq!(
+        checked_assessment(Observation::Absent, Observation::Unreadable),
+        Assessment::Blocked(BlockedClass::StagedUnreadable)
+    );
+    assert_eq!(
+        checked_assessment(Observation::Unreadable, Observation::Absent),
+        Assessment::Blocked(BlockedClass::PrimaryUnreadable)
+    );
+
+    let mut bytes = encoded(&content_image_at(&two_host_layout(1920.0), 2));
+    let mut oversized = bytes.clone();
+    oversized.resize(BOUND + 1, b'x');
+    for complete in [false, true] {
+        let observation = Observation::Present {
+            bytes: &oversized,
+            complete,
+        };
+        assert_eq!(
+            checked_assessment(Observation::Absent, observation),
+            Assessment::Blocked(BlockedClass::StagedUnrecognized)
+        );
+        assert_eq!(
+            checked_assessment(observation, Observation::Absent),
+            Assessment::Blocked(BlockedClass::PrimaryInvalid(BlockReason::TooLarge))
+        );
+    }
+
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let mut bad_layout = lines.clone();
+    let mut fields: Vec<_> = bad_layout[5].split(' ').collect();
+    fields[5] = "0000000000000000";
+    bad_layout[5] = fields.join(" ");
+    let mut inconsistent = lines.clone();
+    inconsistent[2] = "reserved 1".into();
+    let mut noncanonical = lines;
+    noncanonical.swap(8, 9);
+    let capacity = text.replace(
+        "displays 2",
+        &format!("displays {}", DEFAULT_DISPLAY_CAPACITY + 1),
+    );
+    flip_checksum_digit(&mut bytes);
+    let primary_errors = [
+        (b"foreign".to_vec(), BlockReason::Foreign),
+        (
+            b"software-kvm-committed-layout 0\n".to_vec(),
+            BlockReason::Malformed,
+        ),
+        (capacity.into_bytes(), BlockReason::CapacityExceeded),
+        (bytes, BlockReason::Checksum),
+        (reassemble_with_fresh_crc(&bad_layout), BlockReason::Layout),
+        (
+            reassemble_with_fresh_crc(&inconsistent),
+            BlockReason::Inconsistent,
+        ),
+        (
+            reassemble_with_fresh_crc(&noncanonical),
+            BlockReason::NonCanonical,
+        ),
+    ];
+    for (bytes, reason) in primary_errors {
+        assert_eq!(
+            checked_assessment(present(&bytes), Observation::Absent),
+            Assessment::Blocked(BlockedClass::PrimaryInvalid(reason))
+        );
+    }
+}
+
+#[test]
+fn t10_reservation_bound_and_redacted_debug() {
+    let image: Image =
+        reservation_image(None, StoreId::new(u128::MAX).unwrap(), nonzero(u64::MAX)).unwrap();
+    let mut buffer = [0; crate::assess::RESERVATION_ONLY_MAX];
+    let len = encode(&image, &mut buffer).expect("the maximum reservation-only image fits");
+    let assessment = staged_assessment(&buffer[..len - 1]);
+    assert_eq!(format!("{assessment:?}"), "Blocked(StagedReservationOnly)");
+    let Assessment::Blocked(class) = assessment else {
+        panic!("torn staging must block")
+    };
+    assert_eq!(format!("{class:?}"), "StagedReservationOnly");
+    assert_eq!(
+        format!("{:?}", BlockedClass::StagedFutureVersion(2)),
+        "StagedFutureVersion(2)"
+    );
+    assert_eq!(
+        format!("{:?}", BlockedClass::PrimaryFutureVersion(2)),
+        "PrimaryFutureVersion(2)"
+    );
+}
