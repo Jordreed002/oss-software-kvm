@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Keyboard transport fake-stream contract reviewed, 2026-11-17
+
+Sol's ADR0024 specifies nine bounded frames, exact connection/route negotiation, lease renewal, cancellation and receiver terminal evidence for the Windows keyboard milestone. Root reviewed only the first codec/protocol-owner source slice, driven by private fake streams, clocks, metadata and exporters. Existing worker/held-set amendments and endpoint integration follow a separate review. No TLS, live socket, trust provisioning or readiness evidence is introduced by this first slice.
+
+Root clarified effect-order ownership checks for queued Down/Up pairs, activation versus preparation deadlines, conservative cancellation after a Pending write poll and the simulated nature of fixture comparisons. Upstream confirms locked rustls 0.23.43 is affected by GHSA-2mjx-qc3c-rqvc and reports 0.23.45 as patched; the proposed 0.23.46 minimum is a later adapter selection target. Dependency patching and trust choices remain outside the fake-stream change. The native observation implementation continues separately.
+
 ## Two-ended keyboard software ordering accepted, 2026-11-17
 
 Sol delivered seven synthetic source/receiver tests with a cfg(test) module registration only. Independent Sol review found no blockers. The harness distinguishes successful bounded source writes from receiver insertion and cleanup, uses separate gates and receiver-held state, rejects stale fixture identities and sequences, and proves a blocked fake receiver effect fences drain. Root added peer/link mismatch checks to terminal acknowledgement tests. No production function, public API, dependency or existing test changed.

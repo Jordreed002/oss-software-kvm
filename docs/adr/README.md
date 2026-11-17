@@ -44,6 +44,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0021](0021-blocked-store-repair.md) | Blocked store assessment and explicit repair boundary | Stage A diagnostics accepted; Stage B blocked | 2026-11-17 |
 | [0022](0022-windows-keyboard-milestone.md) | Two-machine Windows keyboard milestone | Synthetic slice accepted; native milestone proposed | 2026-11-17 |
 | [0023](0023-windows-native-observation.md) | Windows native observation development probe | Proposed; source and fake tests reviewed, execution gated | 2026-11-17 |
+| [0024](0024-keyboard-transport-session.md) | Keyboard transport session and route leases | Proposed; fake-stream codec and owner slice reviewed | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does
