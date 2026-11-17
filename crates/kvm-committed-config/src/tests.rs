@@ -287,7 +287,7 @@ fn t2_first_commit_applies_exactly_the_staged_layout() {
 
     let committed = owner.committed().expect("committed record");
     assert_eq!(committed.revision().get(), 1);
-    assert_eq!(committed.inventory(), inventory);
+    assert_eq!(committed.inventory(), Some(inventory));
     let layout = committed.layout();
     // Display by display and edge by edge, equal to what was staged.
     assert!(layouts_equal(layout, &reference_layout(1920.0)));
@@ -614,7 +614,7 @@ fn t7_inventory_change_while_pending_lands_tagged_with_the_old_generation() {
     // any observed inventory; a readiness integration must treat it as
     // unvalidated topology.
     let committed = owner.committed().expect("committed record");
-    assert_eq!(committed.inventory(), first);
+    assert_eq!(committed.inventory(), Some(first));
     assert_eq!(owner.current_inventory(), Some(second));
     assert!(layouts_equal(committed.layout(), &reference_layout(2000.0)));
     assert!(owner.is_settled());
@@ -1279,4 +1279,233 @@ fn unsettled_owner_keeps_reader_access() {
     owner
         .advance_inventory_generation(generation(2))
         .expect("advance while unsettled");
+}
+
+// ADR 0018 §9 amendment tests A1-A5. `restore` is a caller claim at the same
+// trust level as `WriteReport::Applied`: these tests check its state
+// arithmetic and redaction only, never any durability or readiness property.
+
+/// Builds a standalone two-host layout to restore, matching
+/// [`reference_layout`] but through `kvm_layout` directly.
+fn restorable_layout(east_x: f64) -> StandardLayout {
+    reference_layout(east_x)
+}
+
+#[test]
+fn a1_restore_of_nothing_equals_new() {
+    let restored = StandardConfigOwner::restore(7, None, 0).expect("empty restore");
+    let fresh = StandardConfigOwner::new(7);
+    assert!(owners_equal(&restored, &fresh));
+    assert!(restored.is_settled());
+    assert!(!restored.has_pending_commit());
+    assert!(!restored.has_use_lease());
+    assert!(restored.committed().is_none());
+    assert_eq!(restored.current_inventory(), None);
+
+    // A first commit from the restored owner reserves revision 1.
+    let mut owner = restored;
+    with_generation(&mut owner);
+    let revision = commit_applied_at(&mut owner, 1920.0);
+    assert_eq!(revision.get(), 1);
+}
+
+#[test]
+fn a2_restore_of_a_committed_record() {
+    let revision_value = 3;
+    let reserved = 5;
+    let restored = StandardConfigOwner::restore(
+        2,
+        Some((
+            NonZeroU64::new(revision_value).expect("nonzero revision"),
+            restorable_layout(2000.0),
+        )),
+        reserved,
+    )
+    .expect("consistent restore");
+
+    let committed = restored.committed().expect("committed record");
+    assert_eq!(committed.revision().get(), revision_value);
+    assert!(layouts_equal(committed.layout(), &reference_layout(2000.0)));
+    // Restored records were prepared against no generation of this instance.
+    assert_eq!(committed.inventory(), None);
+    assert!(restored.is_settled());
+    assert!(!restored.has_pending_commit());
+    assert!(!restored.has_use_lease());
+    assert_eq!(restored.current_inventory(), None);
+
+    // A draft against the wrong base is rejected, exactly as after a real
+    // commit: the restored revision fences Uncommitted drafts.
+    let mut owner = restored;
+    with_generation(&mut owner);
+    assert_rejects_no_mutation(&mut owner, Rejected::RevisionMismatch, |o| {
+        o.begin_draft(Base::Uncommitted, generation(1))
+    });
+
+    // After the generation advances, a draft on the restored revision
+    // commits at reserved + 1.
+    let revision = owner.committed().expect("committed record").revision();
+    let draft = owner
+        .begin_draft(Base::Revision(revision), generation(1))
+        .expect("draft on restored revision");
+    let pending = owner.prepare_commit(&draft).expect("prepare");
+    assert_eq!(pending.revision().get(), reserved + 1);
+    assert!(matches!(
+        owner.finish_commit(pending, WriteReport::Applied),
+        Ok(Finished::Committed(_))
+    ));
+    // A newly committed record carries a real generation again.
+    assert_eq!(
+        owner.committed().expect("committed").inventory(),
+        Some(generation(1))
+    );
+}
+
+#[test]
+fn a3_restore_rejections_and_exhaustion() {
+    // committed revision above the reservation high-water mark.
+    let layout = restorable_layout(1920.0);
+    assert_eq!(
+        StandardConfigOwner::restore(1, Some((NonZeroU64::new(5).expect("nonzero"), layout)), 4)
+            .err(),
+        Some(Rejected::RestoreInconsistent)
+    );
+    // Equal values are consistent: reserved >= committed.
+    assert!(StandardConfigOwner::restore(
+        1,
+        Some((
+            NonZeroU64::new(5).expect("nonzero"),
+            restorable_layout(1920.0)
+        )),
+        5
+    )
+    .is_ok());
+
+    // A reservation at u64::MAX leaves no next revision.
+    let mut owner = StandardConfigOwner::restore(1, None, u64::MAX).expect("exhausted restore");
+    with_generation(&mut owner);
+    let draft = owner
+        .begin_draft(Base::Uncommitted, generation(1))
+        .expect("draft");
+    assert_rejects_no_mutation(&mut owner, Rejected::RevisionExhausted, |o| {
+        o.prepare_commit(&draft)
+    });
+
+    // The same holds with a committed record at the peak.
+    let mut peaked = StandardConfigOwner::restore(
+        2,
+        Some((
+            NonZeroU64::new(u64::MAX).expect("nonzero"),
+            restorable_layout(1920.0),
+        )),
+        u64::MAX,
+    )
+    .expect("peaked restore");
+    with_generation(&mut peaked);
+    let revision = peaked.committed().expect("committed").revision();
+    let draft = peaked
+        .begin_draft(Base::Revision(revision), generation(1))
+        .expect("draft");
+    assert!(matches!(
+        peaked.prepare_commit(&draft),
+        Err(Rejected::RevisionExhausted)
+    ));
+}
+
+#[test]
+fn a4_prepared_commits_keep_a_generation_after_the_signature_change() {
+    // A4: the T1-T22 suite still passes with `inventory()` now `Option`; this
+    // pins the Some-ness for both commit paths after the change.
+    let mut owner = StandardConfigOwner::new(1);
+    let inventory = with_generation(&mut owner);
+    commit_applied_at(&mut owner, 1920.0);
+    let committed = owner.committed().expect("committed record");
+    assert_eq!(committed.inventory(), Some(inventory));
+
+    // A commit prepared after a restore also carries its real generation.
+    let mut restored = StandardConfigOwner::restore(
+        3,
+        Some((
+            NonZeroU64::new(2).expect("nonzero"),
+            restorable_layout(2100.0),
+        )),
+        9,
+    )
+    .expect("restore");
+    assert_eq!(
+        restored.committed().expect("committed").inventory(),
+        None,
+        "restored record stays generationless until a new commit"
+    );
+    with_generation(&mut restored);
+    let revision = restored.committed().expect("committed").revision();
+    let draft = restored
+        .begin_draft(Base::Revision(revision), generation(1))
+        .expect("draft");
+    let pending = restored.prepare_commit(&draft).expect("prepare");
+    assert_eq!(pending.revision().get(), 10);
+    restored
+        .finish_commit(pending, WriteReport::Applied)
+        .expect("applied");
+    assert_eq!(
+        restored.committed().expect("committed").inventory(),
+        Some(generation(1))
+    );
+}
+
+#[test]
+fn a5_redaction_of_a_restored_owner_and_fixed_rejection_text() {
+    let mut draft = kvm_layout::StandardDraft::new();
+    draft
+        .add_display(key(u128::MAX, u64::MAX), rect(12345.5, 0.0, 1920.0, 1080.0))
+        .expect("display with distinctive values");
+    let layout = draft.build();
+
+    let restored = StandardConfigOwner::restore(
+        u128::MAX,
+        Some((NonZeroU64::new(u64::MAX - 1).expect("nonzero"), layout)),
+        u64::MAX,
+    )
+    .expect("peak restore");
+    let committed = restored.committed().expect("committed record");
+    let rejected = StandardConfigOwner::restore(
+        u128::MAX,
+        Some((NonZeroU64::new(u64::MAX).expect("nonzero"), layout)),
+        1,
+    )
+    .expect_err("inconsistent restore");
+
+    let renderings = [
+        format!("{restored:?}"),
+        format!("{committed:?}"),
+        format!("{:?}", committed.revision()),
+        format!("{rejected:?}"),
+        rejected.to_string(),
+        format!("{:?}", Rejected::RestoreInconsistent),
+    ];
+
+    let forbidden = [
+        "18446744073709551615",
+        "18446744073709551614",
+        "340282366920938463463374607431768211455",
+        "0xffffffffffffffff",
+        "ffffffffffffffff",
+        "0xffffffffffffffffffffffffffffffff",
+        "ffffffffffffffffffffffffffffffff",
+        "12345.5",
+        "12345",
+    ];
+    for rendering in &renderings {
+        for leak in forbidden {
+            assert!(
+                !rendering.contains(leak),
+                "rendering {rendering:?} leaked {leak:?}"
+            );
+        }
+    }
+
+    // Fixed Display text, no payload, no values.
+    assert_eq!(
+        rejected.to_string(),
+        "the restored reservation is below the restored committed revision"
+    );
 }

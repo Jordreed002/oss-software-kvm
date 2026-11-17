@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Layout codec and recovery Stage 1 delivered under review, 2026-11-17
+
+GLM delivered kvm-layout-store with canonical ASCII/bit-exact geometry encoding, CRC, strict decoding, planners/classifiers, recovery and a fake-filesystem crash matrix. The only accepted-component amendment is ConfigOwner restore, RestoreInconsistent and optional committed inventory, with five additional restore tests. No real I/O or Stage 2 adapter exists. One additive lockfile node depends on the layout and committed-config crates only.
+
+Root added the package and doctest to both rebuild scripts. Full Windows and native WSL Linux scripts pass, including the 31 committed-config tests, existing route/coordinator/readiness/agent tests and strict host clippy; Windows also passes fake-effect/record injection tests and Apple Silicon cross-clippy. Root found and corrected DecodeError Debug delegation to embedded layout IDs: the typed payload stays intact, while wrapper rendering is redacted and covered by a max-ID regression. The resulting 23 layout-store tests and one doctest pass independently on both hosts, with strict host and Apple cross-clippy.
+
+Independent Opus review remains active, especially for fake-FS coverage and the interpretation of C9. The implementation distinguishes monotonic Applied revisions from every visible Indeterminate recovery observation, which can later roll back in the fake; weak-profile high-water loss is an explicit expected counterexample. Ambiguous torn first-reservation temps may block recovery instead of returning an image, consistent with the recovery table. These bounds await acceptance and do not establish OS behavior or power-loss durability. Stage 2 remains gated.
+
 ## Layout storage and recovery Stage 1 contract, 2026-11-17
 
 Opus proposed ADR0018 for a pure bounded layout codec, write/recovery planner and fake-filesystem crash matrix, plus a reviewed restore amendment to ConfigOwner. The file adapter is a later stage, and call-completed writes are explicitly separate from physical power-loss acceptance. No real user path, production storage wiring, migration, identity store or native input is authorized by the first stage.

@@ -1,0 +1,15 @@
+[package]
+name = "kvm-layout-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "No_std committed-layout storage codec, write planner, outcome classifiers and recovery planner (ADR 0018 Stage 1)"
+
+[lints]
+workspace = true
+
+[dependencies]
+kvm-layout = { path = "../kvm-layout" }
+kvm-committed-config = { path = "../kvm-committed-config" }

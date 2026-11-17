@@ -37,6 +37,13 @@
 //! the lifecycle model, the local API or the coordinator, and no method takes
 //! or returns any of their types.
 //!
+//! [`ConfigOwner::restore`] (ADR 0018 §9) opens a fresh instance at a state a
+//! caller read back by recovery. It is a **caller claim** at the same trust
+//! level as [`WriteReport::Applied`]: it proves no read-back, no durability
+//! and nothing for readiness, and a restored record reports
+//! `inventory() == None` because it was prepared against no generation of the
+//! new instance.
+//!
 //! # Identifiers
 //!
 //! [`ConfigRevision`] is a configuration revision only. It is not a snapshot
@@ -98,7 +105,9 @@
 //! assert!(matches!(finished, Finished::Committed(_)));
 //! let committed = owner.committed().expect("committed record");
 //! assert_eq!(committed.revision().get(), 1);
-//! assert_eq!(committed.inventory(), generation);
+//! // A prepared commit carries its generation; only a restored record
+//! // reports `None` (ADR 0018 §9).
+//! assert_eq!(committed.inventory(), Some(generation));
 //! assert_eq!(committed.layout().display_count(), 2);
 //! assert_eq!(committed.layout().link_count(), 2);
 //! # }
@@ -158,6 +167,13 @@ impl ConfigRevision {
     /// checked is nonzero. Private: only the owner issues revisions.
     fn from_reserved(value: u64) -> Option<Self> {
         NonZeroU64::new(value).map(Self)
+    }
+
+    /// Builds a revision from a persisted nonzero value that
+    /// [`ConfigOwner::restore`] checked against the restored reservation.
+    /// Private: restore is the only second issuer.
+    const fn from_nonzero(value: NonZeroU64) -> Self {
+        Self(value)
     }
 
     /// Returns the revision value.
@@ -469,7 +485,8 @@ impl UseLease {
 #[derive(Clone, Copy)]
 pub struct Committed<'a, const DISPLAYS: usize, const LINKS: usize> {
     revision: ConfigRevision,
-    inventory: InventoryGeneration,
+    /// `None` only for a record installed by [`ConfigOwner::restore`].
+    inventory: Option<InventoryGeneration>,
     layout: &'a Layout<DISPLAYS, LINKS>,
 }
 
@@ -480,12 +497,28 @@ impl<const DISPLAYS: usize, const LINKS: usize> Committed<'_, DISPLAYS, LINKS> {
         self.revision
     }
 
-    /// The inventory generation this record was prepared against. It can
-    /// differ from [`ConfigOwner::current_inventory`] when the generation
-    /// advanced while the commit was pending; any readiness integration must
-    /// treat that difference as unvalidated topology.
+    /// The inventory generation this record was prepared against, if any.
+    ///
+    /// It is [`Some`] for every record committed through
+    /// [`ConfigOwner::finish_commit`], and can differ from
+    /// [`ConfigOwner::current_inventory`] when the generation advanced while
+    /// the commit was pending; any readiness integration must treat that
+    /// difference as unvalidated topology.
+    ///
+    /// It is [`None`] exactly for a record installed by
+    /// [`ConfigOwner::restore`]: a restored layout was prepared against no
+    /// inventory generation of this instance, and inventing one would
+    /// fabricate a fence (ADR 0017 §2). `None` therefore means **restored and
+    /// unvalidated against any inventory**, and a later readiness integration
+    /// must treat it like a mismatched generation (ADR 0017 §4, ADR 0018 §9).
+    ///
+    /// # Breaking change (ADR 0018 §9)
+    ///
+    /// This getter returned `InventoryGeneration` before ADR 0018; it now
+    /// returns an `Option` for the restored case. The crate has no callers
+    /// outside itself, and the doctest and tests changed with it.
     #[must_use]
-    pub const fn inventory(&self) -> InventoryGeneration {
+    pub const fn inventory(&self) -> Option<InventoryGeneration> {
         self.inventory
     }
 
@@ -542,6 +575,9 @@ pub enum Rejected {
     LeaseExhausted,
     /// The owner is unsettled after an indeterminate write report.
     Unsettled,
+    /// A restore supplied a committed revision above the reservation
+    /// high-water mark (ADR 0018 §9). Fixed text, no payload, no values.
+    RestoreInconsistent,
 }
 
 impl fmt::Display for Rejected {
@@ -564,6 +600,9 @@ impl fmt::Display for Rejected {
             Self::RevisionExhausted => "the configuration revision space is exhausted",
             Self::LeaseExhausted => "the lease id counter is exhausted",
             Self::Unsettled => "the owner is unsettled after an indeterminate write report",
+            Self::RestoreInconsistent => {
+                "the restored reservation is below the restored committed revision"
+            }
         };
         f.write_str(text)
     }
@@ -575,7 +614,8 @@ impl core::error::Error for Rejected {}
 #[derive(Clone, Copy)]
 struct CommittedRecord<const DISPLAYS: usize, const LINKS: usize> {
     revision: ConfigRevision,
-    inventory: InventoryGeneration,
+    /// `None` only for a record installed by `restore` (ADR 0018 §9).
+    inventory: Option<InventoryGeneration>,
     layout: Layout<DISPLAYS, LINKS>,
 }
 
@@ -679,6 +719,81 @@ impl<const DISPLAYS: usize, const LINKS: usize> ConfigOwner<DISPLAYS, LINKS> {
             lease_counter: 0,
             unsettled: false,
         }
+    }
+
+    /// Opens an owner for a fresh instance at a state read back by recovery
+    /// (ADR 0018 §9).
+    ///
+    /// `committed` is the restored committed record, if the recovered image
+    /// committed anything: a revision and a [`Layout`] that decoding produced.
+    /// `reserved` is the recovered reservation high-water mark. The restored
+    /// owner is settled, has no pending commit, no lease, current inventory
+    /// [`None`], `reservation = reserved` and `lease_counter = 0`. A restored
+    /// committed record carries `inventory() == None`, because it was prepared
+    /// against no generation of this instance.
+    ///
+    /// `restore(instance, None, 0)` is equal to [`ConfigOwner::new`] by the
+    /// ADR 0017 §12 comparison helper, and `restore(instance, None, h)` with
+    /// `h > 0` is allowed: the first commit is then `h + 1`. If `reserved` is
+    /// `u64::MAX`, the next [`ConfigOwner::prepare_commit`] returns
+    /// [`Rejected::RevisionExhausted`], which is existing behavior.
+    ///
+    /// # Trust level: a caller claim
+    ///
+    /// `restore` is a **caller claim** at the same trust level as
+    /// [`WriteReport::Applied`]. It does not prove read-back, durability or
+    /// anything for readiness. The constraints below are enforced by review,
+    /// not by types (ADR 0018 §9):
+    ///
+    /// 1. The only production caller allowed in the future is the storage
+    ///    adapter, immediately after a successful recovery and while holding
+    ///    the store lock, with a fresh instance per ADR 0016 §3. A fresh store
+    ///    uses [`ConfigOwner::new`]; a blocked store creates no owner, so
+    ///    commits stay impossible.
+    /// 2. Restoring never calls or implies any readiness confirmation, never
+    ///    maps to a committed ledger entry, and is not `Finished::Committed`.
+    ///    A future integration ADR names any ledger mapping for a restored
+    ///    revision.
+    /// 3. Restoring from a temp file, a legacy file, a default or a guess is
+    ///    forbidden.
+    /// 4. The owner does not carry a store identity; integration pairs
+    ///    restored revisions with one.
+    /// 5. After an in-process [`WriteReport::Indeterminate`], a restored
+    ///    instance may replace the unsettled one only after the old
+    ///    instance's use lease has been released (ADR 0017 §5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Rejected::RestoreInconsistent`] when `committed` is `Some`
+    /// and its revision exceeds `reserved`. The [`Layout`] is valid by
+    /// construction (G3), so that is the only caller-supplied invariant.
+    pub fn restore(
+        instance: u128,
+        committed: Option<(NonZeroU64, Layout<DISPLAYS, LINKS>)>,
+        reserved: u64,
+    ) -> Result<Self, Rejected> {
+        let committed_record = committed.map(|(revision, layout)| CommittedRecord {
+            revision: ConfigRevision::from_nonzero(revision),
+            // Restored records were prepared against no generation of this
+            // instance; `None` marks them unvalidated against any inventory.
+            inventory: None,
+            layout,
+        });
+        if let Some(record) = &committed_record {
+            if record.revision.get() > reserved {
+                return Err(Rejected::RestoreInconsistent);
+            }
+        }
+        Ok(Self {
+            instance,
+            inventory: None,
+            committed: committed_record,
+            pending: None,
+            reservation: reserved,
+            lease: None,
+            lease_counter: 0,
+            unsettled: false,
+        })
     }
 
     /// Records a strictly newer inventory generation.
@@ -889,7 +1004,7 @@ impl<const DISPLAYS: usize, const LINKS: usize> ConfigOwner<DISPLAYS, LINKS> {
             WriteReport::Applied => {
                 self.committed = Some(CommittedRecord {
                     revision: stored.revision,
-                    inventory: stored.inventory,
+                    inventory: Some(stored.inventory),
                     layout: stored.layout,
                 });
                 Ok(Finished::Committed(stored.revision))
