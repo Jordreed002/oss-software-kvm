@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Coordinator close-evidence adoption accepted, 2026-11-17
+
+Independent Opus review found no blockers in checkpoint748350d and accepts ADR0015 within software simulation. It verified fresh route binding, retention, post-teardown report inspection, independent latch propagation, missing-report poison/latch, no-route cancellation and all failure exclusions. Its 43 tests, formatting and strict clippy pass; root's prior full Windows/Linux scripts and Apple cross-clippy provide the broader platform evidence.
+
+Coordinator tightened non-blocking findings: C33 pins the deterministic PreconditionHeld result; C34 compares the stale id against its original value; C31 checks redaction while Sharing rather than relying on an empty-slot substring; C41 asserts the lifecycle is unlatched before report-sourced latching. The exhaustion-path comment now names the confirmed factory-failure helper. A defensive poison/latch guard again rejects unexpected pre/post teardown state pairs. All 43 tests and strict host clippy pass on Windows and native WSL Linux after these changes, along with Linux's 14 unchanged agent tests and Apple cross-clippy.
+
+The accepted outcome now distinguishes a safety latch from failed cleanup: a confirmed clean emergency/fault close ends SafetyLatched with cleanup_failed false. No state gains recovery, native readiness, authority or a production factory. Random sequences still use the healthy factory; new flawed factories are covered by deterministic cases. Gate contention and impossible unchanged-id success retain their documented code-review bounds. Native capture and sharing remain disabled.
+
 ## Coordinator close-report adoption delivered under review, 2026-11-17
 
 GLM delivered ADR0015 only in coordinator lib.rs, status.rs and tests, with a new evidence test module. No manifest, lockfile, route/model/agent or runtime integration changed. The binding compares route identity before/after activation and is retained across the slot transitions. Teardown reads the exact report before dropping the session, propagates safety facts independently, and fails closed with poison and a latch for missing/mismatched bound evidence. No-route cancellation retains its prior confirmed teardown behavior.

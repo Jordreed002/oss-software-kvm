@@ -1087,6 +1087,15 @@ impl<F: SessionFactory> Coordinator<F> {
         // Step 3: teardown. `TeardownIncomplete(gap)` poisons, exactly as
         // today (ADR 0011 D14).
         let after = session.teardown();
+        if !matches!(pre, SessionState::Ready | SessionState::Retired(_))
+            || !matches!(
+                after,
+                SessionState::Stopped | SessionState::TeardownIncomplete(_)
+            )
+        {
+            self.poisoned = true;
+            let _ = self.lifecycle.failsafe();
+        }
         if matches!(after, SessionState::TeardownIncomplete(_)) {
             self.poisoned = true;
         }

@@ -42,6 +42,9 @@ fn c31_happy_path_binds_the_route_at_s2() {
     // The slot is Sharing { route: Some(r) } with r == session.route_id().
     let bound = bound_route_of(&c).expect("I7: Sharing carries a bound route");
     assert_eq!(route_id_of(&mut c), Some(bound));
+    let sharing_debug = format!("{c:?}");
+    assert!(!sharing_debug.contains("RouteId"));
+    assert!(!sharing_debug.contains("Epoch"));
     // I7 and I8 hold through pause -> Closing -> DrainedConfirmed (the
     // wrappers check them after every call).
     assert_eq!(call_pause(&mut c), Progress::Closing);
@@ -56,7 +59,6 @@ fn c31_happy_path_binds_the_route_at_s2() {
     assert!(!c.lifecycle.cleanup_failed());
     // Debug/status unchanged: no route, epoch or instance material renders.
     let rendered = format!("{c:?}");
-    assert!(rendered.contains("Slot::Sharing") || rendered.contains("slot"));
     assert!(!rendered.contains("RouteId"));
     assert!(!rendered.contains("Epoch"));
     assert_eq!(c.status().route, SimulatedRoute::None);
@@ -141,20 +143,18 @@ fn c33_stale_id_after_preopen_failure_binds_none() {
     assert_eq!(bound_route_of(&c), None, "the binding is None");
     assert!(matches!(
         session_state_of(&c),
-        Some(SessionState::Retired(
-            RetireReason::GateRejected | RetireReason::PreconditionHeld
-        ))
+        Some(SessionState::Retired(RetireReason::PreconditionHeld))
     ));
     let (progress, pre) = super::drain_to_completion_observed(&mut c);
     assert_eq!(progress, Progress::DrainedUnconfirmed);
     assert!(matches!(
         pre,
-        SessionState::Retired(RetireReason::GateRejected | RetireReason::PreconditionHeld)
+        SessionState::Retired(RetireReason::PreconditionHeld)
     ));
     assert!(!c.poisoned);
     assert!(matches!(
         c.status().route,
-        SimulatedRoute::Failed(FailureCategory::GateRejected | FailureCategory::PreconditionHeld)
+        SimulatedRoute::Failed(FailureCategory::PreconditionHeld)
     ));
 
     // Control: the same flawed session built directly from the factory and
@@ -193,6 +193,7 @@ fn c34_unbound_route_fails_closed_without_poison() {
         call_step(&mut c, TEST_READINESS_FIXTURE),
         Progress::SessionReady
     );
+    let original_route = route_id_of(&mut c).expect("factory returned its old route");
     assert_eq!(call_pause(&mut c), Progress::CancelFenced);
     assert_eq!(
         call_step(&mut c, TEST_READINESS_FIXTURE),
@@ -201,10 +202,7 @@ fn c34_unbound_route_fails_closed_without_poison() {
     assert_eq!(bound_route_of(&c), None, "no activate, no binding");
     // pre == Ready, Stopped, binding None, route_id() == Some(r0).
     assert!(matches!(session_state_of(&c), Some(SessionState::Ready)));
-    assert_eq!(
-        route_id_of(&mut c),
-        Some(route_id_of(&mut c).expect("the session still names the stale route"))
-    );
+    assert_eq!(route_id_of(&mut c), Some(original_route));
     assert_eq!(
         drain_to_completion(&mut c),
         Progress::DrainedUnconfirmed,
@@ -246,9 +244,8 @@ fn drive_to_settled(c: &mut TestCoordinator) -> Option<RouteId> {
 
 #[test]
 fn c35_no_route_closes_need_no_report() {
-    // C8: pause before S1 — no session at all (the identical no-session
-    // completion path an engine-id exhaustion refusal takes; the isolated
-    // counter row C25 covers the refusal itself).
+    // C8: pause before S1 has no session. Engine-id exhaustion uses the
+    // C13 no-session failure helper; C25 covers the isolated allocator.
     let mut c = new_coordinator(1);
     assert_eq!(
         call_resume(&mut c, TEST_READINESS_FIXTURE),
@@ -652,6 +649,7 @@ fn c41_variant(chord: bool) -> (TestCoordinator, kvm_keyboard_route::CloseReport
         Some(SessionState::Retired(RetireReason::CleanupDrainTimeout))
     ));
     // Both variants: report Clean with cleanup drain DeadlineExpired.
+    assert!(!c.lifecycle.is_latched(), "latch is added only at teardown");
     let report = live_close_report(&mut c).expect("the bound report");
     assert_eq!(report.cleanup(), CleanupEvidence::Clean);
     assert_eq!(report.cleanup_drain(), DrainFact::DeadlineExpired);

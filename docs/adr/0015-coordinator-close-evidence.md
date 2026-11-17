@@ -1,7 +1,7 @@
 # ADR 0015: Coordinator adoption of per-route close evidence
 
-- **Status:** Proposed implementation contract, coordinator-reviewed, 2026-11-17.
-  Upon implementation acceptance this ADR amends
+- **Status:** Accepted software-simulation amendment, 2026-11-17.
+  This ADR amends
   [ADR 0013](0013-agent-keyboard-coordination.md) §2 (slot shape and identity rules), §4 (drain
   success rule) and the expected outcomes of C14, C15, C16 and C24. It adopts the accepted
   [ADR 0014](0014-keyboard-close-evidence.md) report exactly as implemented at `b1e526f`. It
