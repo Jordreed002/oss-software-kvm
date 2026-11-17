@@ -1,0 +1,11 @@
+[package]
+name = "kvm-keymap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure no_std USB HID key identity, Windows Set-1 scan-code mapping and modifier tracking for Software KVM"
+
+[lints]
+workspace = true

@@ -1,0 +1,193 @@
+use super::*;
+use std::sync::{mpsc, Barrier};
+use std::thread;
+
+#[test]
+fn drain_requires_every_outstanding_reservation_to_drop() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let first = gate.reserve(epoch).unwrap();
+    let second = gate.reserve(epoch).unwrap();
+    assert_eq!(gate.snapshot().in_flight, 2);
+    gate.close(epoch).unwrap();
+    drop(first);
+    assert_eq!(gate.snapshot().in_flight, 1);
+    assert!(!gate.is_drained(epoch));
+    assert_eq!(gate.open(), Err(Rejected::ReservationsActive));
+    assert!(!second.is_current());
+    drop(second);
+    assert_eq!(gate.snapshot().in_flight, 0);
+    assert!(gate.is_drained(epoch));
+    let next = gate.open().unwrap();
+    assert_ne!(next, epoch);
+    assert!(!gate.is_drained(epoch));
+}
+
+#[test]
+fn close_fences_work_and_new_epoch_rejects_stale_edits() {
+    let gate = Gate::new().unwrap();
+    let first = gate.open().unwrap();
+    let work = gate.reserve(first).unwrap();
+    assert!(!gate.is_drained(first));
+    gate.close(first).unwrap();
+    assert!(!work.is_current());
+    assert!(!gate.is_drained(first));
+    assert_eq!(gate.open(), Err(Rejected::ReservationsActive));
+    drop(work);
+    assert!(gate.is_drained(first));
+    let next = gate.open().unwrap();
+    assert_ne!(first, next);
+    assert_eq!(gate.close(first), Err(Rejected::StaleEpoch));
+    assert_eq!(gate.fault(first), Err(Rejected::StaleEpoch));
+    assert_eq!(gate.reserve(first).unwrap_err(), Rejected::StaleEpoch);
+    assert!(!gate.is_drained(first));
+    assert!(gate.is_current(next));
+    assert_eq!(gate.snapshot().in_flight, 0);
+}
+
+#[test]
+fn fault_is_terminal_after_all_work_is_dropped() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let work = gate.reserve(epoch).unwrap();
+    gate.fault(epoch).unwrap();
+    assert!(!gate.is_drained(epoch));
+    drop(work);
+    assert!(gate.is_drained(epoch));
+    assert_eq!(gate.open(), Err(Rejected::FaultLatched));
+    assert_eq!(gate.reserve(epoch).unwrap_err(), Rejected::NotOpen);
+}
+
+#[test]
+fn unwind_drops_exactly_one_reservation() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let _work = gate.reserve(epoch).unwrap();
+        panic!("simulated worker failure");
+    });
+    assert!(result.is_err());
+    assert_eq!(gate.snapshot().in_flight, 0);
+    gate.close(epoch).unwrap();
+    assert!(gate.is_drained(epoch));
+}
+
+#[test]
+fn replacement_gate_cannot_accept_predecessor_epoch() {
+    let first = Gate::new().unwrap().open().unwrap();
+    let gate = Gate::new().unwrap();
+    let next = gate.open().unwrap();
+    assert_ne!(first, next);
+    assert_eq!(gate.reserve(first).unwrap_err(), Rejected::StaleEpoch);
+    assert_eq!(gate.close(first), Err(Rejected::StaleEpoch));
+    assert_eq!(gate.fault(first), Err(Rejected::StaleEpoch));
+    assert!(!gate.is_drained(first));
+}
+
+#[test]
+fn all_counters_fail_closed_without_wrapping() {
+    let counter = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(allocate_instance(&counter), Ok(u64::MAX));
+    assert_eq!(
+        allocate_instance(&counter),
+        Err(Rejected::InstanceExhausted)
+    );
+    assert_eq!(counter.load(SeqCst), u64::MAX);
+    let gate = Gate::new().unwrap();
+    gate.state.store((MAX_GENERATION - 1) << 2, SeqCst);
+    let last = gate.open().unwrap();
+    gate.count.store(MAX_RESERVATIONS, SeqCst);
+    assert_eq!(
+        gate.reserve(last).unwrap_err(),
+        Rejected::ReservationExhausted
+    );
+    assert_eq!(gate.count.load(SeqCst), MAX_RESERVATIONS);
+    assert!(gate.is_current(last));
+    gate.count.store(0, SeqCst);
+    gate.close(last).unwrap();
+    let before = gate.state.load(SeqCst);
+    assert_eq!(gate.open(), Err(Rejected::GenerationExhausted));
+    assert_eq!(gate.state.load(SeqCst), before);
+    assert!(gate.is_drained(last));
+}
+
+#[test]
+fn close_cannot_confirm_drain_until_worker_releases_guard() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let release = Barrier::new(2);
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let work = gate.reserve(epoch).unwrap();
+            ready_tx.send(()).unwrap();
+            release.wait();
+            assert!(!work.is_current());
+            drop(work);
+        });
+        ready_rx.recv().unwrap();
+        gate.close(epoch).unwrap();
+        assert!(!gate.is_drained(epoch));
+        assert_eq!(gate.snapshot().in_flight, 1);
+        release.wait();
+    });
+    assert!(gate.is_drained(epoch));
+}
+
+#[test]
+fn concurrent_open_has_one_winner() {
+    let gate = Gate::new().unwrap();
+    let start = Barrier::new(8);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    gate.open()
+                })
+            })
+            .collect();
+        let winners: Vec<_> = workers
+            .into_iter()
+            .filter_map(|w| w.join().unwrap().ok())
+            .collect();
+        assert_eq!(winners.len(), 1);
+        assert!(gate.is_current(winners[0]));
+    });
+}
+
+#[test]
+fn competing_acquire_close_and_reopen_leave_no_live_old_guard() {
+    let gate = Gate::new().unwrap();
+    for _ in 0..200 {
+        let epoch = gate.open().unwrap();
+        let start = Barrier::new(5);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    match gate.reserve(epoch) {
+                        Ok(work) => drop(work),
+                        Err(error) => {
+                            assert!(matches!(error, Rejected::Contended | Rejected::NotOpen));
+                        }
+                    }
+                });
+            }
+            start.wait();
+            gate.close(epoch).unwrap();
+        });
+        assert_eq!(gate.snapshot().in_flight, 0);
+        assert!(gate.is_drained(epoch));
+    }
+}
+
+#[test]
+fn opaque_debug_does_not_reveal_epoch_identity() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let work = gate.reserve(epoch).unwrap();
+    assert_eq!(format!("{epoch:?}"), "Epoch([REDACTED])");
+    assert_eq!(format!("{work:?}"), "Reservation([REDACTED])");
+    assert_eq!(format!("{gate:?}"), "Snapshot { mode: Open, in_flight: 1 }");
+}

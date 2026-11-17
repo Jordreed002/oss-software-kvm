@@ -1,0 +1,10 @@
+[package]
+name = "kvm-session-gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Revocable native-session admission and in-flight reservation fences"
+
+[lints]
+workspace = true

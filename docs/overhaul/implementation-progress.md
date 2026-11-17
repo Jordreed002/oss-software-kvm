@@ -334,3 +334,9 @@ After the provider-start failures, the coordinator recovered the unfinished HID 
 The coordinator corrected keymap lint failures, including modifier accessor receivers, identical match arms and documentation formatting. Windows passed 32 unit tests and two documentation tests. Strict all-target keymap clippy passed on Windows and the installed aarch64-apple-darwin cross-target. Workspace formatting passed. The existing rebuild script with -MacOS also passed its core tests and strict host/Apple cross-clippy. This does not add native Mac execution or physical-input evidence. Coordinator-owned Opus acceptance review of the keymap is running; the draft remains unaccepted and is not connected to the agent.
 
 The session-gate draft and its lockfile node are separate pending work. No capture, injection, sharing or screenshot inspection was started. The overall rebuild remains active and incomplete.
+
+## Session reservation draft verification, 2026-11-17
+
+Coordinator inspected the session-gate draft, corrected one test lint, and added a two-reservation regression. Dropping one guard after close must leave drain false and reopening rejected until the second guard drops. Windows now passes ten tests, focused formatting and strict all-target clippy; strict Apple Silicon cross-clippy passes. No native execution or timing claim follows.
+
+An independent Opus session-gate review request returned "user cancelled". That assignment did not start and has not been retried. Session-gate implementation is retained as an unaccepted draft, with review of the separate atomic state/count interleavings required before integration. The keymap Opus review and GLM layout completion remain separate assignments. Committing these draft sources preserves work and does not mark either component accepted.

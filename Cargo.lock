@@ -806,6 +806,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-keymap"
+version = "0.1.0"
+
+[[package]]
 name = "kvm-macos"
 version = "0.1.0"
 dependencies = [
@@ -896,6 +900,10 @@ dependencies = [
  "thiserror",
  "zeroize",
 ]
+
+[[package]]
+name = "kvm-session-gate"
+version = "0.1.0"
 
 [[package]]
 name = "kvm-topology"
