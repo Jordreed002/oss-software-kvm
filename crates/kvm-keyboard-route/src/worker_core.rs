@@ -580,9 +580,7 @@ impl WorkerSignals {
                 .compare_exchange(0, fault_code(fault), Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    /// The first-recorded fault, if any. An engine-fault category recovered
-    /// from the shared word reports `QueueFull` as its reason placeholder;
-    /// the exact reason lives in the worker's `WorkerRoute::Faulted` value.
+    /// The first-recorded fault, including the exact engine fault reason.
     #[must_use]
     pub fn faulted(&self) -> Option<WorkerFault> {
         fault_from_code(self.latch.load(Ordering::SeqCst))

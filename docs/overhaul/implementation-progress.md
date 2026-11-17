@@ -2,6 +2,18 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Current software keyboard-route acceptance, 2026-11-17
+
+This checkpoint supersedes earlier pending 0011a acceptance statements below. Independent Opus re-review accepts the callback, worker and owner cores against ADR0011 sections 3-5 and ADR0012 sections 3-5 as software only. It found no remaining acceptance blocker. Exact release construction, cleanup error handling, drain fences, gate wiring, terminal faults and correlated bounded acknowledgements are accepted. The isolated integration-test counting allocator is explicitly accepted as the A32 exception; library source still forbids unsafe code.
+
+Coordinator closed the review's two medium follow-ups. `KeyboardSession::record_observation_loss` latches the hook and refuses reactivation even while Ready. Active routes fault-close, and existing route/cleanup drain fences remain in effect. Two regression tests cover Ready, Active, Draining and Cleaning. A30 now avoids repeated downs for the same key within one cycle, so its press/release accounting does not depend on thread timing; A11 separately covers repeats. The obsolete engine-fault placeholder comment is corrected.
+
+The rebuild scripts now include kvm-keyboard-route, its default compile-fail doctest and an explicit test-support allocation-test/clippy lane. The synthetic re-entry setter stays absent from default builds. Native APIs are not enabled by test-support. The review's small cleanup acknowledgement timing margin remains a conservative retirement risk: a slow healthy cleanup can retire rather than report success. No additional wait budget is implied.
+
+Windows `scripts/check-rebuild.ps1 -MacOS -WindowsInjection` and WSL Linux `scripts/check-rebuild.sh --macos` both pass after these corrections. Each runs 48 keyboard-route library tests, 10 default allocation tests, the absent-setter doctest and 10 explicit test-support allocation tests, along with the other selected rebuild packages, formatting and strict clippy. Windows additionally passes 20 fake-effect/record-construction injection tests and installed Apple Silicon cross-clippy. Linux skips Apple compilation because its toolchain has no Apple target. No native Mac execution is inferred.
+
+Native 0011b remains blocked on the decisions and physical evidence in ADR0011. No hook, application GUI, screenshot capture or native input was run. The full rebuild remains incomplete. The separate publication timing experiment is under renewed independent review and is not accepted by this checkpoint.
+
 ## Current superseding checkpoint at eefc899, 2026-11-17
 
 This note governs current status where earlier checkpoints differ. Those checkpoints preserve the evidence and pending work at their recorded revisions. The full rebuild remains incomplete, and software checks and source inspection close no physical acceptance gate.

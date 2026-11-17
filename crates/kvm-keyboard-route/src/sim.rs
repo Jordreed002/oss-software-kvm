@@ -23,7 +23,7 @@ use crate::raw::{
     RawKeyboard, Verdict, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
 };
 use crate::session::{
-    CloseCause, DirectHookSide, DirectWorkerSide, FakeClock, JoinStatus, KeyboardSession,
+    CloseCause, DirectHookSide, DirectWorkerSide, FakeClock, HookSide, JoinStatus, KeyboardSession,
     PrepareError, RetireReason, SessionConfig, SessionError, SessionState, SideError, WorkerSide,
 };
 use crate::worker_core::{
@@ -1996,6 +1996,55 @@ fn m1_cleanup_ack_failure_retires_with_correct_reason_after_drain() {
 }
 
 #[test]
+fn observation_loss_while_ready_permanently_refuses_activation() {
+    let mut session = direct_session();
+    assert_eq!(session.state(), SessionState::Ready);
+    assert_eq!(
+        session.record_observation_loss(),
+        SessionState::Retired(RetireReason::ObservationLoss)
+    );
+    assert!(session.observation_loss_recorded());
+    assert_eq!(
+        session.hook_side().signals().latch,
+        Some(LatchReason::ObservationLoss)
+    );
+    assert!(session.activate().is_err());
+    assert_eq!(session.route_gate().snapshot().in_flight, 0);
+    let terminal = session.state();
+    assert_eq!(session.record_observation_loss(), terminal);
+}
+
+#[test]
+fn observation_loss_preserves_route_and_cleanup_drain_fences() {
+    for already_closing in [false, true] {
+        let mut session = direct_session();
+        session.activate().expect("activate");
+        let epoch = active_epoch(&session);
+        let reservation = session.route_gate().reserve(epoch).expect("reserve");
+        if already_closing {
+            session.begin_close(CloseCause::Normal).expect("close");
+        }
+        assert!(matches!(
+            session.record_observation_loss(),
+            SessionState::Draining { faulted: true, .. }
+        ));
+        assert!(!reservation.is_current());
+        assert!(matches!(session.pump(), SessionState::Draining { .. }));
+        drop(reservation);
+        assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+        assert!(matches!(
+            session.record_observation_loss(),
+            SessionState::Cleaning { faulted: true, .. }
+        ));
+        assert_eq!(
+            session.settle(8),
+            SessionState::Retired(RetireReason::ObservationLoss)
+        );
+        assert!(session.activate().is_err());
+    }
+}
+
+#[test]
 fn m2_active_pump_begins_fault_close_on_latch_or_fault() {
     // Worker fault observed while Active: the pump begins the fault path
     // and the full drain/cleanup/retirement sequence runs automatically.
@@ -2830,9 +2879,17 @@ fn a30_threaded_stress_activate_close_cycles() {
     for cycle in 0..CYCLES {
         session.activate().expect("activate");
         let presses = usize::try_from(lcg() % 3).expect("small");
+        // Keep each key unique within this cycle so down/up accounting
+        // measures presses, not repeats. A11 covers repeated downs.
+        let mut selected = [false; 3];
         for _ in 0..presses {
             let pick = lcg() % u64::try_from(scans.len()).expect("small");
-            let scan = scans[usize::try_from(pick).expect("small index")];
+            let index = usize::try_from(pick).expect("small index");
+            if selected[index] {
+                continue;
+            }
+            selected[index] = true;
+            let scan = scans[index];
             session
                 .hook_side()
                 .try_feed(down(scan))

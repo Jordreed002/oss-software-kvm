@@ -1237,6 +1237,50 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         }
     }
 
+    /// Records lost keyboard observation in any non-terminal state.
+    ///
+    /// This permanently refuses activation, including when observation is
+    /// lost while `Ready`. An active route closes through the fault path;
+    /// an existing drain or cleanup still finishes before retirement.
+    /// Terminal sessions remain unchanged. This installs no native observer.
+    pub fn record_observation_loss(&mut self) -> SessionState {
+        if matches!(
+            self.state,
+            SessionState::Retired(_) | SessionState::Stopped | SessionState::TeardownIncomplete(_)
+        ) {
+            return self.state;
+        }
+        self.observation_loss = true;
+        self.retire_reason = Some(RetireReason::ObservationLoss);
+        let _ = self
+            .hook
+            .send(HookCommand::Latch(LatchReason::ObservationLoss));
+        match self.state {
+            SessionState::Active { .. } => {
+                let _ = self.begin_close(CloseCause::Fault);
+            }
+            SessionState::Draining { gate, deadline, .. } => {
+                self.state = SessionState::Draining {
+                    gate,
+                    deadline,
+                    faulted: true,
+                };
+            }
+            SessionState::Cleaning {
+                cleanup, deadline, ..
+            } => {
+                let _ = self.cleanup_gate.fault(cleanup);
+                self.state = SessionState::Cleaning {
+                    cleanup,
+                    deadline,
+                    faulted: true,
+                };
+            }
+            _ => self.retire(RetireReason::ObservationLoss),
+        }
+        self.state
+    }
+
     /// Begins a close or fault: revoke admission at the gate, latch H for
     /// observation loss, deactivate H, close W, and enter `Draining` with
     /// the configured deadline. A `Contended` normal close is escalated to a

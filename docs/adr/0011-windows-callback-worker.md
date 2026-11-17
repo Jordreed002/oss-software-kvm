@@ -1,7 +1,9 @@
 # ADR 0011: Windows keyboard callback/worker core before native hooks
 
-- **Status:** Proposed, design only. No native hook, injection, binary or
-  startup path is authorized or implemented by this record.
+- **Status:** Accepted for the 0011a software-only callback, worker and owner
+  cores after independent Opus review. The 0011b native integration remains
+  blocked. No native hook, injection, binary or startup path is authorized
+  by this record.
 - **Date:** 2026-11-17
 
 ## Context
@@ -429,12 +431,16 @@ Native suppression safety and hook timing or survival are not established. Neith
 
 ### Follow-ups
 
-- [ ] Coordinator adds 0011 to the [ADR index](README.md) and records it in
+- [x] Coordinator adds 0011 to the [ADR index](README.md) and records it in
   `implementation-progress.md`. This design task does not edit those files.
-- [ ] Implement 0011a according to the scope and matrix above. Opus review.
+- [x] Implement 0011a according to the scope and matrix above. Opus review.
 - [ ] Measure the D5 publication path with a parked and unparked receiver. Record the scope and limits.
-- [ ] Draft the ADR 0010 amendment for `submit_release` (D13), and the `PressLedger::occupied`
-  amendment if D3 chooses refusal.
+- [x] Draft and review the ADR 0010 amendment for `submit_release` (D13),
+  implemented in [0012](0012-release-only-native-cleanup.md). Native owner
+  wiring remains part of 0011b.
+- [ ] Resolve the D3 native missed-up policy. The software owner now exposes
+  `record_observation_loss`, which also refuses activation after loss while
+  `Ready`; it does not install a native observer.
 - [ ] Verify the D2 desktop-switch API from primary documentation before writing 0011b.
 
 Coordinator primary-document review is recorded in
