@@ -843,6 +843,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-press-ledger"
+version = "0.1.0"
+dependencies = [
+ "kvm-keymap",
+]
+
+[[package]]
 name = "kvm-protocol"
 version = "0.1.0"
 dependencies = [

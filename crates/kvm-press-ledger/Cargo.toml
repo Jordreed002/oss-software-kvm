@@ -1,0 +1,12 @@
+[package]
+name = "kvm-press-ledger"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kvm-keymap = { path = "../kvm-keymap" }
+
+[lints]
+workspace = true

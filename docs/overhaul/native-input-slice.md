@@ -1,5 +1,14 @@
 # Native input slice: Windows capture → admission → sink → injection
 
+Current implementation contracts supersede this research sketch where they
+disagree. ADR 0007 defines accepted pure key normalization; ADR 0008 defines
+the still-unaccepted reservation gate. ADR 0009 defines the press ledger.
+In particular, rule 7 below cannot pass a failed remote release or a repeat
+whose initial down was remote through locally. It must preserve the original
+press disposition, fault the route and reconcile the destination's held state.
+The sketch is not an implementation-ready callback specification. Native hooks
+and loopback execution remain disabled.
+
 Status: research recommendation, 2026-11-17, at HEAD `0b1cc08`. Nothing here is implemented, tested or physically validated. It proposes the next bounded implementation task after the accepted foundation (`kvm-foundation`), lifecycle model, bounded admission (`kvm-input-engine`, ADR 0004) and the pending GLM `kvm-layout` work (ADR 0006). It needs an ADR (proposed 0007) and user approval before implementation. The identity-storage lane (ADR 0005) is still cancelled. This plan does not depend on it and does not assume it exists.
 
 ## 1. Decision summary
