@@ -753,7 +753,9 @@ fn t11_pending_exclusivity_and_lost_token_fence_the_owner() {
     // Dropping the token does not clear the pending slot: the instance is
     // fenced forever, because the owner cannot infer whether an external
     // write happened. Only a new owner instance recovers.
-    let _ = pending;
+    // Deliberately exercise abandoning this affine token, not its destructor.
+    #[allow(clippy::drop_non_drop)]
+    drop(pending);
     assert!(owner.has_pending_commit());
     assert_rejects_no_mutation(&mut owner, Rejected::CommitPending, |o| {
         o.prepare_commit(&other)
@@ -841,7 +843,8 @@ fn t13_lease_misuse_is_rejected_without_mutation() {
     with_generation(&mut third);
     commit_applied_at(&mut third, 1920.0);
     let lost = third.acquire_use().expect("lease to lose");
-    let _ = lost;
+    #[allow(clippy::drop_non_drop)] // Explicitly exercise lease abandonment.
+    drop(lost);
     assert!(third.has_use_lease());
     let draft = begin_draft_at(&third, 2000.0);
     assert_rejects_no_mutation(&mut third, Rejected::InUse, |o| o.prepare_commit(&draft));
@@ -905,6 +908,9 @@ fn pending_layout_checks_wrong_instance_before_stale_pending() {
     assert!(owners_equal(&owner, &before));
 
     // Both conditions holding together: the earlier reason wins.
+    assert_rejects_no_mutation(&mut owner, Rejected::StalePending, |o| {
+        o.finish_commit(stale, WriteReport::Applied)
+    });
     let foreign_and_stale = PendingCommit::test_forge(2, committed_revision);
     assert!(matches!(
         owner.pending_layout(&foreign_and_stale),

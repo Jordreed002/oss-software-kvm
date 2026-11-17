@@ -1,6 +1,6 @@
 # ADR 0017: Committed configuration topology owner
 
-- **Status:** Proposed implementation contract, coordinator-reviewed, 2026-11-17.
+- **Status:** Accepted pure in-memory component, 2026-11-17.
   This is a contract for one pure, software-only component that
   addresses [ADR 0016](0016-readiness-and-authority-evidence.md) blocker **B2** in part. It gives
   committed configuration revisions their semantics and one in-memory transaction owner. It
@@ -229,6 +229,7 @@ The owner becomes `Unsettled` for the rest of the instance:
 - `committed()` still returns the last record that was committed in memory, and
   `is_settled() == false` tells readers that it may differ from storage. An outstanding lease can
   still be released.
+- Inventory generation can still advance while Unsettled, recording change without clearing it.
 - No method clears `Unsettled`. Recovery means reading the store back, which is the future storage
   ADR's job (§10). This slice provides no restore.
 

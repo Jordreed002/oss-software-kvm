@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Committed layout transaction owner accepted, 2026-11-17
+
+Independent Opus review found no blockers in kvm-committed-config and accepts ADR0017 as a pure in-memory transaction owner. It verified rejection order and immutability, exact drafts, immutable layout access, revision burning, single pending/use fences, permanent unsettled state, generation tagging and redaction. The owner has only the accepted layout dependency. Applied is a caller report, never durability, inventory or readiness evidence.
+
+Coordinator corrected the two non-blocking test-fidelity findings: lost PendingCommit and UseLease values are now explicitly dropped, with narrowly documented test-only drop_non_drop allowances; the same-instance stale finish_commit branch now uses the full no-mutation comparator to verify the pending record is restored. Both hosts pass all 26 unit tests and four doctests, strict host clippy and Windows's Apple Silicon cross-clippy after these test-only corrections. The preceding full Windows and WSL rebuild scripts also passed. ADR text now explicitly permits inventory advancement while Unsettled without clearing it; the E0603 correction was already recorded in the checkpoint.
+
+Cross-instance revision numbers can coincide, so the owner epoch remains a caller uniqueness obligation. Storage, restore, migration, peer revision agreement, observed inventories, lifecycle lease wiring and readiness confirmation remain separate work. No running agent depends on this owner, and no native input or authority claim is enabled.
+
 ## Committed layout transaction owner delivered under review, 2026-11-17
 
 GLM delivered kvm-committed-config only as a new no_std crate plus one lockfile node depending on accepted kvm-layout. The owner implements exact-base drafts, two-phase pending commits, burned revisions, single use leases and permanent unsettled state after an indeterminate write. A pending inventory change stays visible and the applied record retains its older validation generation. Lost tokens remain fenced. There is no storage, observed inventory, readiness mapping, agent caller or authority output.
