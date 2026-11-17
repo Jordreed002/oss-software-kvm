@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Configuration lease wrapper accepted within scope, 2026-11-17
+
+Independent Opus review found no blockers at 392ca5e. Root unified simulated and actual release errors into one lost-token branch, corrected ADR0019's J3/J7 retention wording and documented the latched rejection precedence. A clean earlier release followed by a later latch does not recreate a lease. Lost-token and orphaned states remain commit fences. ADR0019 is accepted for software simulation only.
+
+After correction, all 84 coordinator tests pass again on Windows and native WSL Linux. Strict host clippy passes on both, installed Apple Silicon cross-clippy passes, and workspace formatting is clean. The earlier complete rebuild scripts passed on both hosts. Review also confirms exact ticket-bound acceptance records, pre-acquisition rejection, private owner access, unchanged existing tests and agent isolation. Exhaustion, sequence, snapshot and draft-editing coverage limits are recorded in the ADR. No layout routing, readiness confirmation, native input, durable storage or agent command is accepted here.
+
 ## Configuration lease wrapper delivered under review, 2026-11-17
 
 GLM delivered ADR0019 inside kvm-keyboard-coordinator with the two authorized dependency-list additions and no new lockfile node. The wrapper acquires a use lease before lifecycle preparation, binds it to the private ticket, and consumes a model-accepted confirmed-drain record before release. Latched confirmation retains the lease. Lost tokens retain a private revision/ticket marker and poison the coordinator while the owner's outstanding lease blocks commits. Inventory drift refuses the next start without changing the pinned map.

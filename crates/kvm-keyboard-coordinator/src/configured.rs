@@ -452,14 +452,16 @@ impl<F: SessionFactory, const D: usize, const L: usize> ConfiguredCoordinator<F,
                     let forced_failure = self.fail_release;
                     #[cfg(not(test))]
                     let forced_failure = false;
-                    if forced_failure {
+                    let released = if forced_failure {
                         // W20: consume and drop the real token without
                         // calling `release_use`, then take the same
                         // lost-token branch.
                         consume_without_release(lease);
-                        self.held = Some(HeldLease::Lost { ticket, revision });
-                        self.coordinator.breach(None);
-                    } else if self.config.release_use(lease).is_err() {
+                        false
+                    } else {
+                        self.config.release_use(lease).is_ok()
+                    };
+                    if !released {
                         // The error consumed the token (H2): keep only the
                         // lost-token fence marker.
                         self.held = Some(HeldLease::Lost { ticket, revision });

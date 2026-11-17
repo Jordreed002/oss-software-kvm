@@ -1,6 +1,6 @@
 # ADR 0019: Configured session ownership (committed-layout use lease × keyboard coordinator)
 
-- **Status:** Proposed, 2026-11-17. A contract for one software-only integration. It resolves the
+- **Status:** Accepted software-simulation integration, 2026-11-17. It resolves the
   **lease part** of [ADR 0017](0017-committed-configuration-topology.md) blocker **C5**. It wires the
   accepted committed-configuration owner's use lease into the accepted keyboard coordinator
   lifecycle ([ADR 0013](0013-agent-keyboard-coordination.md) as amended by
@@ -268,15 +268,16 @@ the record is set only on an accepted report.
   holds a ticket, `held.ticket` equals it.
 - **J2** A held lease implies `config.has_use_lease()`, `!config.has_pending_commit()` and
   `config.committed().revision() == held.lease.revision()`.
-- **J3** `config.has_use_lease()` implies a held lease, except after the W20 forced release
-  failure, which is poisoned.
+- **J3** `config.has_use_lease()` implies a retained lease state, including the lost-token
+  marker after W20, which is poisoned.
 - **J4** A `Paused`, non-poisoned lifecycle implies no lease.
 - **J5** `config.has_pending_commit()` implies no lease, an `Empty` slot and phase `Paused` or
   `SafetyLatched`.
 - **J6** The committed revision changes only in `finish_commit`, after a `prepare_commit` that
   passed the window.
-- **J7** If a lease was acquired in this instance and the lifecycle is `SafetyLatched`, the lease
-  is held (§5b).
+- **J7** If an outstanding use lease exists when the lifecycle is `SafetyLatched`, its token
+  or lost-token marker is retained (§5b). A lease released by an earlier clean pause does not
+  reappear when a later call latches the instance.
 - **J8** `pinned()` is `Some` exactly when a lease is held. It then equals `committed()`: the same
   revision, the same inventory option and the same layout, compared display by display and edge by
   edge.
@@ -407,6 +408,32 @@ Root review of this contract, then the GLM implementation, then an independent a
 are required before acceptance.
 
 ## Consequences
+
+### Acceptance record, 2026-11-17
+
+Independent Opus review found no blockers in checkpoint `392ca5e`. Root unified the forced
+release failure and real release error into one lost-token branch, and corrected J3 and J7.
+W13's latched C41b case rejects resume with `Session(SafetyLatched)`, rather than `Busy`,
+because the model checks the latch first. W20 consumes the real token before the common
+failure branch. Existing coordinator behavior and tests remain unchanged.
+
+Root's full Windows and native WSL Linux rebuild runs passed before these small corrections,
+including explicit doctests, allocation checks, strict host clippy, fake injection-record tests
+on Windows, and installed Apple Silicon cross-clippy. Focused verification after correction
+is recorded in implementation progress. This accepts software simulation only.
+
+Coverage limits: lease exhaustion is covered in the config owner's own tests and by delegation
+review. Engine exhaustion uses the isolated allocator test and the same no-session completion
+path as confirmed factory failure. W16 inspects a private record through raw test steps before
+the wrapper consumes it. W21 begins with a scripted first commit and requires at least 300
+Sharing seeds. The mutation snapshot omits some coordinator bookkeeping, so review also checks
+that rejecting paths return before writes. Draft editing across every session phase, orphaned
+Debug rendering and E0 key-up generation are not exhaustively exercised here.
+
+The keyboard route still has no layout consumer. Inventory advancement while sharing records
+the change but does not revoke the active route. Readiness integration must decide that policy.
+Latched cleanup retains leases, L1 remains deferred, and this acceptance establishes no native
+readiness, input authority, storage durability or agent command.
 
 - C5's lease wiring is defined and testable. A session always runs against the exact committed
   revision and map that existed when `resume` was accepted. No commit can be prepared from the

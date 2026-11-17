@@ -1545,7 +1545,7 @@ fn w21_operation(rng: &mut Xorshift) -> u64 {
         49..=50 => 5,  // observation loss
         51..=52 => 4,  // retry
         53..=60 => 6,  // key down / e0 down
-        61..=68 => 7,  // key up / e0 up
+        61..=68 => 7,  // key down / e0 down; operation 6 also feeds plain ups
         69..=76 => 8,  // begin and stage a draft
         77..=84 => 9,  // prepare
         85..=95 => 10, // finish with a random report
