@@ -420,13 +420,14 @@ impl<F: SessionFactory> Coordinator<F> {
             // Unreachable in practice (poison always leaves the lifecycle
             // gated or latched), but a poisoned coordinator acquires
             // nothing: the accepted ticket is fenced and drained as
-            // unacquired, confirmed.
+            // unacquired but unconfirmed.
             if let Effect::Prepare(ticket) = effect {
                 if let Ok(Effect::Drain(drain)) = self.lifecycle.prepared(ticket, false, readiness)
                 {
-                    let _ = self.lifecycle.drained(drain, true);
+                    let _ = self.lifecycle.drained(drain, false);
                 }
             }
+            let _ = self.lifecycle.failsafe();
             return Ok(Progress::Idle);
         }
         let Effect::Prepare(ticket) = effect else {
@@ -614,6 +615,12 @@ impl<F: SessionFactory> Coordinator<F> {
     /// (effect x slot) pair is a breach and poisons.
     fn apply_close_effect(&mut self, effect: Effect) -> Progress {
         if self.poisoned {
+            let _ = self.lifecycle.failsafe();
+            if let Some(session) = self.breach_session.as_mut() {
+                if matches!(session.state(), SessionState::Active { .. }) {
+                    let _ = session.begin_close(CloseCause::Fault);
+                }
+            }
             return Progress::Idle;
         }
         match effect {
@@ -663,8 +670,8 @@ impl<F: SessionFactory> Coordinator<F> {
                         // begin_close from Active always enters Draining;
                         // the session left Active without the owner driving
                         // it.
-                        self.poisoned = true;
-                        self.breach_session = Some(session);
+                        self.slot = Slot::Sharing { ticket, session };
+                        self.breach(None);
                         return Progress::Idle;
                     }
                     self.slot = Slot::Closing {
@@ -753,9 +760,8 @@ impl<F: SessionFactory> Coordinator<F> {
             // Successful, ready activation reports Effect::None; anything
             // else means the model drifted: park the session in the breach
             // pen and poison.
-            self.poisoned = true;
-            self.breach_session = Some(session);
-            self.slot = Slot::Empty;
+            self.slot = Slot::Sharing { ticket, session };
+            self.breach(None);
             return Progress::Idle;
         }
         // GateContended leaves the session Ready; ActivationFailed and
@@ -777,9 +783,8 @@ impl<F: SessionFactory> Coordinator<F> {
         let Ok(Effect::Drain(drain)) = self.complete_prepared(ticket, false, readiness) else {
             // The model guarantees the final Drain for a reported
             // preparation; anything else is a breach.
-            self.poisoned = true;
-            self.breach_session = Some(session);
-            self.slot = Slot::Empty;
+            self.slot = Slot::Sharing { ticket, session };
+            self.breach(None);
             return;
         };
         self.slot = Slot::Closing {
@@ -927,7 +932,7 @@ impl<F: SessionFactory> Coordinator<F> {
             None => {
                 // Nothing was acquired; the drain answers the preserved
                 // confirmation.
-                let confirmed = !absent;
+                let confirmed = !absent && !self.poisoned;
                 let _ = self.complete_drained(drain, confirmed);
                 self.finish_drain(confirmed, FailedOutcome::PrepareUnconfirmed);
                 drain_progress(confirmed)
@@ -979,7 +984,7 @@ impl<F: SessionFactory> Coordinator<F> {
         // re-activated or reused.
         drop(session);
         let outcome = match (pre, after) {
-            (SessionState::Ready, SessionState::Stopped) => None,
+            (SessionState::Ready, SessionState::Stopped) if !self.poisoned => None,
             (_, SessionState::TeardownIncomplete(gap)) => {
                 self.poisoned = true;
                 Some(FailedOutcome::Teardown(gap))
@@ -1183,7 +1188,7 @@ impl<F: SessionFactory> Coordinator<F> {
             _ => false,
         };
         if held {
-            self.lifecycle.drained(drain, successful)
+            self.lifecycle.drained(drain, successful && !self.poisoned)
         } else {
             Err(ModelRejected::StaleCompletion)
         }

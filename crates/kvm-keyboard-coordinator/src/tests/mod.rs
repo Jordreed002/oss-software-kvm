@@ -505,10 +505,15 @@ pub(super) fn check_invariants(c: &TestCoordinator) {
     );
     // I5: a Closing slot carries the pending attempt, so preparation cannot
     // still be outstanding.
-    if matches!(c.slot, Slot::Closing { .. }) {
+    if let Slot::Closing { drain, .. } = &c.slot {
         assert!(
             !c.lifecycle.waiting_for_preparation(),
             "I5: Closing slot while preparation is outstanding"
+        );
+        assert_eq!(c.pending_drain, Some(*drain), "I5: slot attempt mismatch");
+        assert!(
+            c.lifecycle.clone().drained(*drain, false).is_ok(),
+            "I5: model rejects slot attempt"
         );
     }
     // I6: once poisoned, the factory count never moves again; the wrappers

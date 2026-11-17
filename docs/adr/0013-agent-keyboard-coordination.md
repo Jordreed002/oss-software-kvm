@@ -1,6 +1,7 @@
 # ADR 0013: Software-only coordination of agent lifecycle and keyboard session
 
-- **Status:** Proposed implementation contract, reviewed by the coordinator,
+- **Status:** Accepted software-simulation slice after independent Opus review
+  and coordinator corrections,
   2026-11-17. This is a design for a software-only, fake-driven
   coordinator slice. It authorizes no native hook, injection, binary, startup path,
   agent wiring, local-API command, trust/enrollment or storage work. `kvm-agent`
@@ -100,6 +101,9 @@ Invariants are checked after every public call in every test (I1–I6):
 - **I2** session `Active` ⇒ lifecycle `Sharing` with the slot's ticket. Lifecycle
   `Preparing` and an open route never coexist at a public-call boundary.
 - **I3** lifecycle `Paused` or `SafetyLatched` ⇒ slot `Empty` (every session torn down and dropped).
+  Forced invariant drift may preserve one fault-closed session outside the slot
+  while poisoned and latched, solely for stepwise drain and teardown. This is
+  the exception required by the breach contract in section 4.
 - **I4** At most one session exists. The factory is invoked only from `step()` while
   the slot is `Preparing { stage: Unstarted, cancelled: false }`.
 - **I5** Slot `Closing.drain` equals the lifecycle's pending attempt.

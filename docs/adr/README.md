@@ -33,7 +33,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0010](0010-windows-injection-boundary.md) | Opt-in Windows injection boundary | Accepted standalone library, no physical execution | 2026-11-17 |
 | [0011](0011-windows-callback-worker.md) | Keyboard callback, worker and owner integration | Accepted for 0011a software cores; native 0011b blocked | 2026-11-17 |
 | [0012](0012-release-only-native-cleanup.md) | Release-only native cleanup submission | Accepted standalone library amendment | 2026-11-17 |
-| [0013](0013-agent-keyboard-coordination.md) | Software lifecycle and keyboard session coordination | Proposed, coordinator-reviewed implementation contract | 2026-11-17 |
+| [0013](0013-agent-keyboard-coordination.md) | Software lifecycle and keyboard session coordination | Accepted software simulation; no agent wiring | 2026-11-17 |
 | [0014](0014-keyboard-close-evidence.md) | Durable per-close keyboard cleanup evidence | Proposed, coordinator-reviewed follow-up after 0013 | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded

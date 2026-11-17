@@ -2,6 +2,16 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Software coordinator review accepted after corrections, 2026-11-17
+
+Independent Opus review conditionally accepts ADR0013 after same-call breach revocation/latching and stronger sequence coverage. Coordinator corrected S2 preparation drift, fenced-drain failure and unexpected close outcomes to use the common breach path. Poisoned close requests also revoke an unexpectedly active preserved session and latch immediately. Poisoned cleanup never reports success. A new forced-drift regression asserts the route is no longer Open before S2 returns and remains gated through pause/failsafe and later teardown.
+
+C28 weights now favor preparation and step operations over permanent latches, with explicit minimums of 300 seeds reaching Sharing and 1000 operations in Sharing. The exact pending drain is checked against both the coordinator and a cloned lifecycle. The C22 assertion now describes its conservative coordinator-side rejection rather than claiming the model returns the same category for an old ticket.
+
+All 31 coordinator tests pass on Windows and native WSL Linux after corrections. Strict all-target clippy passes on both hosts, Apple Silicon cross-clippy passes, and Linux's 14 unchanged agent tests pass. The earlier full-script checkpoint remains scoped to its pre-correction revision; focused checks cover these changes. Acceptance is software simulation only. No production factory, agent wiring, native input, authority or readiness is established.
+
+Recorded review bounds remain: the poisoned breach path preserves a fault-closed session while the lifecycle is already latched, refining I3 as documented in ADR0013; pending drain duplicates still receive the model's rejection; exhaustion is tested at the isolated allocator rather than an injected global counter; late chord covers the mid-close fault class; poisoned servicing can conservatively end by timeout. ADR0014 has not softened cleanup success. Native sharing remains disabled.
+
 ## Current software keyboard-route acceptance, 2026-11-17
 
 This checkpoint supersedes earlier pending 0011a acceptance statements below. Independent Opus re-review accepts the callback, worker and owner cores against ADR0011 sections 3-5 and ADR0012 sections 3-5 as software only. It found no remaining acceptance blocker. Exact release construction, cleanup error handling, drain fences, gate wiring, terminal faults and correlated bounded acknowledgements are accepted. The isolated integration-test counting allocator is explicitly accepted as the A32 exception; library source still forbids unsafe code.

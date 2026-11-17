@@ -37,11 +37,15 @@ const SCANS: [u32; 3] = [super::SCAN_Q, super::SCAN_LCTRL, super::SCAN_LSHIFT];
 fn c28_deterministic_sequences_hold_invariants_and_settle() {
     const SEEDS: u64 = 1000;
     const OPS: u64 = 64;
+    let mut sharing_seeds = 0;
+    let mut sharing_operations = 0;
     for seed in 0..SEEDS {
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15 ^ (seed.wrapping_mul(0xBF58_476D_1CE4_E5B9)));
         let mut c = new_coordinator(u128::from(seed) + 1);
+        let mut reached_sharing = false;
         for _ in 0..OPS {
-            let op = rng.below(8);
+            // Permanent latches are rare enough to exercise live routes.
+            let op = weighted_operation(&mut rng);
             match op {
                 0 => {
                     let _ = call_resume(&mut c, TEST_READINESS_FIXTURE);
@@ -95,7 +99,12 @@ fn c28_deterministic_sequences_hold_invariants_and_settle() {
                 }
                 _ => unreachable!("eight operations"),
             }
+            if c.lifecycle.phase() == Phase::Sharing {
+                reached_sharing = true;
+                sharing_operations += 1;
+            }
         }
+        sharing_seeds += u64::from(reached_sharing);
         // A final pause plus up to 64 steps settles the machine.
         let _ = call_pause(&mut c);
         for _ in 0..64 {
@@ -118,5 +127,26 @@ fn c28_deterministic_sequences_hold_invariants_and_settle() {
             "seed {seed} ended {phase:?} without a gate"
         );
         super::check_invariants(&c);
+    }
+    assert!(
+        sharing_seeds >= 300,
+        "only {sharing_seeds} seeds reached Sharing"
+    );
+    assert!(
+        sharing_operations >= 1000,
+        "only {sharing_operations} operations in Sharing"
+    );
+}
+
+fn weighted_operation(rng: &mut Xorshift) -> u64 {
+    match rng.below(64) {
+        0..=15 => 0,
+        16..=39 => 1,
+        40..=43 => 2,
+        44 => 3,
+        45 => 5,
+        46 => 4,
+        47..=55 => 6,
+        _ => 7,
     }
 }

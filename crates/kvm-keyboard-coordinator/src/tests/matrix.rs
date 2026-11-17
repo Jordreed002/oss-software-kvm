@@ -940,7 +940,7 @@ fn c22_drained_while_waiting_for_preparation_is_rejected() {
     assert_eq!(
         c.complete_drained(d1, true),
         Err(ModelRejected::PreparationOutstanding),
-        "the model would reject it with PreparationOutstanding"
+        "the coordinator rejects all completions while preparation is outstanding"
     );
     assert_eq!(lifecycle_of(&c), lifecycle_before);
     assert_eq!(format!("{:?}", c.slot), slot_before);
@@ -1180,6 +1180,39 @@ fn c27_unlisted_pairs_poison_without_panic() {
     assert!(session_state_of(&c).is_none());
     assert_eq!(c.factory.assembles, 1, "no further factory call");
     check_invariants(&c);
+}
+
+#[test]
+fn activated_route_is_revoked_before_returning_from_preparation_drift() {
+    for cancelled in [false, true] {
+        let mut c = new_coordinator(987);
+        call_resume(&mut c, TEST_READINESS_FIXTURE).expect("prepare");
+        call_step(&mut c, TEST_READINESS_FIXTURE);
+        if cancelled {
+            let _ = c.lifecycle.pause(); // drift without setting the slot fence
+        } else {
+            c.lifecycle = Lifecycle::new(988);
+        }
+        call_step(&mut c, TEST_READINESS_FIXTURE);
+        assert!(c.poisoned);
+        assert!(c.lifecycle.is_latched());
+        let session = c
+            .breach_session
+            .as_ref()
+            .expect("session retained for drain");
+        assert!(matches!(session.state(), SessionState::Draining { .. }));
+        assert_ne!(
+            session.route_gate().snapshot().mode,
+            kvm_keyboard_route::GateMode::Open
+        );
+        call_pause(&mut c);
+        call_failsafe(&mut c);
+        for _ in 0..16 {
+            call_step(&mut c, TEST_READINESS_FIXTURE);
+        }
+        assert!(c.breach_session.is_none());
+        assert_eq!(c.factory.assembles, 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
