@@ -270,3 +270,27 @@ Corrected-run whole-batch durations in nanoseconds:
 | Movement inside display | 17,700 | 17,800 | 21,100 |
 
 These are synthetic whole-batch observations, including pool indexing, black_box, checksum, loop and timer overhead. Dividing a batch statistic by 4096 gives an amortized batch cost, not an individual-event percentile, a standalone raw-function upper bound, or physical latency. Thirty samples give a noisy p95. Decimal display precision is not timer resolution. There is no allocation instrumentation, hardware/power/thermal characterization, authenticated transport, native injection or release-budget acceptance. This is harness acceptance and a scoped observation only. Earlier uncorrected runs are not used as current measurement evidence.
+
+## Standard channel publication allocation experiment, 2026-11-17
+
+Standalone scripts/probes/std-publication-allocations.rs instruments only this test binary. Its counting allocator is adapted from the accepted foundation allocation test, blob ae228396e62f4b2f575f6aec7a95be0496e09534, under this repository's MIT OR Apache-2.0 licence. Each thread independently proves instrumentation with a positive-control heap allocation. Const-initialized thread-local counters exclude harness allocations on other threads. Allocation, zeroed-allocation and reallocation calls are counted; bytes and deallocation calls are not.
+
+Actual Windows command:
+
+```text
+rustc --edition 2021 -D warnings -O --test scripts/probes/std-publication-allocations.rs -o target/publication-probe/std-publication-allocations.exe
+target/publication-probe/std-publication-allocations.exe --nocapture
+```
+
+Windows used rustc 1.97.1. WSL Linux used rustc 1.100.0 with equivalent flags, the existing isolated Rust/Cargo homes, and its own output executable. Both ran two passing tests. The copied counting helper is the only unsafe code, forwarding unchanged allocator arguments to System with safety comments; no production allocation behavior is changed.
+
+Both hosts reported:
+
+```text
+capacity=8 allocation_calls: construction=2 first_successful_try_send=0 full_try_send=0 disconnected_try_send=0
+capacity=8 warmup_operations=128 measured_operations=10000 sender_allocation_calls: warmup=0 measured=0; receiver_allocation_calls: warmup=2 measured=0
+```
+
+The two-thread test measures only try_send on the producer and recv_timeout on the consumer, one u64 value at a time. Ready/completed barriers, thread creation, assertions and counters are outside the counted operations. Every sent value is checked in order. The 128 warmup calls are measured separately, followed by 10,000 calls on each thread. A one-second receive deadline is test liveness scaffolding, not an input scheduling recommendation. Full and disconnected sender paths are measured separately with value preservation checked.
+
+This is evidence for these std implementations, capacity and synthetic schedule only. It does not prove zero allocations for arbitrary contention, payload destruction, native callbacks or future standard libraries; it is not a lock-freedom, hard-real-time, wakeup-latency or throughput result. Receiver warmup allocations show why preparation must account for thread-local initialization. No production publication channel is selected by this probe alone, and no capture or injection was run.
