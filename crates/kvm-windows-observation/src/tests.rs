@@ -1033,6 +1033,75 @@ fn preparation_read_timestamp_at_deadline_never_calls_platform() {
 }
 
 #[test]
+fn acquisition_rechecks_stop_after_bookkeeping() {
+    use lifecycle::TestAcquire;
+    struct StopClock<'a> {
+        reads: Cell<usize>,
+        control: &'a Control,
+    }
+    impl Clock for StopClock<'_> {
+        fn now(&self) -> u64 {
+            let reads = self.reads.get();
+            self.reads.set(reads + 1);
+            if reads > 0 {
+                self.control.stop(StopReason::Cancelled);
+            }
+            0
+        }
+    }
+    for action in [
+        TestAcquire::Registration(Setup::Keyboard),
+        TestAcquire::Token,
+        TestAcquire::Desktop,
+    ] {
+        let shared = Shared::default();
+        let clock = StopClock {
+            reads: Cell::new(0),
+            control: &shared.control,
+        };
+        let platform_clock = FakeClock::default();
+        let mut platform = FakePlatform::new(&shared, &platform_clock);
+        assert!(!lifecycle::test_prepare_acquisition(
+            &shared,
+            &clock,
+            &mut platform,
+            action
+        ));
+        assert_eq!(platform.log, Vec::<Action>::new());
+        assert_eq!(shared.control.stopped(), Some(StopReason::Cancelled));
+    }
+}
+
+#[test]
+fn peek_decision_uses_one_timestamp_and_latches_expiry() {
+    struct BoundaryClock(Cell<u64>);
+    impl Clock for BoundaryClock {
+        fn now(&self) -> u64 {
+            let now = self.0.get();
+            self.0.set(now + 1);
+            now
+        }
+    }
+    let shared = Shared::default();
+    let _keyboard = collecting(&shared);
+    assert!(shared.control.publish_desktop(LEASE - MS));
+    let clock = BoundaryClock(Cell::new(LEASE - 1));
+    assert!(lifecycle::poll_before_sample(
+        &shared,
+        &clock,
+        LEASE + SAMPLE
+    ));
+    assert_eq!(clock.0.get(), LEASE, "the whole decision reads time once");
+    assert!(!lifecycle::poll_before_sample(
+        &shared,
+        &clock,
+        LEASE + SAMPLE
+    ));
+    assert_eq!(shared.control.stopped(), Some(StopReason::LeaseExpired));
+    assert!(!shared.control.is_collecting());
+}
+
+#[test]
 fn callback_passes_exact_arguments_for_every_eligibility_branch() {
     let shared = Shared::default();
     let keyboard = collecting(&shared);

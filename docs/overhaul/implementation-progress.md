@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Observer preparation and pump guards corrected, 2026-11-17
+
+Fresh Sol review confirms the WTS ownership, late desktop freshness and preparation-read fixes close the original cases. It identified two additional paths: setup/token-open/desktop-bind could start after stop during bookkeeping, and the pump's two clock readings could observe lease expiry yet still permit a peek. Root added a post-bookkeeping guard to each acquisition and uses one timestamp for the whole peek decision, latching expiry before any peek.
+
+Two more deterministic tests assert skipped platform acquisition after stop and a single clock reading across the lease-boundary poll decision. The observer now has 27 passing fake tests on Windows and native WSL Linux, with strict host clippy, Windows feature compilation and binary build, Apple cross-clippy and formatting passing. Test-only helpers remain absent from normal builds. A fresh independent Sol recheck is active. Source acceptance and physical execution remain withheld; no native binary was executed.
+
 ## Windows observation probe source corrected under renewed review, 2026-11-17
 
 Sol delivered the opt-in kvm-windows-observation crate, one additive lock node and no existing-crate edits. The default build has no native entry. Its driver requires native-observation, is excluded from test execution, and emits aggregate/categorical reports. Root added the package to both rebuild scripts and an explicit WindowsObservation lane that runs fake library tests, feature lint and a compile-only binary build. No probe mode was executed.

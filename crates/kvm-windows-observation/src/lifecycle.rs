@@ -527,6 +527,10 @@ fn check_token(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) -> b
         return false;
     }
     shared.update(|details| details.token_open = Step::InFlight);
+    if !before_prepare(shared, clock) {
+        shared.update(|details| details.token_open = Step::NotAttempted);
+        return false;
+    }
     let opened = os.open_token();
     shared.update(|details| details.token_open = step_result(opened));
     before_prepare(shared, clock);
@@ -632,6 +636,10 @@ fn bind_desktop(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) -> 
         return false;
     }
     shared.update(|details| details.desktop_binding = Step::InFlight);
+    if !before_prepare(shared, clock) {
+        shared.update(|details| details.desktop_binding = Step::NotAttempted);
+        return false;
+    }
     let binding = os.borrow_desktop();
     let completed = clock.now();
     shared.update(|details| {
@@ -707,6 +715,10 @@ fn setup(shared: &Shared, clock: &impl Clock, os: &mut impl Platform, action: Se
         return false;
     }
     shared.update(|details| *action.step(&mut details.registrations) = Step::InFlight);
+    if !before_prepare(shared, clock) {
+        shared.update(|details| *action.step(&mut details.registrations) = Step::NotAttempted);
+        return false;
+    }
     let result = os.setup(action);
     shared.update(|details| *action.step(&mut details.registrations) = step_result(result));
     if !before_prepare(shared, clock) {
@@ -717,6 +729,28 @@ fn setup(shared: &Shared, clock: &impl Clock, os: &mut impl Platform, action: Se
         return false;
     }
     true
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestAcquire {
+    Registration(Setup),
+    Token,
+    Desktop,
+}
+
+#[cfg(test)]
+pub(crate) fn test_prepare_acquisition(
+    shared: &Shared,
+    clock: &impl Clock,
+    os: &mut impl Platform,
+    action: TestAcquire,
+) -> bool {
+    match action {
+        TestAcquire::Registration(action) => setup(shared, clock, os, action),
+        TestAcquire::Token => check_token(shared, clock, os),
+        TestAcquire::Desktop => bind_desktop(shared, clock, os),
+    }
 }
 
 fn pump_wait(shared: &Shared, os: &mut impl Platform, nanos: u64) -> PumpWait {
@@ -852,7 +886,10 @@ fn prepare(shared: &Shared, clock: &impl Clock, os: &mut impl Platform, mode: Mo
 }
 
 fn within_collection(shared: &Shared, clock: &impl Clock) -> bool {
-    let now = clock.now();
+    within_collection_at(shared, clock.now())
+}
+
+fn within_collection_at(shared: &Shared, now: u64) -> bool {
     match shared.control.phase() {
         Phase::AwaitingOwner if now >= PREPARE => shared.control.stop(StopReason::PrepareDeadline),
         Phase::Collecting if now >= LEASE => shared.control.stop(StopReason::LeaseExpired),
@@ -866,7 +903,17 @@ fn within_collection(shared: &Shared, clock: &impl Clock) -> bool {
         }
         _ => (),
     }
-    shared.live(clock)
+    if shared.control.is_stopped() {
+        shared.observe_stop(now);
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn poll_before_sample(shared: &Shared, clock: &impl Clock, next_sample: u64) -> bool {
+    let now = clock.now();
+    within_collection_at(shared, now) && (!shared.control.is_collecting() || now < next_sample)
 }
 
 fn pump(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) {
@@ -895,10 +942,7 @@ fn pump(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) {
                 drain(
                     shared,
                     os,
-                    || {
-                        within_collection(shared, clock)
-                            && (!shared.control.is_collecting() || clock.now() < next_sample)
-                    },
+                    || poll_before_sample(shared, clock, next_sample),
                     || within_collection(shared, clock),
                 );
             }
