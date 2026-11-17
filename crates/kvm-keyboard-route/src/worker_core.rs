@@ -20,7 +20,7 @@ use kvm_foundation::{
 use kvm_input_engine::{
     ConsumeError, EngineSnapshot, EnqueueError, FaultReason, InputEngine, RouteEpoch,
 };
-use kvm_input_windows::{Event, InjectionError, Transition as WinTransition};
+use kvm_input_windows::{Event, InjectionError, KeyRelease, Transition as WinTransition};
 use kvm_keymap::HidKey;
 use kvm_session_gate::{Epoch, Gate, Reservation};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -66,27 +66,54 @@ impl From<InjectionError> for SinkError {
 /// way to construct a Down through this type, and [`Sink::submit_release`] is
 /// the only effect path that accepts it (ADR 0011 §6, D13).
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Release(HidKey);
+pub struct Release {
+    control: HeldControl,
+    key: KeyRelease,
+}
+
+/// Closed invariant failures when converting the loopback held-set head.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseBuildError {
+    NotKeyboard,
+    ForeignDevice,
+    InvalidUsage,
+    UnsupportedKey,
+}
 
 impl Release {
     /// Builds a release from a held control, converting the loopback key code
     /// back through `HidKey::from_usage`; failure is a fault per ADR 0011 §1.
     /// Pointer buttons are out of scope for this increment and return `None`.
     #[must_use]
-    pub const fn from_held(control: HeldControl) -> Option<Self> {
-        match control {
-            HeldControl::Key { code, .. } => match HidKey::from_usage(code.raw()) {
-                Some(key) => Some(Self(key)),
-                None => None,
-            },
-            HeldControl::Button { .. } => None,
+    pub fn from_held(control: HeldControl) -> Option<Self> {
+        Self::try_from_held(control).ok()
+    }
+
+    /// Preserves the exact held-set head and validates the loopback convention.
+    /// # Errors
+    /// Rejects buttons, a foreign device, an invalid usage or a non-injectable key.
+    pub fn try_from_held(control: HeldControl) -> Result<Self, ReleaseBuildError> {
+        let HeldControl::Key { device, code } = control else {
+            return Err(ReleaseBuildError::NotKeyboard);
+        };
+        if device.raw() != LOOPBACK_DEVICE_RAW {
+            return Err(ReleaseBuildError::ForeignDevice);
         }
+        let key = HidKey::from_usage(code.raw()).ok_or(ReleaseBuildError::InvalidUsage)?;
+        let key = KeyRelease::new(key).map_err(|_| ReleaseBuildError::UnsupportedKey)?;
+        Ok(Self { control, key })
     }
 
     /// The key this release will submit.
     #[must_use]
-    pub const fn key(self) -> HidKey {
-        self.0
+    pub const fn key(self) -> KeyRelease {
+        self.key
+    }
+
+    /// The exact control peeked from the held set, used for confirmation.
+    #[must_use]
+    pub const fn control(self) -> HeldControl {
+        self.control
     }
 }
 
@@ -382,8 +409,10 @@ impl Sink for FakeSink {
         self.maybe_block();
         self.calls = self.calls.saturating_add(1);
         self.journal.calls.fetch_add(1, Ordering::Relaxed);
-        self.journal
-            .note(SinkRecordKind::Release, release.key().usage());
+        let HeldControl::Key { code, .. } = release.control() else {
+            return Err(SinkError::UnsupportedKey);
+        };
+        self.journal.note(SinkRecordKind::Release, code.raw());
         match self.answer() {
             Ok(()) => {
                 self.journal.releases.fetch_add(1, Ordering::Relaxed);
@@ -948,7 +977,11 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
 
     fn on_activate(&mut self, gate: Epoch) -> WorkerAck {
         let held = self.held.len();
-        if matches!(self.route, WorkerRoute::Active { .. }) {
+        if !matches!(self.route, WorkerRoute::Idle)
+            || self.signals.faulted().is_some()
+            || !self.held.is_empty()
+            || !self.route_gate.is_current(gate)
+        {
             return WorkerAck::Activated {
                 applied: false,
                 held,
@@ -1044,8 +1077,13 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
         let Some(head) = self.held.peek_release() else {
             return match self.held.finish_cleanup(token) {
                 Ok(()) => {
-                    self.route = WorkerRoute::Idle;
-                    self.signals.set_mode(0);
+                    if let Some(fault) = self.signals.faulted() {
+                        self.route = WorkerRoute::Faulted(fault);
+                        self.signals.set_mode(4);
+                    } else {
+                        self.route = WorkerRoute::Idle;
+                        self.signals.set_mode(0);
+                    }
                     self.cleanup = None;
                     CleanupStep::Done(CleanupOutcome::Clean)
                 }
@@ -1062,6 +1100,11 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
         if self.clock.now().as_nanos() >= deadline_nanos {
             return CleanupStep::Done(CleanupOutcome::Incomplete);
         }
+        let Ok(release) = Release::try_from_held(head) else {
+            self.signals
+                .record_fault(WorkerFault::ReleaseUnrepresentable);
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        };
         // A stale or refused cleanup token fails the pass closed: the pass
         // never invents authority (A20).
         let Ok(reservation) = self.cleanup_gate.reserve(token) else {
@@ -1070,14 +1113,10 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
         if !reservation.is_current() {
             return CleanupStep::Done(CleanupOutcome::Incomplete);
         }
-        let Some(release) = Release::from_held(head) else {
-            self.signals
-                .record_fault(WorkerFault::ReleaseUnrepresentable);
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
-        };
-        if let Ok(()) = self.sink.submit_release(&reservation, release) {
+        let outcome = self.sink.submit_release(&reservation, release);
+        if let Ok(()) = outcome {
             self.signals.add_cleanup_release();
-            match self.held.confirm_release(token, head) {
+            match self.held.confirm_release(token, release.control()) {
                 Ok(()) => {
                     if let Some(progress) = self.cleanup.as_mut() {
                         progress.head_attempts = 0;
@@ -1088,6 +1127,16 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
             }
         } else {
             self.signals.add_cleanup_failure();
+            match outcome {
+                Err(SinkError::StaleReservation) => {
+                    return CleanupStep::Done(CleanupOutcome::Incomplete);
+                }
+                Err(SinkError::UnsupportedKey) => {
+                    self.signals.record_fault(WorkerFault::EffectUnsupported);
+                    return CleanupStep::Done(CleanupOutcome::Incomplete);
+                }
+                Err(SinkError::NativeRejected) | Ok(()) => {}
+            }
             if let Some(progress) = self.cleanup.as_mut() {
                 progress.head_attempts = progress.head_attempts.saturating_add(1);
             }
@@ -1116,10 +1165,14 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
     /// Terminal fault: latch the signals, mirror the mode, fault the route
     /// gate best-effort (a winning close is not an error).
     fn fault(&mut self, gate: Epoch, fault: WorkerFault) {
+        self.signals.record_fault(fault);
+        if let WorkerRoute::Active { route, .. } = self.route {
+            let _ = self.engine.close(route);
+            while let Ok(Some(_)) = self.engine.discard_one() {}
+        }
         let _ = self.route_gate.fault(gate);
         self.route = WorkerRoute::Faulted(fault);
         self.signals.set_mode(4);
-        self.signals.record_fault(fault);
     }
 }
 
@@ -1128,6 +1181,10 @@ impl<S: Sink, C: Clock> fmt::Debug for WorkerCore<S, C> {
         formatter.write_str("WorkerCore([REDACTED])")
     }
 }
+
+#[cfg(test)]
+#[path = "worker_cleanup_tests.rs"]
+mod cleanup_contract_tests;
 
 /// Maps an admission rejection to its worker fault.
 const fn admission_fault(error: EnqueueError) -> WorkerFault {
