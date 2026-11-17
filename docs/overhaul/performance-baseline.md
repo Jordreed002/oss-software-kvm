@@ -299,13 +299,15 @@ This is evidence for these std implementations, capacity and synthetic schedule 
 
 The gate's new publication_allocations integration test extends the standalone u64 probe to real Arc-backed Reservation payloads. Windows Rust1.97.1 and WSL Linux Rust1.100 pass. Each thread has an allocator positive control. After 128 warmup operations, 10,000 producer reserve/try_send operations and 10,000 consumer receive/current-check/drop operations allocate zero times on the tested paths. Ordered payloads, zero residual count and final drain are asserted. Preparation and barriers are excluded from counting, and warmup is not asserted allocation-free. No production implementation or synchronization choice is changed. This closes only the real-reservation payload gap in the allocation experiment, not the full callback performance requirements.
 
-## Publication timing experiment awaiting review, 2026-11-17
+## Publication timing experiment reviewed within scope, 2026-11-17
 
 Coordinator added an opt-in gate benchmark, cargo bench --locked --offline -p kvm-session-gate --bench publication. At HEAD ed0e31d with only the new benchmark/manifest changes, source blob b4af9b7b6d43240149bb3b6e7d84c5b553156182 was compiled under Cargo's optimized bench profile on Windows Rust1.97.1. One event-channel producer reserves a live Gate epoch and try_sends a Reservation-carrying frame. The measured region includes reserve, publication and result conversion. Control-channel coordination and sample storage are outside timing. Every ordered frame and current guard is checked; final in-flight count and drain are verified.
 
 Each of two synthetic schedules uses capacity128,128warmup attempts and4096measured successful attempts. In the first, the consumer cannot enter receive until after publication timing ends. In the second it signals that it is about to receive; preemption can occur before receive, so this is expressly not a proven parked-consumer experiment. Control handshakes use try_send and five-second bounded receives so scaffold failure does not leave an unbounded barrier wait.
 
-One Windows run observed sender reserve+try_send durations in nanoseconds:
+The producer waits for completion after every send, so the event channel holds at most one frame. Capacity128 is a configuration value, not observed occupancy. Near-full/full queues and competing gate-counter acquisitions are outside this experiment. The receive-ready schedule includes any wakeup work performed by try_send if the receiver has parked, without establishing whether it did.
+
+One Windows run observed sender reserve+try_send durations in nanoseconds. This abridged excerpt omits the capacity, warmup and sample-count fields printed on each line:
 
 ```text
 consumer_gated_until_after_publication: min=0 median=100 p95=100 p99=100 max=200
@@ -314,4 +316,6 @@ consumer_signalled_receive_ready_not_proven_parked: min=0 median=200 p95=400 p99
 
 These are single-call observations including Instant overhead and timer quantization. Zero means below resolution, not zero work. The sample p99 is nearest rank and not a stable native tail metric or upper bound. No physical callback, sink, encryption or cross-host path is measured. No Linux timing comparison or hardware/power/thermal characterization is claimed.
 
-Strict Windows and Apple cross-clippy plus focused formatting pass. The independent Opus review request returned "user cancelled", so the harness and observations remain unaccepted experimental evidence. This does not close ADR0011D5: parked-consumer behavior, timing budgets, native callback scheduling, lock freedom and native readiness remain unproven.
+Strict Windows and Apple cross-clippy plus focused formatting pass. Renewed independent Opus review found no blocker and accepts the harness within this stated experimental scope. The reviewer ran three Windows benchmarks with all assertions passing, strict all-target clippy and formatting. Gated medians were 100 ns; receive-ready medians were 200-300 ns. Maxima varied from 200-2400 ns and 1900-7200 ns respectively; a single-run maximum is not a characteristic limit. These review runs are separate observations and do not replace the original run above.
+
+This does not close ADR0011D5: parked-consumer behavior, timing budgets, native callback scheduling, lock freedom and native readiness remain unproven.

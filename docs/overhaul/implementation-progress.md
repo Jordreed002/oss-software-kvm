@@ -12,7 +12,13 @@ The rebuild scripts now include kvm-keyboard-route, its default compile-fail doc
 
 Windows `scripts/check-rebuild.ps1 -MacOS -WindowsInjection` and WSL Linux `scripts/check-rebuild.sh --macos` both pass after these corrections. Each runs 48 keyboard-route library tests, 10 default allocation tests, the absent-setter doctest and 10 explicit test-support allocation tests, along with the other selected rebuild packages, formatting and strict clippy. Windows additionally passes 20 fake-effect/record-construction injection tests and installed Apple Silicon cross-clippy. Linux skips Apple compilation because its toolchain has no Apple target. No native Mac execution is inferred.
 
-Native 0011b remains blocked on the decisions and physical evidence in ADR0011. No hook, application GUI, screenshot capture or native input was run. The full rebuild remains incomplete. The separate publication timing experiment is under renewed independent review and is not accepted by this checkpoint.
+Native 0011b remains blocked on the decisions and physical evidence in ADR0011. No hook, application GUI, screenshot capture or native input was run. The full rebuild remains incomplete. The separate publication timing experiment has now received limited acceptance as recorded below; it closes no native readiness gate.
+
+## Publication benchmark review accepted within scope, 2026-11-17
+
+Renewed independent Opus review found no blocker in the timing experiment at source blob b4af9b7b6d43240149bb3b6e7d84c5b553156182. Three scratch-target Windows benchmark runs pass all ordered-frame, current-reservation and final-drain assertions. Strict all-target clippy and focused formatting pass. The reviewer verified percentile arithmetic, timed operations, bounded handshakes and recorded source identity. No source logic changed for acceptance.
+
+Coordinator added the review's occupancy and reporting limits to performance-baseline.md. The configured capacity is 128, but the completion handshake limits occupancy to one. The displayed result block is abridged; maxima vary across runs. Receive-ready timing includes wakeup work if the receiver has parked, without proving it has. Acceptance covers only this synthetic benchmark. ADR0011D5 remains open, with no lock-freedom, timing-budget or native acceptance inferred.
 
 ## Current superseding checkpoint at eefc899, 2026-11-17
 
