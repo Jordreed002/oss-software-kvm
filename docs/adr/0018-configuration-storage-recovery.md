@@ -1,6 +1,6 @@
 # ADR 0018: Committed layout storage and recovery
 
-- **Status:** Proposed Stage 1 implementation contract, coordinator-reviewed, 2026-11-17. It addresses accepted
+- **Status:** Accepted Stage 1 model; Stage 2 implementation contract pending, 2026-11-17. It addresses accepted
   [ADR 0017](0017-committed-configuration-topology.md) §10 and blocker **C1** for the bounded
   committed layout only. It authorizes, after root review, one pure software stage (**Stage 1**,
   §13): a `no_std` codec, write planner, outcome classifier and recovery planner, a fake-filesystem
@@ -419,7 +419,7 @@ The crate has no callers outside itself (G2), and the doctest and tests change w
 | --- | --- |
 | I/O error before `ReplacePrimary` (disk full, permission, sharing violation on the temp file) | The read-back shows the prior image, so the result is `NotReserved` or `NotApplied`. The previous committed map is kept. |
 | Error at `ReplacePrimary` (for example antivirus holding the primary on Windows) or at `SyncDirectory` | Reserve phase: `NotReserved` if the read-back shows prior or expected bytes, otherwise `Indeterminate`. Content phase: `Indeterminate`. Recovery classifies it on a new instance; a weaker-profile power loss may roll back the reservation. |
-| Process killed at any step | At the next `open`, recovery yields the prior or the expected image of the interrupted phase (O1 on POSIX). A torn temp is ignored. The restored `reserved` covers every revision whose content phase was issued. |
+| Process killed at any step | At the next open, recovery yields the profile-allowed prior/expected image, Fresh where section8 permits, or Blocked for absent primary plus ambiguous temp. In particular, a kill before the first replace can leave an empty temp and permanently block this stage until the future explicit reset path. A torn temp is ignored only when a valid primary exists. The restored `reserved` covers every revision whose content phase was issued. |
 | Power loss after `Applied` on Linux or macOS (directory sync completed) | Expected to recover `expected` if the device honors flushes (O2, O3, O4). Not accepted until B-D2. |
 | Power loss after `Applied` on Windows | It may recover `prior`, because the rename has no documented write-through or directory flush (O5, O8). The committed map would roll back and the reservation mark could fall. Recorded gap B-D1. |
 | Corrupt, truncated or zero-length primary after a crash | `Blocked`. The bytes are preserved, and no owner is restored. |
@@ -497,7 +497,7 @@ and a crash at any point, then runs `recover` and `ConfigOwner::restore`.
 
 | # | Required |
 | --- | --- |
-| C1 | For every phase, every error step and every crash point (before and after each step, after the read-back, after `finish_commit`), under both profiles: under DirSynced recovery is Fresh/Restorable with the prior or expected phase image. Under RenameMayRevert it may also recover the attempt's original durable pre-reservation image. The allowed set is those complete images only, never a mixed image. |
+| C1 | For every phase, every error step and every crash point (before and after each step, after the read-back, after `finish_commit`), under both profiles: under DirSynced recovery is Fresh/Restorable with the prior or expected phase image, or Blocked(PrimaryMissingWithAmbiguousTemp) when a fresh store has no primary and ambiguous staging content. Under RenameMayRevert it may also recover the attempt's original durable pre-reservation image or block with absent primary and ambiguous temp after content-phase rollback. This is not limited to a temp torn before the first replace. The allowed set is those complete images only, never a mixed image. |
 | C2 | Reserve before content: under DirSynced after successful reservation, every content-phase crash recovers `reserved >= R`. Under RenameMayRevert, explicitly demonstrate a branch recovering below R and label it B-D1, never assert the stronger guarantee. **Negative control:** a test-only mutant that skips the reserve phase shows that a crash can recover `reserved < R`. This proves the matrix detects the hazard. |
 | C3 | `Applied` then a crash under `DirSynced` recovers `expected`. Under RenameMayRevert it may recover the original durable pre-reservation image, the reserved image or expected content. The fake assumes atomic visibility; absence of corruption in this model is not a Windows guarantee. Name the B-D1 rollback/reuse gap explicitly. |
 | C4 | NotReserved/NotApplied then a crash may recover the prior image or a reservation-only image allowed by the profile. The attempted new committed map never appears; the prior committed map is preserved. |
@@ -505,7 +505,7 @@ and a crash at any point, then runs `recover` and `ConfigOwner::restore`.
 | C6 | A torn or garbage temp file is never authoritative when a primary is present. With the primary absent it is either `Fresh` (a committed-none image) or `Blocked(PrimaryMissingWithAmbiguousTemp)`. |
 | C7 | An injected bit flip, truncation or zero length in the primary → `Blocked`. No write follows, and the fake's bytes are unchanged. |
 | C8 | A future-version primary → `Blocked(FutureVersion)`, with no write and byte-identical preservation. |
-| C9 | A scripted run of 200 or more commits with random errors, crashes and restarts, from a fixed seed with no clock: committed revisions across all restarts strictly increase and never repeat, and every restored layout equals the last `Applied` or a later in-flight one, never an earlier one, under `DirSynced`. |
+| C9 | A scripted run of 200 or more commits with random errors, crashes and restarts, from a fixed seed with no clock: Applied committed revisions strictly increase and never repeat under DirSynced. Each restore is at or above the last Applied revision and matches the latest layout prepared at its revision. Restores themselves need not be monotonic: an OS-visible Indeterminate content revision can be restored on a clean restart, then roll back to the last Applied content on power loss. Every successfully Reserved revision must not be issued again, asserted independently. |
 
 No Stage 1 test touches a real file, the OS, a thread, a process, a clock or a native API.
 
@@ -574,8 +574,7 @@ Stage 2 tests use only unique subdirectories under `std::env::temp_dir()`:
 - a directory that doesn't exist, and a read-only directory where the platform allows it, giving
   `NotReserved`,
 - a **process-kill loop**: the test binary re-runs itself as a child, commits in a loop and is
-  killed at random. Every reopen must give `Restorable` with an image the child wrote, and strictly
-  increasing revisions.
+  killed at random. Every reopen must classify according to section8. A valid primary gives Restorable with an image the child wrote; an interrupted first write may give Fresh or Blocked. Blocked bytes must remain unchanged and no further write is permitted. Applied revisions must increase within the supported interruption model, not every restored observation.
 
 Kill tests are process-interruption evidence. They are not power-loss evidence. Stage 2 also
 records, as an observation and not an assertion, whether the Apple directory `sync_all` succeeds

@@ -1461,6 +1461,7 @@ fn c9_scripted_220_commits() {
     // Every revision that ever reached a prepare, with its east offset, so
     // a restored layout can be identified exactly.
     let mut layouts: Vec<(u64, f64)> = Vec::new();
+    let mut successful_reservations = Vec::new();
     let mut commits = 0u32;
 
     while commits < 220 {
@@ -1503,15 +1504,7 @@ fn c9_scripted_220_commits() {
                         // exactly that revision (a revision number can be
                         // reissued after a crash only while it was never
                         // committed).
-                        let restored_x = layout.display(key(HOST_EAST, 2)).map(Rect::x);
-                        assert!(
-                            layouts
-                                .iter()
-                                .filter(|(recorded, _)| *recorded == value)
-                                .any(|(_, recorded_x)| Some(*recorded_x) == restored_x),
-                            "the restored layout at revision {value} matches a \
-                             layout prepared at that revision"
-                        );
+                        assert_latest_layout(&layouts, value, &layout);
                     }
                     adapter = Some(image);
                     owner = Some(restored_owner(instance, committed, image.reserved()));
@@ -1535,6 +1528,11 @@ fn c9_scripted_220_commits() {
             content,
         );
         layouts.push((revision, east_x));
+        record_reservation(
+            &mut successful_reservations,
+            revision,
+            outcome.reserve_report,
+        );
 
         if outcome.died {
             need_restart = true;
@@ -1565,6 +1563,29 @@ fn c9_scripted_220_commits() {
         "the script must exercise a substantial commit history"
     );
     assert!(layouts.len() >= 220);
+}
+
+fn record_reservation(seen: &mut Vec<u64>, revision: u64, outcome: Option<ReserveOutcome>) {
+    assert!(
+        !seen.contains(&revision),
+        "DirSynced reissued a successfully reserved revision"
+    );
+    if outcome == Some(ReserveOutcome::Reserved) {
+        seen.push(revision);
+    }
+}
+
+fn assert_latest_layout(layouts: &[(u64, f64)], revision: u64, layout: &StandardLayout) {
+    let expected = layouts
+        .iter()
+        .rev()
+        .find(|(r, _)| *r == revision)
+        .map(|(_, x)| *x);
+    assert_eq!(
+        layout.display(key(HOST_EAST, 2)).map(Rect::x),
+        expected,
+        "restored layout must match its revision's latest prepared value"
+    );
 }
 
 /// A pseudo-random phase script for C9: mostly clean, sometimes a failing

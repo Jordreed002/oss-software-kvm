@@ -6,6 +6,24 @@
 use super::*;
 
 #[test]
+fn recovery_checks_future_header_before_size_even_for_complete_read() {
+    let mut bytes = b"software-kvm-committed-layout 2\n".to_vec();
+    bytes.resize(BOUND + 1, b'x');
+    for complete in [false, true] {
+        assert!(matches!(
+            recover::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(
+                Observation::Present {
+                    bytes: &bytes,
+                    complete
+                },
+                Observation::Absent,
+            ),
+            Recovery::Blocked(BlockReason::FutureVersion(2))
+        ));
+    }
+}
+
+#[test]
 fn layout_error_debug_does_not_render_embedded_identity() {
     let key = kvm_layout::DisplayKey::new(
         kvm_layout::HostId::new(u128::MAX).unwrap(),

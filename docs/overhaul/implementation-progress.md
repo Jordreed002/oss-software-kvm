@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Layout storage Stage 1 accepted at model level, 2026-11-17
+
+Independent Opus review found no code blocker in checkpoint1d4c1d3 and recommends model-only acceptance after two ADR contradictions are resolved. Root amended C1, interruption handling and the future kill loop to allow Blocked when the primary is absent and staging content is ambiguous, including an interrupted first write. No reset path exists at this stage; blocked bytes remain preserved. C9 now requires monotonic Applied revisions and restores at or above the last Applied, rather than monotonicity of every visible Indeterminate recovery observation. It explicitly retains the stronger reserved-never-reissued rule under DirSynced.
+
+Root added the C9 reservation-reissue assertion and changed restored-layout comparison to the latest prepared value at that revision. Recovery now checks an oversized future-version prefix even when the max+1 read is marked complete, with a regression. All 24 layout-store tests plus its doctest pass on Windows and native WSL Linux; 31 restore-owner tests and four doctests pass on Windows, and the earlier full rebuild scripts cover both hosts. Strict host clippy and Apple cross-clippy pass after corrections. No filesystem or power-loss claim follows.
+
+Review coverage bounds remain explicit: the skip-reserve negative control is hand-built rather than injected through the full checker; DirSynced always reverts an unsynced rename, and temp fate coverage omits some old-content/missing-create outcomes. The loose ambiguous-temp acceptance was documented by phase/profile rather than claimed as a torn-before-first-replace case. Some count-precedence mutations lack dedicated tests. The fake models atomic complete-image replacement; it is not an OS proof. Stage 2 requires isolated-temp tests, truthful outcomes and separate review, with no production wiring or native input.
+
 ## Layout codec and recovery Stage 1 delivered under review, 2026-11-17
 
 GLM delivered kvm-layout-store with canonical ASCII/bit-exact geometry encoding, CRC, strict decoding, planners/classifiers, recovery and a fake-filesystem crash matrix. The only accepted-component amendment is ConfigOwner restore, RestoreInconsistent and optional committed inventory, with five additional restore tests. No real I/O or Stage 2 adapter exists. One additive lockfile node depends on the layout and committed-config crates only.

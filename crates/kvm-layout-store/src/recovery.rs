@@ -167,7 +167,7 @@ pub fn recover<const DISPLAYS: usize, const LINKS: usize>(
         },
         Observation::Unreadable => Recovery::Blocked(BlockReason::Unreadable),
         Observation::Present { bytes, complete } => {
-            if complete {
+            if complete && bytes.len() <= crate::max_encoded_len::<DISPLAYS, LINKS>() {
                 match decode::<DISPLAYS, LINKS>(bytes) {
                     Ok(image) => Recovery::Restorable { image, stale_temp },
                     Err(error) => Recovery::Blocked(block_reason(error)),

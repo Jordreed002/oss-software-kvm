@@ -14,6 +14,10 @@ Initial register, 2026-11-17. No legacy component is accepted for reuse yet. Can
 
 For every accepted component add source revision, exact retained files/symbols, license, reviewer, dependency impact, test commands/results and benchmark artifacts. Source-level tests are not physical latency, Windows/macOS permission or hardware acceptance evidence.
 
+## Layout store reference decision, 2026-11-17
+
+ADR0018 Stage 1 uses the accepted public kvm-layout and kvm-committed-config APIs, with the reviewed restore amendment, under this repository's MIT OR Apache-2.0 licence. The legacy kvm-config FileConfigStore is reviewed reference only; no implementation is copied and no dependency is added. Its primary-to-backup gap, default fallback and absence of persisted revision reservation are not retained. Temp/write/sync/replace as a general technique is not a source-code reuse claim. New pure codec/planner/recovery code has independent Opus model-level acceptance; tests and platform limits are in implementation progress. Actual filesystem and physical durability are not accepted by that review.
+
 ## Initial baseline check
 
 Coordinator ran `cargo test -p kvm-router -p kvm-topology -p kvm-input -p kvm-security --lib` on Windows on 2026-11-17. All four library suites passed. This establishes a limited legacy regression reference; it does not cover the full workspace or native input stacks. No new capture engine was activated.
