@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Layout storage and recovery Stage 1 contract, 2026-11-17
+
+Opus proposed ADR0018 for a pure bounded layout codec, write/recovery planner and fake-filesystem crash matrix, plus a reviewed restore amendment to ConfigOwner. The file adapter is a later stage, and call-completed writes are explicitly separate from physical power-loss acceptance. No real user path, production storage wiring, migration, identity store or native input is authorized by the first stage.
+
+Coordinator found and corrected contradictory crash guarantees before implementation: only the stronger DirSynced profile preserves a successfully reserved high-water mark. RenameMayRevert must demonstrate possible rollback and reuse, including the original durable pre-reservation image, rather than pass the stronger assertions. Revisions must remain internal until reservation succeeds; never-reserved internal numbers may be reused after restart. StoreId namespaces revisions only if a future caller actually supplies a fresh identity, and cannot itself detect deletion or identity reuse. The fake's atomic-visibility assumption is not a Windows guarantee.
+
+Stage 1 is ready for scoped implementation and independent review. Physical durability and the actual filesystem adapter remain gated separately. The restored inventory accessor becomes optional only with that implementation; no accepted public signature changes in this documentation checkpoint.
+
 ## Committed layout transaction owner accepted, 2026-11-17
 
 Independent Opus review found no blockers in kvm-committed-config and accepts ADR0017 as a pure in-memory transaction owner. It verified rejection order and immutability, exact drafts, immutable layout access, revision burning, single pending/use fences, permanent unsettled state, generation tagging and redaction. The owner has only the accepted layout dependency. Applied is a caller report, never durability, inventory or readiness evidence.
