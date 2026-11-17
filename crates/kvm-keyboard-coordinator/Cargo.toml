@@ -11,9 +11,9 @@ description = "Software-only coordination of the agent lifecycle model and one k
 kvm-agent-model = { path = "../kvm-agent-model" }
 kvm-committed-config = { path = "../kvm-committed-config" }
 kvm-keyboard-route = { path = "../kvm-keyboard-route" }
-
-[dev-dependencies]
 kvm-layout = { path = "../kvm-layout" }
+kvm-layout-store = { path = "../kvm-layout-store" }
+kvm-layout-store-fs = { path = "../kvm-layout-store-fs" }
 
 [lints]
 workspace = true

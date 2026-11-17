@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Stored configured owner delivered under review, 2026-11-17
+
+GLM delivered ADR0020 in the coordinator crate, adding its concrete store dependencies and two existing lockfile dependency names. The stored wrapper owns the lock and restores from that handle's recovery, then keeps prepare, reservation, content and owner finish inside one call. An unfinished commit is detected before the next mutation; real and simulated finish errors share the breach branch. The configured owner's lease rules remain unchanged and restored inventory remains None. No production factory or path exists.
+
+Root independently ran the full Windows script with fake injection-record checks and installed Apple Silicon cross-clippy, and the full native WSL Linux script using this thread's isolated toolchain. Both exited zero. All 105 coordinator tests pass, including 21 new stored-owner cases and 84 existing cases; adjacent suites, explicit doctests, allocation checks and strict host clippy pass. The delivery's missing-system-cargo observation does not prevent the isolated WSL run. These are temporary-directory and software checks only. Independent Opus acceptance review is active.
+
+Windows prevents reading the held lock file's bytes, so tests record presence as Locked and compare bytes between opens. Primary/temp preservation remains checked. The invariant helper excludes deliberately abandoned pending transactions from disk/memory equality because disk may already be ahead, and a not-yet-detected abandonment reports Unsettled until the next mutation poisons it. Revision publication, interruption and recovery limits remain under review. No native input, physical durability or running-agent integration is established.
+
 ## Stored configuration integration contract reviewed, 2026-11-17
 
 ADR0020 joins the configured owner to its own concrete filesystem adapter and held lock. Restore consumes only that handle's recovery; one-call commits keep prepare, reserve, content and finish private. Interrupted finish poisons before the next mutation, and Indeterminate requires dropping and reopening with a fresh instance. Restored inventory remains unvalidated and sessions require a recommit. No production factory, path, agent command or readiness confirmation is introduced.

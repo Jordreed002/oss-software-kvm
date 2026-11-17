@@ -8,6 +8,7 @@ mod configured;
 mod evidence;
 mod matrix;
 mod sequences;
+mod stored;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::sync_channel;

@@ -838,6 +838,8 @@ dependencies = [
  "kvm-committed-config",
  "kvm-keyboard-route",
  "kvm-layout",
+ "kvm-layout-store",
+ "kvm-layout-store-fs",
 ]
 
 [[package]]

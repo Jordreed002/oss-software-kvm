@@ -45,6 +45,20 @@
 //! this crate's contract for that wrapper; its details live in
 //! `src/configured.rs`.
 //!
+//! # Stored configured ownership (ADR 0020)
+//!
+//! [`StoredCoordinator`] joins the configured owner to the accepted
+//! call-completed file store: it opens the store itself, restores only from
+//! that same open's recovery under the held lock, and finishes every
+//! prepared commit with the store's classified report in the same call. A
+//! restorable open is **no durability claim** — the OS returned bytes that
+//! decode strictly, nothing more — and the restored record keeps
+//! `inventory() == None` until a recommit, so sessions stay refused (§4).
+//! Any break between prepare and finish fails closed (§6): the instance is
+//! poisoned and latched in memory, the wrapper never touches the store
+//! again, and the only resolution is teardown and a reopen with a fresh
+//! instance, which learns the disk truth from recovery.
+//!
 //! # Ownership and identity (§2)
 //!
 //! User intent and phase are owned by the lifecycle; the coordinator never
@@ -90,6 +104,7 @@
 
 pub mod configured;
 pub mod status;
+pub mod stored;
 
 use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,6 +121,10 @@ pub use crate::configured::{
     ConfiguredCoordinator, ConfiguredRejection, ConfiguredStatus, LeaseView,
 };
 pub use crate::status::{CoordinatorStatus, Evidence, FailureCategory, SimulatedRoute};
+pub use crate::stored::{
+    Origin, StorePhase, StoredCommit, StoredCoordinator, StoredOpenError, StoredRejection,
+    StoredStatus, WriteView,
+};
 
 /// The session type a factory builds. Private alias: the coordinator never
 /// names a concrete session outside generic bounds.

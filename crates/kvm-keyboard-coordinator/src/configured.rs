@@ -133,6 +133,42 @@ impl<F: SessionFactory, const D: usize, const L: usize> ConfiguredCoordinator<F,
         }
     }
 
+    /// ADR 0020 §9 A1: opens the coordinator at a state read back by
+    /// recovery, as non-test code. The body is today's `test_restored`: the
+    /// same `instance` epoch builds both the lifecycle and the restored
+    /// owner, exactly like [`ConfiguredCoordinator::new`]. Crate-private,
+    /// with exactly one non-test call site: `StoredCoordinator::open`, which
+    /// restores only from the recovery value its own `FsLayoutStore::open`
+    /// returned under the held lock. `test_restored` stays and delegates
+    /// here, so the ADR 0019 test rows are untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Rejected::RestoreInconsistent`] exactly like
+    /// [`ConfigOwner::restore`]; after a strict decode it cannot happen.
+    pub(crate) fn restored(
+        instance: u128,
+        factory: F,
+        committed: Option<(core::num::NonZeroU64, kvm_layout::Layout<D, L>)>,
+        reserved: u64,
+    ) -> Result<Self, Rejected> {
+        Ok(Self {
+            coordinator: Coordinator::new(instance, factory),
+            config: ConfigOwner::restore(instance, committed, reserved)?,
+            held: None,
+            #[cfg(test)]
+            fail_release: false,
+        })
+    }
+
+    /// ADR 0020 §9 A2: the stored wrapper's breach entry. The `stored`
+    /// module is a sibling and cannot reach the private `coordinator` field
+    /// (K-F4); this exposes only the coordinator's existing poison-and-latch
+    /// path, with no new transition.
+    pub(crate) fn store_breach(&mut self) {
+        self.coordinator.breach(None);
+    }
+
     /// Requests preparation, pinning the committed revision under the use
     /// lease before the lifecycle leaves `Paused` (§4).
     ///
@@ -646,19 +682,15 @@ impl<F: SessionFactory, const D: usize, const L: usize> ConfiguredCoordinator<F,
     /// The §7 W11 restored constructor: opens the config owner through
     /// `ConfigOwner::restore` with the same instance epoch as the
     /// coordinator. A caller claim at the same trust level as
-    /// `WriteReport::Applied`; no production path.
+    /// `WriteReport::Applied`; no production path. Delegates to the ADR
+    /// 0020 §9 A1 `restored` constructor, whose non-test body this used to
+    /// be.
     pub(crate) fn test_restored(
         instance: u128,
         factory: F,
         committed: Option<(core::num::NonZeroU64, kvm_layout::Layout<D, L>)>,
         reserved: u64,
     ) -> Result<Self, Rejected> {
-        Ok(Self {
-            coordinator: Coordinator::new(instance, factory),
-            config: ConfigOwner::restore(instance, committed, reserved)?,
-            held: None,
-            #[cfg(test)]
-            fail_release: false,
-        })
+        Self::restored(instance, factory, committed, reserved)
     }
 }
