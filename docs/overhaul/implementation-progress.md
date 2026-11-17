@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Coordinator close-report adoption contract, 2026-11-17
+
+Opus delivered ADR0015 against the accepted coordinator and close-report APIs. Coordinator review approved the implementation contract, adding explicit lifecycle latching when a bound route's report is missing or mismatched. Binding compares route_id before and after activation; an unchanged previous id cannot confirm a new attempt. Read the report after teardown and latch independently before reporting cleanup completion. Confirmed fault cleanup then reaches SafetyLatched, not a false cleanup failure, while remaining permanently gated.
+
+No-route cancellation and confirmed factory teardown retain their current results. Rollback, missing/mismatched bound evidence, unacknowledged cleanup, failed drain/shutdown and poisoned state remain unconfirmed. Pre-open observation-loss retirement remains conservative, status does not gain authority or destination claims, and late fault-sampling limits remain documented. ADR0015 is Proposed until implementation and independent review; these documentation edits change no runtime behavior. GLM's next scope is only coordinator source/tests, with no manifest, lockfile, route/model/agent changes.
+
 ## Durable keyboard close evidence accepted, 2026-11-17
 
 Independent Opus review found no blockers in checkpoint7f65d92 and accepts ADR0014 as an additive software report. It confirmed unchanged session behavior, independent sticky facts, route freshness, rollback exclusion, final Unacknowledged evidence, actual shutdown facts and the exact confirmation predicate. Its scratch-target tests, formatting and strict clippy pass. Root's previously recorded full Windows/Linux scripts, coordinator regression and Apple cross-clippy provide the platform checks. The progress documentation observed during review was root-owned.

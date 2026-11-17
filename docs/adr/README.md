@@ -35,6 +35,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0012](0012-release-only-native-cleanup.md) | Release-only native cleanup submission | Accepted standalone library amendment | 2026-11-17 |
 | [0013](0013-agent-keyboard-coordination.md) | Software lifecycle and keyboard session coordination | Accepted software simulation; no agent wiring | 2026-11-17 |
 | [0014](0014-keyboard-close-evidence.md) | Durable per-close keyboard cleanup evidence | Accepted additive software report; coordinator adoption pending | 2026-11-17 |
+| [0015](0015-coordinator-close-evidence.md) | Coordinator adoption of close evidence | Proposed, coordinator-reviewed implementation contract | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does

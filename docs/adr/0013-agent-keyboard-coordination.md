@@ -42,6 +42,11 @@ resolve each one, because neither accepted crate is edited in this slice:
 
 ## Decision
 
+Proposed [ADR0015](0015-coordinator-close-evidence.md) defines adoption of the
+accepted close report, including revised section 4 and C14/C15/C16/C24 outcomes.
+The current conservative implementation remains governing until that amendment
+is implemented and independently accepted.
+
 Add a new library crate, `crates/kvm-keyboard-coordinator`. It holds one
 `Lifecycle` and at most one `KeyboardSession`, turns lifecycle effects into session
 operations, and turns *observed* session states into lifecycle completions. It

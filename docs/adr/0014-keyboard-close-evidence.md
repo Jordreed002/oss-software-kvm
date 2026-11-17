@@ -249,6 +249,11 @@ software_cleanup_confirmed :=
 
 ### 6. Adoption by the ADR 0013 coordinator (not authorized here)
 
+Proposed [ADR0015](0015-coordinator-close-evidence.md) supplies the implementation
+contract. Its no-route rule preserves confirmed cancellation and teardown when
+no route was ever opened; item 2 below applies to missing evidence for an opened,
+bound route. Coordinator behavior changes only after that implementation passes review.
+
 For the record, a later reviewed ADR 0013 amendment could replace the §4 success rule for
 sessions with a route by `close_report(route).is_some_and(software_cleanup_confirmed)`. The
 The consumer must compare `route_id()` before and after `activate`. Only a newly
