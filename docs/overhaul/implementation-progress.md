@@ -326,3 +326,11 @@ Coordinator reproduced the previously reported Windows compilation failure in le
 A full locked offline Windows workspace all-target check then exposed Unix-only imports and a timeout constant used only by Unix control-service tests. Those declarations are now cfg(unix), preserving test behavior. Windows cargo check --locked --offline --workspace --all-targets and cargo clippy --locked --offline --workspace --all-targets -- -D warnings pass. Two affected non-Unix control-service tests pass. These fixes preserve the legacy reference build; they do not import its orchestration into the replacement.
 
 A legacy kvm-macos Apple test cross-check was attempted but its ring native dependency requires an unavailable C cross-compiler named cc, so that check did not complete. This is distinct from the successful pure-Rust rebuild Apple cross-checks recorded earlier. No new native Mac validation or full workspace test execution is claimed. Pending layout work and native-input boundary review remain separate.
+
+## Recovery and keymap verification, 2026-11-17
+
+After the provider-start failures, the coordinator recovered the unfinished HID keymap and partial layout sources. The partial layout directory had no Cargo manifest and prevented every workspace Cargo invocation. A temporary workspace exclusion preserves that draft while restoring builds. GLM has a new scoped assignment to complete only the layout crate; independent Opus review remains required afterward.
+
+The coordinator corrected keymap lint failures, including modifier accessor receivers, identical match arms and documentation formatting. Windows passed 32 unit tests and two documentation tests. Strict all-target keymap clippy passed on Windows and the installed aarch64-apple-darwin cross-target. Workspace formatting passed. The existing rebuild script with -MacOS also passed its core tests and strict host/Apple cross-clippy. This does not add native Mac execution or physical-input evidence. Coordinator-owned Opus acceptance review of the keymap is running; the draft remains unaccepted and is not connected to the agent.
+
+The session-gate draft and its lockfile node are separate pending work. No capture, injection, sharing or screenshot inspection was started. The overall rebuild remains active and incomplete.

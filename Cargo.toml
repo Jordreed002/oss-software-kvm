@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["apps/control-panel"]
+# The layout draft is not yet a buildable crate.
+exclude = ["apps/control-panel", "crates/kvm-layout"]
 
 [workspace.package]
 version = "0.1.0"
