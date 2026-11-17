@@ -35,6 +35,19 @@ const LOCK: &str = "committed-layout.lock";
 
 const STORE_VALUE: u128 = 0x0abc_def0_1234_5678_feed_face_bead_0111;
 
+#[cfg(unix)]
+struct PermissionRestore {
+    path: PathBuf,
+    permissions: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl Drop for PermissionRestore {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, self.permissions.clone());
+    }
+}
+
 /// An owned unique directory under a per-process base in the temp dir.
 struct TestDir {
     base: PathBuf,
@@ -540,8 +553,18 @@ fn read_only_directory_gives_not_reserved() {
     };
 
     let mut permissions = fs::metadata(dir.path()).expect("metadata").permissions();
+    let _restore = PermissionRestore {
+        path: dir.path().to_path_buf(),
+        permissions: permissions.clone(),
+    };
     permissions.set_mode(0o500);
     fs::set_permissions(dir.path(), permissions).expect("make the directory read-only");
+    let probe = dir.path().join("permission-probe");
+    if fs::write(&probe, b"probe").is_ok() {
+        fs::remove_file(probe).expect("remove the owned probe");
+        eprintln!("skipping permission assertion: privileges bypass directory mode");
+        return;
+    }
 
     let (mut store, recovery) = Store::open(dir.path()).expect("open over an existing lock file");
     assert!(matches!(recovery, Recovery::Restorable { .. }));
@@ -684,14 +707,19 @@ fn planner_refusals_do_no_io() {
         store.reserve(nonzero(2), store_id()),
         ReserveOutcome::Reserved
     );
-    // NotReserved: the mark is 2, the requested content revision is 3.
+    // The reservation guard refuses a mismatched content revision.
     assert_eq!(
         store.write_content(nonzero(3), None, &two_host_layout(1920.0)),
         WriteReport::NotApplied
     );
+    // Re-arm after the consumed token so this reaches the planner.
+    assert_eq!(
+        store.reserve(nonzero(3), store_id()),
+        ReserveOutcome::Reserved
+    );
     // PriorMismatch: the reserved image's committed revision is 1.
     assert_eq!(
-        store.write_content(nonzero(2), Some(nonzero(7)), &two_host_layout(1920.0)),
+        store.write_content(nonzero(3), Some(nonzero(7)), &two_host_layout(1920.0)),
         WriteReport::NotApplied
     );
     assert!(!dir.temp().exists(), "no I/O happened");
@@ -720,5 +748,16 @@ fn accessor_and_debug_redaction() {
     assert!(
         !rendered.contains(&format!("{STORE_VALUE:x}")),
         "the Debug output must not carry the store identity: {rendered}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn observe_apple_directory_sync_result_without_durability_claim() {
+    let dir = TestDir::new("apple-directory-sync-observation");
+    let result = fs::File::open(dir.path()).and_then(|file| file.sync_all());
+    eprintln!(
+        "Apple directory sync observation: {:?}",
+        result.map_err(|e| e.kind())
     );
 }

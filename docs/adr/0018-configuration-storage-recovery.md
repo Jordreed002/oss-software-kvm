@@ -1,6 +1,7 @@
 # ADR 0018: Committed layout storage and recovery
 
-- **Status:** Accepted Stage 1 model; Stage 2 implementation contract pending, 2026-11-17. It addresses accepted
+- **Status:** Accepted Stage 1 model and Stage 2 call-completed temporary-directory behavior,
+  2026-11-17. It addresses accepted
   [ADR 0017](0017-committed-configuration-topology.md) §10 and blocker **C1** for the bounded
   committed layout only. It authorizes, after root review, one pure software stage (**Stage 1**,
   §13): a `no_std` codec, write planner, outcome classifier and recovery planner, a fake-filesystem
@@ -572,6 +573,17 @@ handle for exactly one content attempt. Open/recover and another reserve clear a
 grant, and every content attempt consumes it. A recovered reserved high-water mark alone
 must not authorize replacing content at that revision. With a present primary, only temp
 existence is inspected; staging content is read only if the primary is absent.
+
+This adapter adds that phase guard to the pure classifiers. Its three existing path
+dependencies are layout-store, layout and committed-config, because the pure store does
+not re-export the signature types. No external dependency or production caller is added.
+An ordinary partial first WriteTemp failure can leave absent primary plus a torn temp:
+NotReserved preserves the committed state, but the next open is Blocked until a future
+explicit repair/reset path. This is not limited to process kills.
+
+The caller directory is trusted. Relative paths require an unchanged process current
+directory for the store lifetime; symlinks are followed, and FIFO/special-file opens can
+block despite bounded read size. These are production-path gates, not covered guarantees.
 
 - a round-trip through `open`, reserve, content and reopen, comparing layouts,
 - `Busy` from a second `open` in the same process,

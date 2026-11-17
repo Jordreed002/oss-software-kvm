@@ -7,7 +7,8 @@
 //! authoritative) and `committed-layout.lock` (a lock file that is opened,
 //! locked and never deleted, because deleting lock files races with other
 //! openers). Every public outcome comes from the accepted pure planners and
-//! classifiers; this adapter adds no decisions of its own.
+//! classifiers. The adapter additionally enforces one content attempt per
+//! fresh successful reservation on that handle, preventing revision rewrites.
 //!
 //! # What this crate is
 //!
@@ -22,6 +23,14 @@
 //! * [`FsLayoutStore::directory_sync`] reports the platform's directory-sync
 //!   mapping: `Performed` on Unix, `NotAvailable` on Windows, where std
 //!   cannot open a directory handle (ADR 0018 O8).
+//!
+//! # Caller directory requirements
+//!
+//! The directory and its three names must be trusted regular-file locations.
+//! Symlinks are followed, and a FIFO can block despite the byte-count bound.
+//! If a relative directory is supplied, the process must not change its current
+//! directory during the store's lifetime. Unsupported network/synced/FUSE
+//! filesystems are not detected. Production path policy remains out of scope.
 //!
 //! # What this crate never does
 //!

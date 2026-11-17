@@ -187,6 +187,8 @@ fn process_kill_loop() {
     let mut rng = Rng::new(0x0123_4567_89ab_cdef);
     let base = owned_base();
     let deadline = Instant::now() + LOOP_DEADLINE;
+    let mut observations = [0usize; 3];
+    let mut saw_committed = false;
 
     let mut round = 0usize;
     while round < 12 {
@@ -228,12 +230,14 @@ fn process_kill_loop() {
             };
             match recovery {
                 Recovery::Fresh { .. } => {
+                    observations[0] += 1;
                     assert!(
                         !saw_primary,
                         "a primary that once existed cannot vanish (§8)"
                     );
                 }
                 Recovery::Restorable { image, .. } => {
+                    observations[1] += 1;
                     saw_primary = true;
                     assert_eq!(image.store().get(), STORE_VALUE, "one identity per store");
                     let reserved = image.reserved();
@@ -243,6 +247,7 @@ fn process_kill_loop() {
                     );
                     max_reserved = reserved;
                     if let Some((committed, layout)) = image.committed() {
+                        saw_committed = true;
                         let value = committed.get();
                         assert!(
                             value >= max_committed,
@@ -254,6 +259,7 @@ fn process_kill_loop() {
                     }
                 }
                 Recovery::Blocked(reason) => {
+                    observations[2] += 1;
                     // Only an interrupted first write can block here: the
                     // loop corrupts nothing and renames atomically in this
                     // model. Fresh and Blocked are both table-allowed
@@ -278,6 +284,14 @@ fn process_kill_loop() {
         round += 1;
     }
 
+    assert!(
+        observations[1] > 0 && saw_committed,
+        "kill loop must observe committed content"
+    );
+    eprintln!(
+        "kill-loop observations: Fresh={} Restorable={} Blocked={}",
+        observations[0], observations[1], observations[2]
+    );
     guarded_cleanup(&base);
 }
 

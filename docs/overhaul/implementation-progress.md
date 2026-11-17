@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Isolated filesystem adapter accepted within scope, 2026-11-17
+
+Independent Opus review accepts checkpoint8f35e87 for call-completed temporary-directory behavior, including root's temp-presence correction and one-shot content reservation guard, both re-read by the reviewer. It confirmed lock lifetime, bounded reads, protocol steps/classifier inputs, write fences, preservation, needed path dependencies, no unsafe code and no production caller. Physical durability, APFS runtime behavior and unsupported filesystems remain outside acceptance.
+
+Root closed the selected non-blocking test findings: PriorMismatch now gets a fresh reservation; the kill loop counts its recovery categories and requires observed committed content; the Unix permission test detects bypass privileges and restores original permissions via a guard during unwinding. Focused Windows and native WSL Linux runs pass 13/14 unit tests, two integration functions including the kill loop, and one doctest, with strict host and Apple cross-clippy. The earlier full scripts passed on both hosts. A Mac-only directory-sync observation test is added for a future runner, without claiming it has run.
+
+Remaining limits are documented: random kill samples need not hit first-write Fresh/Blocked outcomes, which deterministic tests cover; sync-failure expected-readback handling lacks an adapter-level injected failure test; Busy is same-process only; panic cleanup can leave the bounded child running to its own finite limit and temporary artifacts. Trusted relative paths require no current-directory changes, symlinks are followed and special-file opens can block. An ordinary first-write I/O failure can leave a blocked store with no reset path. These constraints prohibit any production-ready or power-loss durability claim. Native input remains disabled.
+
 ## Isolated filesystem adapter delivered under review, 2026-11-17
 
 GLM delivered kvm-layout-store-fs with caller-supplied directories, a lifetime lock handle, bounded reads, std write/sync/replace steps, accepted outcome classifiers and blocked/recovery fences. The new crate has three existing path dependencies because the pure store does not re-export Layout or WriteReport; no accepted crate was edited for that dependency choice. The running agent has no caller or edge to it. Tests use only owned temporary directories and own-child test binaries.
