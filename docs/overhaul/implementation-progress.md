@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Read-only blocked-store assessment contract reviewed, 2026-11-17
+
+ADR0021 separates diagnostic assessment from file-changing repair. Stage A adds a pure refinement of existing Blocked verdicts and read-only adapter inspection, preserving cached state and one-shot content grants. Root clarified that torn-prefix resemblance proves no write history, layoutless claims apply only to recognized format 1, and metadata-before-open checks assume stable names. Existing open may already follow links or block on special files; inspection does not remove that accepted trusted-directory limit.
+
+Stage A is ready for scoped implementation and independent review, with test-owned directories only. Stage B quarantine/reset is not authorized, even as a prototype. Store identity sourcing, user choices, future-format preservation and physical durability remain open. No diagnostic category grants repair, readiness or input authority.
+
 ## Stored configured owner accepted within scope, 2026-11-17
 
 Independent Opus review found no correctness blockers at 1a28ceb. Root corrected duplicate invariant identifiers and overstated checker/call-site-test claims, documented exact per-row versus source-review evidence, and corrected token-lifetime comments. Small test improvements pin content-Indeterminate commit/resume refusals, continued lock ownership while Unsettled, identity across helper reopens and fresh instances in the redaction reopen. ADR0020 records the remaining gaps rather than claiming every invariant runs after every call.
