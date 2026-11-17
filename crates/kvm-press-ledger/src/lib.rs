@@ -75,6 +75,11 @@ pub fn decide<E: Copy + Eq>(owner: Owner<E>, active: Option<E>) -> Decision<E> {
 /// Single-owner fixed inline storage. No reset is exposed: retain this ledger
 /// through route changes until physical releases and native cleanup finish.
 /// Observations are aggregated by scan/button, not by hardware device.
+/// A missed up leaves its previous owner in place: a stale Local can pass the
+/// next press locally, and stale Remote can suppress it. Native policy must
+/// reconcile observation loss before reactivation. This ledger is not that
+/// reconciliation policy. With large epochs its inline storage is substantial;
+/// construct it during preparation, never on the native callback stack.
 pub struct PressLedger<E> {
     owners: [Option<Owner<E>>; SLOTS],
 }

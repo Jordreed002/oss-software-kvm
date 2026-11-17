@@ -3,6 +3,103 @@ use std::sync::{mpsc, Barrier};
 use std::thread;
 
 #[test]
+fn concurrent_reservation_drops_never_reject_healthy_admission() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let start = Barrier::new(8);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..5000 {
+                    let guard = gate
+                        .reserve(epoch)
+                        .expect("healthy admission cannot contend");
+                    assert!(guard.is_current());
+                    drop(guard);
+                }
+            });
+        }
+    });
+    assert_eq!(gate.snapshot().in_flight, 0);
+    assert!(!gate.is_drained(epoch));
+}
+
+#[test]
+fn late_failed_acquisition_can_only_delay_drain() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    assert!(!gate.is_drained(epoch));
+    gate.close(epoch).unwrap();
+    gate.count.fetch_add(1, SeqCst); // R2 of an acquisition that will fail R3.
+    assert!(!gate.is_drained(epoch));
+    assert_eq!(gate.open(), Err(Rejected::ReservationsActive));
+    assert_eq!(gate.reserve(epoch).unwrap_err(), Rejected::NotOpen);
+    assert_eq!(gate.count.load(SeqCst), 1);
+    gate.count.fetch_sub(1, SeqCst);
+    assert!(gate.is_drained(epoch));
+}
+
+#[test]
+fn drain_never_succeeds_while_observed_live_guards_remain() {
+    let gate = Gate::new().unwrap();
+    let epoch = gate.open().unwrap();
+    let live = AtomicU64::new(0);
+    let ready = Barrier::new(9);
+    let release = Barrier::new(9);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let guard = gate.reserve(epoch).unwrap();
+                live.fetch_add(1, SeqCst);
+                ready.wait();
+                release.wait();
+                live.fetch_sub(1, SeqCst);
+                drop(guard);
+            });
+        }
+        ready.wait();
+        gate.close(epoch).unwrap();
+        assert!(!gate.is_drained(epoch));
+        release.wait();
+        for _ in 0..10000 {
+            if gate.is_drained(epoch) {
+                assert_eq!(live.load(SeqCst), 0);
+            }
+        }
+    });
+    assert!(gate.is_drained(epoch));
+}
+
+#[test]
+fn close_fault_race_preserves_the_winners_mode() {
+    for _ in 0..100 {
+        let gate = Gate::new().unwrap();
+        let epoch = gate.open().unwrap();
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let close = scope.spawn(|| {
+                start.wait();
+                gate.close(epoch)
+            });
+            start.wait();
+            let fault = gate.fault(epoch);
+            let close = close.join().unwrap();
+            assert_ne!(close.is_ok(), fault.is_ok());
+            assert_eq!(
+                gate.snapshot().mode,
+                if fault.is_ok() {
+                    Mode::Faulted
+                } else {
+                    Mode::Closed
+                }
+            );
+            assert!(gate.is_drained(epoch));
+        });
+    }
+}
+
+#[test]
 fn drain_requires_every_outstanding_reservation_to_drop() {
     let gate = Gate::new().unwrap();
     let epoch = gate.open().unwrap();
@@ -196,7 +293,7 @@ fn competing_acquire_close_and_reopen_leave_no_live_old_guard() {
                     match gate.reserve(epoch) {
                         Ok(work) => drop(work),
                         Err(error) => {
-                            assert!(matches!(error, Rejected::Contended | Rejected::NotOpen));
+                            assert!(matches!(error, Rejected::NotOpen));
                         }
                     }
                 });
@@ -237,7 +334,7 @@ fn reopen_racing_old_acquisitions_never_overlaps_a_successful_old_guard() {
             start.wait();
             gate.close(old).unwrap();
             // Do not join before reopening: a worker can still be between
-            // its first state read, count CAS and second state read.
+            // its first state read, count increment and second state read.
             let reopened = gate.open();
             let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
             if let Ok(next) = reopened {
@@ -254,10 +351,9 @@ fn reopen_racing_old_acquisitions_never_overlaps_a_successful_old_guard() {
             for result in &results {
                 match result {
                     Ok(guard) => assert!(!guard.is_current()),
-                    Err(error) => assert!(matches!(
-                        error,
-                        Rejected::Contended | Rejected::NotOpen | Rejected::StaleEpoch
-                    )),
+                    Err(error) => {
+                        assert!(matches!(error, Rejected::NotOpen | Rejected::StaleEpoch));
+                    }
                 }
             }
             drop(results);

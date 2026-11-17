@@ -5,6 +5,25 @@ use std::format;
 const KEY: Control = Control::Keyboard(WinScan::Plain(0x1E));
 
 #[test]
+fn remote_press_and_release_forward_only_in_their_original_epoch() {
+    let mut ledger = PressLedger::new();
+    let owner = ledger.down(KEY, Owner::Remote(5));
+    assert_eq!(decide(owner, Some(5)), Decision::Forward(5));
+    assert_eq!(
+        decide(ledger.owner(KEY).unwrap(), Some(6)),
+        Decision::Suppress
+    );
+    assert_eq!(ledger.down(KEY, Owner::Remote(6)), Owner::Remote(5));
+    assert_eq!(decide(ledger.up(KEY), Some(5)), Decision::Forward(5));
+}
+
+#[test]
+fn no_active_epoch_preserves_local_and_dropped_policy() {
+    assert_eq!(decide::<u64>(Owner::Local, None), Decision::PassLocal);
+    assert_eq!(decide::<u64>(Owner::Dropped, None), Decision::Suppress);
+}
+
+#[test]
 fn local_press_stays_local_across_activation() {
     let mut ledger = PressLedger::<u64>::new();
     assert_eq!(ledger.down(KEY, Owner::Local), Owner::Local);

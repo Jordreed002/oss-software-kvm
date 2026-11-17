@@ -1,11 +1,12 @@
 # Physical press ownership before native callbacks
 
-Status: Proposed implementation contract, 2026-11-17. This pure component
+Status: Accepted standalone component after Opus review and coordinator
+test/documentation corrections, 2026-11-17. This pure component
 performs no capture, suppression, injection or agent mutation.
 
 ## Decision
 
-Add a dependency-free-in-behavior, no_std `kvm-press-ledger` crate, depending
+Add a no_std `kvm-press-ledger` crate, depending
 only on the accepted kvm-keymap crate. The callback owner serializes access.
 Store one owner per Windows scan identity and five pointer buttons in fixed
 inline arrays. Plain, E0 and E1 each have 256 distinct slots. Unknown HID

@@ -28,8 +28,8 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0005](0005-native-identity-storage.md) | Native identity-key storage | Proposed, implementation cancelled | 2026-11-17 |
 | [0006](0006-layout-and-edge-handoff.md) | Display layout and explicit edge handoff | Accepted standalone component | 2026-11-17 |
 | [0007](0007-physical-key-normalization.md) | Physical HID key normalization | Accepted standalone component | 2026-11-17 |
-| [0008](0008-native-session-gate.md) | Native session reservation and drain fence | Proposed, implementation under review | 2026-11-17 |
-| [0009](0009-physical-press-ownership.md) | Physical press ownership across route changes | Proposed, implementation under review | 2026-11-17 |
+| [0008](0008-native-session-gate.md) | Native session reservation and drain fence | Accepted standalone component | 2026-11-17 |
+| [0009](0009-physical-press-ownership.md) | Physical press ownership across route changes | Accepted standalone component | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does

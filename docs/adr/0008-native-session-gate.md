@@ -1,6 +1,7 @@
 # Native session gate and in-flight reservation fence
 
-Status: implementation direction, 2026-11-17. Pure concurrency groundwork only;
+Status: Accepted standalone component after Opus review and coordinator
+corrections, 2026-11-17. Pure concurrency groundwork only;
 no hook, injection API, agent command or input sharing is enabled.
 
 Add `kvm-session-gate`, a fresh safe Rust crate using std atomics and Arc. Gate
@@ -31,6 +32,18 @@ Clone nor Copy. Acquiring it validates the exact open epoch, increments a bounde
 in-flight count without wrapping, then rechecks the epoch/mode. A failed recheck
 decrements the count and returns rejection before any caller effect is allowed.
 Dropping a successful reservation decrements exactly once, including unwinding.
+
+Acquisition uses one wide-counter atomic increment rather than a load/CAS that
+could reject a normal concurrent drop. At the u32 reservation ceiling it rolls
+back the increment and rejects exhaustion. The u64 counter provides headroom
+for simultaneous rejected attempts. Such transient increments may delay drain;
+they never permit effects or confirm drain early.
+
+Close and fault race on the exact Open state. Exactly one wins; a fault that
+loses to close does not upgrade Closed to Faulted. The owner must preserve its
+separate safety latch and retire the gate rather than reopen it after an
+unconfirmed fault. Deliberately forgetting a guard leaks its count and prevents
+drain permanently. Native workers must retain and drop their guards normally.
 
 A consumer must check that the reservation is still current immediately before
 attempting a native effect. That check does not make a later native call atomic

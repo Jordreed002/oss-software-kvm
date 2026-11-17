@@ -137,19 +137,19 @@ impl Gate {
         Ok(())
     }
 
-    /// Attempts bounded acquisition with one counter CAS, then rechecks admission.
-    /// No retry loop or heap allocation occurs. Contention is an explicit rejection.
+    /// Increments the wide counter once, then rechecks admission. A concurrent
+    /// drop cannot reject admission. The u32 reservation limit leaves headroom
+    /// in the u64 counter for concurrent rejected acquisitions to roll back.
+    /// No retry loop or heap allocation occurs.
     /// # Errors
-    /// Rejects stale/closed epochs, count exhaustion, or a concurrent counter update.
+    /// Rejects stale/closed epochs or count exhaustion.
     pub fn reserve(self: &Arc<Self>, epoch: Epoch) -> Result<Reservation, Rejected> {
         self.require_open(epoch)?;
-        let count = self.count.load(SeqCst);
+        let count = self.count.fetch_add(1, SeqCst);
         if count >= MAX_RESERVATIONS {
+            self.count.fetch_sub(1, SeqCst);
             return Err(Rejected::ReservationExhausted);
         }
-        self.count
-            .compare_exchange(count, count + 1, SeqCst, SeqCst)
-            .map_err(|_| Rejected::Contended)?;
         if let Err(error) = self.require_open(epoch) {
             self.count.fetch_sub(1, SeqCst);
             return Err(error);
@@ -174,6 +174,9 @@ impl Gate {
     }
 
     /// Immediately revokes new admission; outstanding reservations remain fenced.
+    /// If close wins a concurrent fault, the gate stays Closed. The owner must
+    /// preserve its separate safety latch and retire this gate rather than reopen
+    /// it after an unconfirmed fault. This API does not upgrade Closed to Faulted.
     /// # Errors
     /// Rejects a stale/non-open epoch or concurrent state change, without retrying.
     pub fn close(&self, epoch: Epoch) -> Result<(), Rejected> {
@@ -224,6 +227,8 @@ impl Gate {
 
 /// Must remain alive through the native operation and its outcome, not only
 /// through queue admission. Drop releases exactly one reservation, even on unwind.
+/// Forgetting a reservation leaks its count and permanently prevents drain and
+/// reopen. This fails safe; owners must not deliberately forget guards.
 #[must_use = "keep the reservation alive through the protected operation"]
 pub struct Reservation {
     gate: Arc<Gate>,
