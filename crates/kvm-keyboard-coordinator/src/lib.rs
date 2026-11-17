@@ -28,6 +28,23 @@
 //!   simulated factory. There is no public completion or confirmation entry
 //!   point, and no event-feed method outside `cfg(test)`.
 //!
+//! # Configured sessions and the use lease (ADR 0019)
+//!
+//! [`ConfiguredCoordinator`] wires this
+//! coordinator to a committed-configuration owner's single use lease. A
+//! confirmed teardown under the failsafe latch **retains** the lease
+//! (ADR 0017 §5, restated in ADR 0019 §5b): release requires the lifecycle
+//! `Paused`, unlatched, with no failed cleanup, so a latched instance keeps
+//! its commit window closed for the rest of the instance. The proposed
+//! relaxation L1 is **not** adopted here. The configured owner also adds
+//! **refusals only** (`NothingCommitted`, `Unsettled`, `CommitPending`,
+//! `InventoryNotCurrent`): it never produces or strengthens a
+//! [`kvm_agent_model::Readiness`], the test fixture's `configuration` and
+//! `topology` claims stay labelled fixtures, and no committed record ever
+//! satisfies them (ADR 0019 §8). Restating both points here is the whole of
+//! this crate's contract for that wrapper; its details live in
+//! `src/configured.rs`.
+//!
 //! # Ownership and identity (§2)
 //!
 //! User intent and phase are owned by the lifecycle; the coordinator never
@@ -71,6 +88,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod configured;
 pub mod status;
 
 use core::fmt;
@@ -84,6 +102,9 @@ use kvm_keyboard_route::{
     TeardownGap, WorkerSide,
 };
 
+pub use crate::configured::{
+    ConfiguredCoordinator, ConfiguredRejection, ConfiguredStatus, LeaseView,
+};
 pub use crate::status::{CoordinatorStatus, Evidence, FailureCategory, SimulatedRoute};
 
 /// The session type a factory builds. Private alias: the coordinator never
@@ -419,6 +440,13 @@ pub struct Coordinator<F: SessionFactory> {
     /// the factory, dropped only after teardown from `Ready`, `Retired` or
     /// `Unprepared`.
     breach_session: Option<Session<F>>,
+    /// The §5a (ADR 0019) confirmed-drain record: the ticket of the
+    /// `Closing` slot whose drain the model accepted with an effective
+    /// `successful == true`. Set only inside `complete_drained`; nothing in
+    /// `Coordinator` reads it, and it never appears in `Debug`, status or
+    /// errors. The configured owner's release predicate takes it through
+    /// [`Coordinator::take_confirmed_drain`].
+    confirmed_drain: Option<Ticket>,
 }
 
 impl<F: SessionFactory> Coordinator<F> {
@@ -434,6 +462,7 @@ impl<F: SessionFactory> Coordinator<F> {
             pending_drain: None,
             poisoned: false,
             breach_session: None,
+            confirmed_drain: None,
         }
     }
 
@@ -1335,10 +1364,36 @@ impl<F: SessionFactory> Coordinator<F> {
             _ => false,
         };
         if held {
-            self.lifecycle.drained(drain, successful && !self.poisoned)
+            let effective = successful && !self.poisoned;
+            // §5a (ADR 0019): when the model accepts the completion and the
+            // effective outcome is a confirmation, record the ticket of the
+            // `Closing` slot that held the drain. Slot emptiness alone
+            // cannot prove the model accepted it (H8). Nothing else sets
+            // this, nothing in `Coordinator` reads it, and a rejected,
+            // stale or poisoned completion sets no record.
+            let closing_ticket = match &self.slot {
+                Slot::Closing { ticket, .. } => Some(*ticket),
+                _ => None,
+            };
+            let outcome = self.lifecycle.drained(drain, effective);
+            if let Some(ticket) = closing_ticket {
+                if outcome.is_ok() && effective {
+                    self.confirmed_drain = Some(ticket);
+                }
+            }
+            outcome
         } else {
             Err(ModelRejected::StaleCompletion)
         }
+    }
+
+    /// Takes the §5a (ADR 0019) confirmed-drain record, if the model
+    /// accepted a confirmed drain for a `Closing` slot's ticket since the
+    /// last take. Crate-private: only the configured owner's release
+    /// predicate consumes it; there is no public completion or confirmation
+    /// entry point.
+    pub(crate) fn take_confirmed_drain(&mut self) -> Option<Ticket> {
+        self.confirmed_drain.take()
     }
 }
 

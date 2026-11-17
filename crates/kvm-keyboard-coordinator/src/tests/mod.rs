@@ -4,6 +4,7 @@
 //! calls Win32, enables `native-injection` or `test-support`, spawns a
 //! coordinator thread or touches `kvm-agent`.
 
+mod configured;
 mod evidence;
 mod matrix;
 mod sequences;
@@ -12,7 +13,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 
-use kvm_agent_model::{Lifecycle, Phase, Prerequisite, Readiness};
+use kvm_agent_model::{Lifecycle, Phase, Prerequisite, Readiness, Ticket};
+use kvm_committed_config::{
+    Base, ConfigDraft, ConfigOwner, Finished, InventoryGeneration, PendingCommit, Rejected,
+    WriteReport,
+};
+use kvm_layout::{DisplayId, DisplayKey, Edge, HostId, Rect};
+
+use crate::configured::{ConfiguredCoordinator, ConfiguredRejection, HeldProbe, LeaseView};
 use kvm_keyboard_route::{
     CloseCause, CloseReport, DirectHookSide, DirectWorkerSide, Epoch, EventSlot, FakeClock,
     FakeSink, Gate, HookSide, HookSignals, InputEngine, JoinStatus, KeyboardSession, MaxEventAge,
@@ -791,4 +799,662 @@ pub(super) fn exhausted_counter_refuses() {
     let counter = AtomicU64::new(u64::MAX);
     assert!(crate::next_engine_id(&counter).is_none());
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), u64::MAX);
+}
+
+// ---------------------------------------------------------------------------
+// The configured rig (ADR 0019 §7): the J-checker, the no-mutation
+// comparison, the operation wrappers that assert I1–I8 and J1–J8 after every
+// public call, and the layout-staging helpers. Simulated layouts are staged
+// through `kvm-layout`'s public API; scripted `WriteReport`s stand in for
+// storage. No file, IPC, thread, process, clock read, sleep, native feature
+// or `kvm-agent` access happens here.
+// ---------------------------------------------------------------------------
+
+/// The configured coordinator under test, at the default `kvm-layout`
+/// capacities.
+pub(super) type TestConfigured = ConfiguredCoordinator<
+    SimulatedFactory,
+    { kvm_layout::DEFAULT_DISPLAY_CAPACITY },
+    { kvm_layout::DEFAULT_LINK_CAPACITY },
+>;
+
+/// The config owner type the rig stages drafts against.
+pub(super) type TestOwner =
+    ConfigOwner<{ kvm_layout::DEFAULT_DISPLAY_CAPACITY }, { kvm_layout::DEFAULT_LINK_CAPACITY }>;
+
+/// The draft shape the rig stages.
+pub(super) type TestDraft =
+    ConfigDraft<{ kvm_layout::DEFAULT_DISPLAY_CAPACITY }, { kvm_layout::DEFAULT_LINK_CAPACITY }>;
+
+/// A raw `kvm-layout` draft at the rig's capacities (for restored layouts).
+pub(super) type TestRawDraft = kvm_layout::LayoutDraft<
+    { kvm_layout::DEFAULT_DISPLAY_CAPACITY },
+    { kvm_layout::DEFAULT_LINK_CAPACITY },
+>;
+
+/// A generation from a nonzero value.
+pub(super) fn generation(value: u64) -> InventoryGeneration {
+    InventoryGeneration::new(value).expect("nonzero generation")
+}
+
+/// The west display key of a staged two-display layout.
+pub(super) fn west_key() -> DisplayKey {
+    DisplayKey::new(
+        HostId::new(0x11).expect("nonzero host"),
+        DisplayId::new(1).expect("nonzero display"),
+    )
+}
+
+/// The east display key of a staged two-display layout.
+pub(super) fn east_key() -> DisplayKey {
+    DisplayKey::new(
+        HostId::new(0x22).expect("nonzero host"),
+        DisplayId::new(2).expect("nonzero display"),
+    )
+}
+
+/// A full public view of one layout: every display rectangle by getter and
+/// every committed edge link, so two layouts compare display by display and
+/// edge by edge (§6 J8).
+pub(super) type LayoutSignature = Vec<(DisplayKey, [f64; 4], Vec<(Edge, DisplayKey, Edge)>)>;
+
+/// The public signature of a layout.
+pub(super) fn layout_signature<const D: usize, const L: usize>(
+    layout: &kvm_layout::Layout<D, L>,
+) -> LayoutSignature {
+    let mut signature = Vec::new();
+    for (key, rect) in layout.displays() {
+        let mut links = Vec::new();
+        for edge in Edge::ALL {
+            if let Some(target) = layout.edge_link(key, edge) {
+                links.push((edge, target.destination, target.destination_edge));
+            }
+        }
+        signature.push((
+            key,
+            [rect.x(), rect.y(), rect.width(), rect.height()],
+            links,
+        ));
+    }
+    signature
+}
+
+/// The public signature of the standard staged two-display layout at
+/// `origin_x`, for "the layout equals the staged one" comparisons: the same
+/// display-by-display and edge-by-edge view `layout_signature` produces.
+/// (`ConfigDraft` exposes no link enumeration, so the staged links are the
+/// known reciprocal pair `stage_draft` adds.)
+pub(super) fn staged_signature(origin_x: f64) -> LayoutSignature {
+    vec![
+        (
+            west_key(),
+            [origin_x, 0.0, 1920.0, 1080.0],
+            vec![(Edge::Right, east_key(), Edge::Left)],
+        ),
+        (
+            east_key(),
+            [origin_x + 1920.0, 0.0, 1920.0, 1080.0],
+            vec![(Edge::Left, west_key(), Edge::Right)],
+        ),
+    ]
+}
+
+/// Stages the standard two-display reciprocal-link draft, with the west
+/// origin shifted by `origin_x` so different commits hold different maps.
+pub(super) fn stage_draft(
+    owner: &TestOwner,
+    base: Base,
+    inventory: InventoryGeneration,
+    origin_x: f64,
+) -> TestDraft {
+    let mut draft = owner
+        .begin_draft(base, inventory)
+        .expect("the draft begins");
+    let west = west_key();
+    let east = east_key();
+    draft
+        .add_display(
+            west,
+            Rect::new(origin_x, 0.0, 1920.0, 1080.0).expect("finite rect"),
+        )
+        .expect("west display");
+    draft
+        .add_display(
+            east,
+            Rect::new(origin_x + 1920.0, 0.0, 1920.0, 1080.0).expect("finite rect"),
+        )
+        .expect("east display");
+    draft
+        .add_link(west, Edge::Right, east, Edge::Left)
+        .expect("west link");
+    draft
+        .add_link(east, Edge::Left, west, Edge::Right)
+        .expect("east link");
+    draft
+}
+
+/// A fresh configured coordinator.
+pub(super) fn new_configured(instance: u128) -> TestConfigured {
+    ConfiguredCoordinator::new(instance, simulated_factory())
+}
+
+/// A fresh configured coordinator around a caller-built factory.
+pub(super) fn configured_with(instance: u128, factory: SimulatedFactory) -> TestConfigured {
+    ConfiguredCoordinator::new(instance, factory)
+}
+
+/// The ticket the coordinator's slot holds, if any.
+pub(super) fn configured_slot_ticket(cc: &TestConfigured) -> Option<Ticket> {
+    match &cc.inner().slot {
+        Slot::Preparing { ticket, .. }
+        | Slot::Sharing { ticket, .. }
+        | Slot::Closing { ticket, .. }
+        | Slot::Failed { ticket, .. } => Some(*ticket),
+        Slot::Empty => None,
+    }
+}
+
+/// The pinned revision of a held-lease probe.
+pub(super) fn held_revision(probe: HeldProbe) -> kvm_committed_config::ConfigRevision {
+    match probe {
+        HeldProbe::Bound { revision, .. }
+        | HeldProbe::Orphaned { revision }
+        | HeldProbe::Lost { revision, .. } => revision,
+    }
+}
+
+/// The J1–J8 invariant checker (ADR 0019 §6), run in addition to I1–I8 after
+/// every public call in every configured test.
+///
+/// J7 is checked over the *outstanding* lease (`has_use_lease()`), which is
+/// the reading §5b gives it: a lease that was acquired and then released
+/// cleanly at `Paused` no longer fences anything, and a latch afterwards
+/// starts no session. The retained rows assert the retention directly.
+pub(super) fn check_configured(cc: &TestConfigured) {
+    let inner = cc.inner();
+    check_invariants(inner); // I1–I8
+    let owner = cc.config();
+    let phase = inner.lifecycle.phase();
+    let held = cc.held_probe();
+    // J1: a live session phase implies a held lease; a slot ticket equals
+    // the held ticket whenever the held state carries one.
+    if matches!(phase, Phase::Preparing | Phase::Sharing | Phase::Draining) {
+        assert!(held.is_some(), "J1: {phase:?} without a held lease");
+    }
+    if let Some(slot_ticket) = configured_slot_ticket(cc) {
+        match held {
+            Some(HeldProbe::Bound { ticket, .. } | HeldProbe::Lost { ticket, .. }) => {
+                assert_eq!(ticket, slot_ticket, "J1: the held ticket left the slot's");
+            }
+            Some(HeldProbe::Orphaned { .. }) | None => {}
+        }
+    }
+    // J2: a held lease (any marker) implies the owner's lease, no pending
+    // commit, and the committed revision it pins.
+    if let Some(probe) = held {
+        assert!(owner.has_use_lease(), "J2: held without the owner's lease");
+        assert!(
+            !owner.has_pending_commit(),
+            "J2: held with a pending commit"
+        );
+        let committed = owner.committed().expect("J2: a committed record");
+        assert_eq!(
+            committed.revision(),
+            held_revision(probe),
+            "J2: the committed revision left the pinned one"
+        );
+    }
+    // J3: the owner's lease implies a held state; a lost-token marker
+    // implies the coordinator was poisoned by the breach that consumed it.
+    if owner.has_use_lease() {
+        assert!(held.is_some(), "J3: the owner's lease without a held state");
+    }
+    if let Some(HeldProbe::Lost { .. }) = held {
+        assert!(inner.poisoned, "J3: a lost-token marker without poison");
+    }
+    // J4: `Paused` and unpoisoned implies no lease at all.
+    if phase == Phase::Paused && !inner.poisoned {
+        assert!(held.is_none(), "J4: Paused and unpoisoned with a lease");
+    }
+    // J5: a pending commit implies no lease, an empty slot and a paused or
+    // latched phase.
+    if owner.has_pending_commit() {
+        assert!(held.is_none(), "J5: a pending commit with a lease");
+        assert!(
+            matches!(inner.slot, Slot::Empty),
+            "J5: a pending commit over slot {}",
+            slot_kind(inner)
+        );
+        assert!(
+            matches!(phase, Phase::Paused | Phase::SafetyLatched),
+            "J5: a pending commit under {phase:?}"
+        );
+    }
+    // J6 (the revision-change half) is asserted by the call wrappers: the
+    // committed revision moves only inside `ccall_finish`.
+    // J7: an outstanding lease stays held under a latch (§5b).
+    if phase == Phase::SafetyLatched && owner.has_use_lease() {
+        assert!(
+            held.is_some(),
+            "J7: an outstanding lease vanished under a latch"
+        );
+    }
+    // J8: `pinned()` is Some exactly while a lease is held, and equals the
+    // committed record display by display and edge by edge.
+    let pinned = cc.pinned();
+    assert_eq!(
+        pinned.is_some(),
+        held.is_some(),
+        "J8: pinned() is Some exactly while a lease is held"
+    );
+    if let (Some(pinned), Some(committed)) = (pinned, owner.committed()) {
+        assert_eq!(pinned.revision(), committed.revision(), "J8: revision");
+        assert_eq!(pinned.inventory(), committed.inventory(), "J8: inventory");
+        assert_eq!(
+            layout_signature(pinned.layout()),
+            layout_signature(committed.layout()),
+            "J8: the pinned and committed layouts differ"
+        );
+    }
+}
+
+/// The §7 no-mutation comparison snapshot: the lifecycle, the slot kind, the
+/// factory counters, the owner's public view and the held presence. The bool
+/// set is the §7 comparison list verbatim.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ConfiguredSnapshot {
+    lifecycle: Lifecycle,
+    slot: &'static str,
+    assembles: u32,
+    committed: Option<(u64, Option<u64>, LayoutSignature)>,
+    current_inventory: Option<u64>,
+    settled: bool,
+    pending: bool,
+    use_lease: bool,
+    held: bool,
+}
+
+/// Takes the §7 snapshot.
+pub(super) fn snapshot_configured(cc: &TestConfigured) -> ConfiguredSnapshot {
+    let owner = cc.config();
+    ConfiguredSnapshot {
+        lifecycle: cc.inner().lifecycle.clone(),
+        slot: slot_kind(cc.inner()),
+        assembles: cc.inner().factory.assembles,
+        committed: owner.committed().map(|record| {
+            (
+                record.revision().get(),
+                record.inventory().map(InventoryGeneration::get),
+                layout_signature(record.layout()),
+            )
+        }),
+        current_inventory: owner.current_inventory().map(InventoryGeneration::get),
+        settled: owner.is_settled(),
+        pending: owner.has_pending_commit(),
+        use_lease: owner.has_use_lease(),
+        held: cc.held_probe().is_some(),
+    }
+}
+
+/// Asserts the §7 no-mutation property against a snapshot.
+pub(super) fn assert_configured_unchanged(
+    cc: &TestConfigured,
+    before: &ConfiguredSnapshot,
+    context: &str,
+) {
+    let after = snapshot_configured(cc);
+    assert_eq!(after, *before, "{context}: the configured owner mutated");
+}
+
+/// The committed revision, for the J6 wrapper assertions.
+fn committed_revision(cc: &TestConfigured) -> Option<u64> {
+    cc.config()
+        .committed()
+        .map(|record| record.revision().get())
+}
+
+/// A draft from a detached owner instance, used only to probe the commit
+/// window: when the window is closed the wrapper refuses before any
+/// instance check, so a foreign draft observes exactly that.
+pub(super) fn window_probe_draft() -> TestDraft {
+    let mut foreign: TestOwner = ConfigOwner::new(0x5EED);
+    foreign
+        .advance_inventory_generation(generation(1))
+        .expect("the probe generation");
+    let mut draft = foreign
+        .begin_draft(Base::Uncommitted, generation(1))
+        .expect("the probe draft");
+    let key = DisplayKey::new(
+        HostId::new(0x77).expect("nonzero host"),
+        DisplayId::new(7).expect("nonzero display"),
+    );
+    draft
+        .add_display(key, Rect::new(0.0, 0.0, 128.0, 128.0).expect("finite rect"))
+        .expect("the probe display");
+    draft
+}
+
+/// Asserts the §5 commit window is closed, with no mutation.
+pub(super) fn assert_window_closed(cc: &mut TestConfigured) {
+    let before = snapshot_configured(cc);
+    let draft = window_probe_draft();
+    assert_eq!(
+        ccall_prepare(cc, &draft).unwrap_err(),
+        ConfiguredRejection::CommitWindowClosed,
+        "the commit window must be closed"
+    );
+    assert_configured_unchanged(cc, &before, "window probe");
+}
+
+/// Wraps `resume`: rejections mutate nothing, the factory is never invoked,
+/// the committed revision stands (J6), and I1–I8 and J1–J8 hold after.
+pub(super) fn ccall_resume(
+    cc: &mut TestConfigured,
+    readiness: Readiness,
+) -> Result<Progress, ConfiguredRejection> {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let out = cc.resume(readiness);
+    if out.is_err() {
+        assert_configured_unchanged(cc, &before, "a rejected resume");
+    }
+    assert_eq!(
+        cc.inner().factory.assembles,
+        before.assembles,
+        "resume must not assemble"
+    );
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: resume moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `step`: at most one assembly, only from an unfenced `Unstarted`
+/// slot and never after poisoning; J6 and I1–I8/J1–J8 hold after.
+pub(super) fn ccall_step(cc: &mut TestConfigured, readiness: Readiness) -> Progress {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let was_poisoned = cc.inner().poisoned;
+    let may_assemble = matches!(
+        &cc.inner().slot,
+        Slot::Preparing {
+            stage: Stage::Unstarted,
+            cancelled: false,
+            ..
+        }
+    );
+    let out = cc.step(readiness);
+    assert!(
+        cc.inner().factory.assembles <= before.assembles + 1,
+        "step assembled more than once"
+    );
+    if cc.inner().factory.assembles > before.assembles {
+        assert!(
+            may_assemble && !was_poisoned,
+            "factory invoked outside S1 (poisoned: {was_poisoned})"
+        );
+    }
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: step moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `pause`: the factory is never invoked; J6 and the invariants hold.
+pub(super) fn ccall_pause(cc: &mut TestConfigured) -> Progress {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let out = cc.pause();
+    assert_eq!(
+        cc.inner().factory.assembles,
+        before.assembles,
+        "pause must not assemble"
+    );
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: pause moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `failsafe`: the factory is never invoked; J6 and the invariants
+/// hold after.
+pub(super) fn ccall_failsafe(cc: &mut TestConfigured) -> Progress {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let out = cc.failsafe();
+    assert_eq!(
+        cc.inner().factory.assembles,
+        before.assembles,
+        "failsafe must not assemble"
+    );
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: failsafe moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `retry_cleanup`: rejections mutate nothing; the factory is never
+/// invoked; J6 and the invariants hold after.
+pub(super) fn ccall_retry(cc: &mut TestConfigured) -> Result<Progress, ConfiguredRejection> {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let out = cc.retry_cleanup();
+    if out.is_err() {
+        assert_configured_unchanged(cc, &before, "a rejected retry");
+    }
+    assert_eq!(
+        cc.inner().factory.assembles,
+        before.assembles,
+        "retry must not assemble"
+    );
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: retry moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `record_observation_loss`: the factory is never invoked; J6 and the
+/// invariants hold after.
+pub(super) fn ccall_observation_loss(cc: &mut TestConfigured) -> Progress {
+    let before = snapshot_configured(cc);
+    let revision_before = committed_revision(cc);
+    let out = cc.record_observation_loss();
+    assert_eq!(
+        cc.inner().factory.assembles,
+        before.assembles,
+        "observation loss must not assemble"
+    );
+    assert_eq!(
+        committed_revision(cc),
+        revision_before,
+        "J6: observation loss moved the revision"
+    );
+    check_configured(cc);
+    out
+}
+
+/// Wraps `advance_inventory_generation`: a `NotNewer` rejection mutates
+/// nothing; the invariants hold after.
+pub(super) fn ccall_advance(
+    cc: &mut TestConfigured,
+    generation: InventoryGeneration,
+) -> Result<(), Rejected> {
+    let before = snapshot_configured(cc);
+    let out = cc.advance_inventory_generation(generation);
+    if out.is_err() {
+        assert_configured_unchanged(cc, &before, "a rejected generation advance");
+    }
+    check_configured(cc);
+    out
+}
+
+/// Wraps `prepare_commit`: a rejection mutates nothing (both the window
+/// refusal and the owner's own); the invariants hold after.
+pub(super) fn ccall_prepare(
+    cc: &mut TestConfigured,
+    draft: &TestDraft,
+) -> Result<PendingCommit, ConfiguredRejection> {
+    let before = snapshot_configured(cc);
+    let out = cc.prepare_commit(draft);
+    if out.is_err() {
+        assert_configured_unchanged(cc, &before, "a rejected prepare");
+    }
+    check_configured(cc);
+    out
+}
+
+/// Wraps `finish_commit`: the committed revision may change only here, and
+/// only through `Ok(Finished::Committed(_))` (J6: a token implies a
+/// window-passing prepare).
+pub(super) fn ccall_finish(
+    cc: &mut TestConfigured,
+    pending: PendingCommit,
+    report: WriteReport,
+) -> Result<Finished, Rejected> {
+    let revision_before = committed_revision(cc);
+    let out = cc.finish_commit(pending, report);
+    match &out {
+        Ok(Finished::Committed(revision)) => assert_eq!(
+            Some(revision.get()),
+            committed_revision(cc),
+            "J6: the committed revision must be the finished one"
+        ),
+        _ => assert_eq!(
+            committed_revision(cc),
+            revision_before,
+            "J6: the revision moved without a committed finish"
+        ),
+    }
+    check_configured(cc);
+    out
+}
+
+/// Commits revision 1 on generation 1 with the standard two-display layout,
+/// shifted by `origin_x`: the common W-row starting point.
+pub(super) fn commit_r1_at(cc: &mut TestConfigured, origin_x: f64) {
+    ccall_advance(cc, generation(1)).expect("generation 1");
+    let draft = stage_draft(cc.config(), Base::Uncommitted, generation(1), origin_x);
+    let pending = ccall_prepare(cc, &draft).expect("prepare r1");
+    let finished = ccall_finish(cc, pending, WriteReport::Applied).expect("commit r1");
+    assert!(matches!(finished, Finished::Committed(revision) if revision.get() == 1));
+}
+
+/// A configured coordinator with r1 committed on generation 1.
+pub(super) fn committed_configured(instance: u128, origin_x: f64) -> TestConfigured {
+    let mut cc = new_configured(instance);
+    commit_r1_at(&mut cc, origin_x);
+    cc
+}
+
+/// A configured coordinator with r1 committed, around a caller-built
+/// factory (for the scripted-flaw rows).
+pub(super) fn committed_configured_with(
+    instance: u128,
+    factory: SimulatedFactory,
+    origin_x: f64,
+) -> TestConfigured {
+    let mut cc = configured_with(instance, factory);
+    commit_r1_at(&mut cc, origin_x);
+    cc
+}
+
+/// Drives a configured coordinator from a committed, released state to
+/// `Sharing` (W4's happy path).
+pub(super) fn configured_sharing(cc: &mut TestConfigured) {
+    assert_eq!(
+        ccall_resume(cc, TEST_READINESS_FIXTURE),
+        Ok(Progress::Preparing)
+    );
+    assert_eq!(
+        ccall_step(cc, TEST_READINESS_FIXTURE),
+        Progress::SessionReady
+    );
+    assert_eq!(ccall_step(cc, TEST_READINESS_FIXTURE), Progress::Sharing);
+}
+
+/// Runs a configured closing slot to completion, returning the final
+/// `Progress`. The invariants hold after every step.
+pub(super) fn cdrain_to_completion(cc: &mut TestConfigured) -> Progress {
+    for _ in 0..16 {
+        let progress = ccall_step(cc, TEST_READINESS_FIXTURE);
+        if matches!(
+            progress,
+            Progress::DrainedConfirmed | Progress::DrainedUnconfirmed
+        ) {
+            return progress;
+        }
+    }
+    panic!("the configured drain did not complete in 16 steps");
+}
+
+/// Drives a configured closing slot until its session is one step from
+/// teardown (`Ready` or `Retired`).
+pub(super) fn cdrive_to_settled(cc: &mut TestConfigured) {
+    for _ in 0..16 {
+        if matches!(
+            session_state_of(cc.inner()),
+            Some(SessionState::Ready | SessionState::Retired(_))
+        ) {
+            return;
+        }
+        assert_eq!(
+            ccall_step(cc, TEST_READINESS_FIXTURE),
+            Progress::DrainAdvanced
+        );
+    }
+    panic!("the configured closing session did not settle in 16 steps");
+}
+
+/// The common retained-row assertions (W13): the lease is held, the status
+/// shows `Retained`, the commit window is closed, three cleanup retries keep
+/// it retained, and `resume` is refused — `Busy` while merely gated, and
+/// `SafetyLatched` for the rows whose fault also latched (the model checks
+/// the latch before concurrency).
+pub(super) fn retained_row_assertions(cc: &mut TestConfigured) {
+    assert!(cc.config().has_use_lease(), "the lease is held");
+    assert!(cc.held_probe().is_some());
+    assert_eq!(
+        cc.status().lease,
+        LeaseView::Retained,
+        "the status shows Retained"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            ccall_retry(cc),
+            Ok(Progress::RetryDeclined),
+            "the retry is declined without the factory"
+        );
+        assert!(
+            cc.config().has_use_lease(),
+            "still retained after the retry"
+        );
+        assert_eq!(cc.status().lease, LeaseView::Retained);
+    }
+    assert_window_closed(cc);
+    let expected = if cc.inner().lifecycle.is_latched() {
+        ConfiguredRejection::Session(Rejection::SafetyLatched)
+    } else {
+        ConfiguredRejection::Session(Rejection::Busy)
+    };
+    assert_eq!(
+        ccall_resume(cc, TEST_READINESS_FIXTURE),
+        Err(expected),
+        "resume while gated"
+    );
 }

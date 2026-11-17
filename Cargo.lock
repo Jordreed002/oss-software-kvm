@@ -835,7 +835,9 @@ name = "kvm-keyboard-coordinator"
 version = "0.1.0"
 dependencies = [
  "kvm-agent-model",
+ "kvm-committed-config",
  "kvm-keyboard-route",
+ "kvm-layout",
 ]
 
 [[package]]

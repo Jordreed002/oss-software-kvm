@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Configuration lease wrapper delivered under review, 2026-11-17
+
+GLM delivered ADR0019 inside kvm-keyboard-coordinator with the two authorized dependency-list additions and no new lockfile node. The wrapper acquires a use lease before lifecycle preparation, binds it to the private ticket, and consumes a model-accepted confirmed-drain record before release. Latched confirmation retains the lease. Lost tokens retain a private revision/ticket marker and poison the coordinator while the owner's outstanding lease blocks commits. Inventory drift refuses the next start without changing the pinned map.
+
+Root ran the full Windows rebuild script with fake injection tests and installed Apple Silicon cross-clippy, and the full native WSL Linux script. Both exited zero. The coordinator suite has 84 passing tests, including 43 existing tests and 41 configured tests. Existing component tests, explicit doctests, allocation checks and strict clippy pass. No application or native effect was executed. An independent Opus review is active; this checkpoint is not acceptance.
+
+Coverage limits remain explicit. The config owner's private lease counter cannot be exhausted from this crate; engine exhaustion uses the existing isolated allocator test and the same no-session completion shape. The sequence generator starts with a scripted initial commit so at least 300 seeds exercise Sharing. Forced drift can inspect the private completion record before the wrapper consumes it. The wrapper pins a layout but no routing component consumes it, and no readiness fact or storage result is strengthened.
+
 ## Configuration lease integration contract reviewed, 2026-11-17
 
 ADR0019 defines a configured wrapper inside the software keyboard coordinator. It binds a single committed-layout use lease to the private lifecycle ticket before preparation, rejects before acquisition, and releases only after a model-accepted confirmed drain for that ticket while Paused and unlatched. Latched, unconfirmed and poisoned outcomes retain the commit fence. Inventory changes remain recordable and refuse later activation on a stale committed generation.
