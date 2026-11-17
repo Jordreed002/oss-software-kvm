@@ -1,0 +1,16 @@
+[package]
+name = "kvm-layout-store-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in std file adapter for committed layout storage (ADR 0018 Stage 2)"
+
+[lints]
+workspace = true
+
+[dependencies]
+kvm-layout-store = { path = "../kvm-layout-store" }
+kvm-layout = { path = "../kvm-layout" }
+kvm-committed-config = { path = "../kvm-committed-config" }

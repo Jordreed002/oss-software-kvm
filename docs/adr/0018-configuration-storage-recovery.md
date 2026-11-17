@@ -567,6 +567,12 @@ carry `io::ErrorKind` only, with no path and no bytes.
 
 Stage 2 tests use only unique subdirectories under `std::env::temp_dir()`:
 
+Adapter phase fencing additionally requires one fresh successful reservation on that
+handle for exactly one content attempt. Open/recover and another reserve clear any earlier
+grant, and every content attempt consumes it. A recovered reserved high-water mark alone
+must not authorize replacing content at that revision. With a present primary, only temp
+existence is inspected; staging content is read only if the primary is absent.
+
 - a round-trip through `open`, reserve, content and reopen, comparing layouts,
 - `Busy` from a second `open` in the same process,
 - future-version and corrupt primaries preserved byte for byte, with no write,

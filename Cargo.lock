@@ -867,6 +867,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-layout-store-fs"
+version = "0.1.0"
+dependencies = [
+ "kvm-committed-config",
+ "kvm-layout",
+ "kvm-layout-store",
+]
+
+[[package]]
 name = "kvm-macos"
 version = "0.1.0"
 dependencies = [

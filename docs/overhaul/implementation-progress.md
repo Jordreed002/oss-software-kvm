@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Isolated filesystem adapter delivered under review, 2026-11-17
+
+GLM delivered kvm-layout-store-fs with caller-supplied directories, a lifetime lock handle, bounded reads, std write/sync/replace steps, accepted outcome classifiers and blocked/recovery fences. The new crate has three existing path dependencies because the pure store does not re-export Layout or WriteReport; no accepted crate was edited for that dependency choice. The running agent has no caller or edge to it. Tests use only owned temporary directories and own-child test binaries.
+
+Root corrected two protocol details during inspection. A present primary now causes only a metadata presence check for the temp, never a content read. A fresh successful reservation on the same handle now authorizes exactly one content attempt; open/recover/another reservation/any content attempt clears it, preventing reopened or already committed revisions from being rewritten with another layout. A regression covers consumed, recovered and mismatched grants without changing the primary bytes.
+
+Full Windows and native WSL Linux rebuild scripts pass. After the reservation correction, focused adapter checks pass 13 Windows unit tests and 14 Linux unit tests, two integration test functions including the own-child kill loop, and one doctest. Strict host clippy and Apple Silicon cross-clippy pass. Independent Opus review is active, and the adapter remains unaccepted pending its final-state assessment. Symlinks and directory trust, unsupported filesystems, Apple directory sync and physical power-loss acceptance remain explicit limits. No real user configuration, GUI, screenshot capture, native input or production readiness was activated.
+
 ## Layout storage Stage 1 accepted at model level, 2026-11-17
 
 Independent Opus review found no code blocker in checkpoint1d4c1d3 and recommends model-only acceptance after two ADR contradictions are resolved. Root amended C1, interruption handling and the future kill loop to allow Blocked when the primary is absent and staging content is ambiguous, including an interrupted first write. No reset path exists at this stage; blocked bytes remain preserved. C9 now requires monotonic Applied revisions and restores at or above the last Applied, rather than monotonicity of every visible Indeterminate recovery observation. It explicitly retains the stronger reserved-never-reissued rule under DirSynced.
