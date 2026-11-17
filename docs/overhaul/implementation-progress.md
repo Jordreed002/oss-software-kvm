@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Stored configuration integration contract reviewed, 2026-11-17
+
+ADR0020 joins the configured owner to its own concrete filesystem adapter and held lock. Restore consumes only that handle's recovery; one-call commits keep prepare, reserve, content and finish private. Interrupted finish poisons before the next mutation, and Indeterminate requires dropping and reopening with a fresh instance. Restored inventory remains unvalidated and sessions require a recommit. No production factory, path, agent command or readiness confirmation is introduced.
+
+Root corrected the reservation flag to reservation_confirmed: false means unknown, not proof that the mark missed disk. Open may create a lock file, so blocked-store preservation compares content files separately. Pending revision publication is distinguished from shared reads of an earlier committed revision. Early reserve-phase finishes must clear in_flight too, and injected finish errors must use the real failure branch. The missing K9-K11 definitions are now explicit. The accepted adapter's unreadable-primary directory-obstacle test passes again on Windows and native WSL Linux. Full integrated tests and independent review remain pending.
+
 ## Configuration lease wrapper accepted within scope, 2026-11-17
 
 Independent Opus review found no blockers at 392ca5e. Root unified simulated and actual release errors into one lost-token branch, corrected ADR0019's J3/J7 retention wording and documented the latched rejection precedence. A clean earlier release followed by a later latch does not recreate a lease. Lost-token and orphaned states remain commit fences. ADR0019 is accepted for software simulation only.
