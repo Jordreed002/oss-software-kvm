@@ -1,9 +1,11 @@
 # ADR 0012: Release-only native cleanup submission
 
-- **Status:** Proposed. This is a scoped amendment to [ADR 0010](0010-windows-injection-boundary.md)
+- **Status:** Accepted standalone library amendment after independent Opus review,
+  2026-11-17. This is a scoped amendment to [ADR 0010](0010-windows-injection-boundary.md)
   and [ADR 0011](0011-windows-callback-worker.md), closing ADR 0011 §7 D13 at design level only.
-  It authorizes no native input, no physical test and no change to any crate until a separate
-  implementation and an independent review accept it.
+  Implementation is checkpointed in 31efc0e; coordinator Windows/Linux checks
+  and independent review found no blockers. It authorizes no native input or
+  physical test. Worker/owner sequencing remains a separate integration gate.
 - **Date:** 2026-11-17
 
 ## Context

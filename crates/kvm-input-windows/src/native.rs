@@ -95,6 +95,9 @@ pub fn submit(reservation: &Reservation, event: Event) -> Result<(), InjectionEr
 /// that gate must have been opened only after the route gate drained; the
 /// route gate is never reopened after an incomplete cleanup; retries,
 /// deadlines and held-set confirmation are owned by the ADR 0011 worker.
+/// A cleanup reservation must never enter normal `submit`. Confirm a held-set
+/// entry only after `Ok`. A wrongly reopened Closed route gate can mint a new
+/// current reservation, and this library cannot reject it based on gate role.
 /// Closure can still race the currency check; the reservation fences drain,
 /// not atomicity with the OS. Exactly one attempt is made and success means
 /// one insertion, not application delivery.

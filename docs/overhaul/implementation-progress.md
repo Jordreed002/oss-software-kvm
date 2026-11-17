@@ -460,3 +460,11 @@ GLM delivered ADR0012 changes only in kvm-input-windows lib.rs/native.rs/tests.r
 Coordinator independently passed Windows ten default tests, six doctests, twenty native-feature record/fake-effect tests, focused formatting, strict feature clippy and Apple pure cross-clippy. Linux passed ten default tests, six doctests and strict clippy. No manifest or lockfile change is present. These tests never call submit, submit_release, send or SendInput; signature coercion only verifies the public function type.
 
 Coordinator-owned Opus review of the actual changes is active. The extension remains unaccepted at this checkpoint. Dedicated cleanup-gate identity, post-route-drain sequencing, retries/deadlines and exact HeldControl confirmation remain worker/owner obligations. The software keyboard-route assignment is separate. No native hook/input or screenshot inspection was activated.
+
+## Release-only cleanup library accepted, 2026-11-17
+
+Independent Opus review found no acceptance blocker or missing ADR0012 R1-R14 case in checkpoint31efc0e. It confirmed exact scope, unchanged closed errors/normal route API/default cfg, private validated Up-only KeyRelease, shared keyboard flags, one native effect call site and fake-effect ordering/drain tests. Coordinator added the optional missing coordination notes: never pass cleanup admission to normal submit, confirm held entries only after Ok, and never treat a newly reopened route gate's current reservation as proof of cleanup authority.
+
+Coordinator's prior independent Windows/Linux tests and strict host/Apple checks passed on this implementation. A fresh full Windows cargo check --locked --offline --workspace --all-targets and cargo clippy --locked --offline --workspace --all-targets -- -D warnings also pass. This compiles legacy/reference targets without running their tests or application. Focused format and feature clippy pass after the documentation addition.
+
+Acceptance is limited to the release-only library amendment. Post-route-drain sequencing, dedicated gate use, retry/deadline bounds, held-control confirmation and retirement still require reviewed keyboard-route integration. No physical cleanup, native submission or screenshot inspection was executed. The complete rebuild and native activation remain unfinished.
