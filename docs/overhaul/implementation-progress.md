@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Configuration lease integration contract reviewed, 2026-11-17
+
+ADR0019 defines a configured wrapper inside the software keyboard coordinator. It binds a single committed-layout use lease to the private lifecycle ticket before preparation, rejects before acquisition, and releases only after a model-accepted confirmed drain for that ticket while Paused and unlatched. Latched, unconfirmed and poisoned outcomes retain the commit fence. Inventory changes remain recordable and refuse later activation on a stale committed generation.
+
+Root clarified that a rejected release consumes its token. A private lost-token marker must preserve the ticket and pinned revision for status and invariant checks while the config owner's outstanding lease blocks commits. The forced release-failure test must consume the token too. The wrapper pins a map but the keyboard route has no layout consumer yet. The proposed implementation remains software only, with scripted persistence outcomes and labelled readiness fixtures. Readiness sources, storage wiring, commands and native input remain separate work. Implementation and independent review are pending.
+
 ## Isolated filesystem adapter accepted within scope, 2026-11-17
 
 Independent Opus review accepts checkpoint8f35e87 for call-completed temporary-directory behavior, including root's temp-presence correction and one-shot content reservation guard, both re-read by the reviewer. It confirmed lock lifetime, bounded reads, protocol steps/classifier inputs, write fences, preservation, needed path dependencies, no unsafe code and no production caller. Physical durability, APFS runtime behavior and unsupported filesystems remain outside acceptance.

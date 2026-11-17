@@ -475,8 +475,10 @@ make sharing possible, doesn't survive a restart and can't confirm anything. The
   B4 and a protocol.
 - **C4, other configuration sections and migration.** Keyboard, failsafe, clipboard, startup,
   network, peers and the legacy adapter.
-- **C5, integration.** Lease handling around the lifecycle and coordinator, the ledger mapping in
-  §9, local-API settings commands and snapshot revision bumps all need a later reviewed ADR.
+- **C5, integration.** [ADR 0019](0019-configured-session-ownership.md) specifies lease handling
+  around the lifecycle and coordinator, pending implementation and independent review.
+  The ledger mapping in §9, local-API settings commands and snapshot revision bumps still
+  need a later reviewed ADR.
 - **C6, identity.** Which host is local, and enrollment of hosts named in a layout, stay with
   B1. ADR 0005 stays cancelled.
 
