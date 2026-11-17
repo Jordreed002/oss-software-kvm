@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Windows keyboard milestone direction reviewed, 2026-11-17
+
+Sol's ADR0022 proposes the first two-machine Windows keyboard milestone with explicit endpoint consent, bounded authenticated transport, independent Stop and receiver-owned cleanup evidence. Root reviewed the direction and authorized only the initial two-ended synthetic harness. Source write success cannot stand for receiver insertion, and source/receiver reservations and held ledgers remain distinct. Fixture binding is not authentication. Existing loopback behavior, public APIs and dependencies must remain unchanged.
+
+Manual lab identities, numeric timing targets, native ownership/readiness amendments and physical execution remain proposed. The cancelled identity-storage design is not revived. ADR0023 observation work is parallel. The next source step proves stale-route/late-ack rejection and failure fencing in software before any native or network activation.
+
 ## Read-only blocked-store assessment contract reviewed, 2026-11-17
 
 ADR0021 separates diagnostic assessment from file-changing repair. Stage A adds a pure refinement of existing Blocked verdicts and read-only adapter inspection, preserving cached state and one-shot content grants. Root clarified that torn-prefix resemblance proves no write history, layoutless claims apply only to recognized format 1, and metadata-before-open checks assume stable names. Existing open may already follow links or block on special files; inspection does not remove that accepted trusted-directory limit.
