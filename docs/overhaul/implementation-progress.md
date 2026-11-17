@@ -354,3 +354,11 @@ Coordinator committed ADR 0009 and implemented kvm-press-ledger after the GLM im
 Eight focused Windows tests, workspace formatting and strict all-target Windows/Apple Silicon cross-clippy pass. The exhaustive slot test gives every scan/button a different epoch before reading/removing entries, detecting indexing collisions. Tests also cover local presses across activation, stale remote epochs, dropped unsupported keys, conflicting repeat proposals, unmatched ups and Debug redaction without requiring epochs to implement Debug.
 
 The research native-input sketch now explicitly defers to the ADRs and corrects its overload pass-through rule for remote releases/repeats. Neither ledger nor session gate is integrated into an agent/native callback. The new Opus ledger review call returned "user cancelled", as did the renewed gate-review call. Both components remain unaccepted pending independent review. Layout implementation remains a separate running assignment. No native input or screenshot inspection was activated.
+
+## Layout delivered and corrected during coordinator validation, 2026-11-17
+
+The original GLM layout assignment delivered the complete crate. Coordinator cancelled the overlapping recovery assignment once that delivery arrived. The crate is buildable and workspace membership is restored, superseding the temporary exclusion in f3f21b4.
+
+Coordinator reproduced the delivered 47 passing tests, then found a half-open boundary bug: a segment ending on the included left/top edge incorrectly handed off. A new regression failed on that source. cross now returns no handoff when the end remains inside the convex source rectangle, after checking finite derived deltas. The existing upper-left corner test had encoded the same incorrect expectation; it now continues beyond the included corner to test a real tie exit. Included left/top endpoints and excluded right/bottom endpoints are checked separately.
+
+Corrected source passes 48 tests, workspace formatting and strict Windows/Apple Silicon cross-clippy. Coordinator-owned Opus layout review is running. Layout remains a standalone unaccepted component, without native placement, DPI, performance or physical acceptance. Gate/press-ledger reviews remain open after their cancelled requests. The press-ledger draft commit is e32ab7, correcting the mistaken hash in the conversational handback.

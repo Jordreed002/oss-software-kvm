@@ -1,0 +1,11 @@
+[package]
+name = "kvm-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dependency-free no_std display layout geometry and explicit cross-host edge handoff mapping for Software KVM"
+
+[lints]
+workspace = true
