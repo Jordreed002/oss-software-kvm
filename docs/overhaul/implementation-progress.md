@@ -452,3 +452,11 @@ Coordinator added crates/kvm-session-gate/tests/publication_allocations.rs. It u
 After 128 warmup operations, 10,000 producer and consumer operations each report zero allocation calls through assertions. Every sequence is verified; final in-flight count is zero and closing the gate confirms drain. This test passes on Windows and WSL Linux, with focused formatting, strict host clippy and Apple Silicon cross-clippy passing. It is a steady-state allocation regression for this lockstep capacity-eight schedule, not a timing, arbitrary-contention, lock-freedom or native-callback result. Production gate code is unchanged. No sink or native input is invoked.
 
 The renewed Opus utility dismissal/placement assignment again returned "user cancelled", so utility source remains unchanged. The software keyboard-route core and cleanup-only API implementations remain separate active GLM assignments.
+
+## Release-only cleanup API delivered under review, 2026-11-17
+
+GLM delivered ADR0012 changes only in kvm-input-windows lib.rs/native.rs/tests.rs. KeyRelease has one private validated HidKey field and no transition. Route and release encoding share key_descriptor; both native paths share submit_record and one production SendInput call site. The private effect seam permits stale/no-effect, insertion-count, normal-route regression and drain-fencing tests without calling any public submission function or native effect. release_descriptor is compiled only for tests or the native feature where it has a caller, without relaxing lints.
+
+Coordinator independently passed Windows ten default tests, six doctests, twenty native-feature record/fake-effect tests, focused formatting, strict feature clippy and Apple pure cross-clippy. Linux passed ten default tests, six doctests and strict clippy. No manifest or lockfile change is present. These tests never call submit, submit_release, send or SendInput; signature coercion only verifies the public function type.
+
+Coordinator-owned Opus review of the actual changes is active. The extension remains unaccepted at this checkpoint. Dedicated cleanup-gate identity, post-route-drain sequencing, retries/deadlines and exact HeldControl confirmation remain worker/owner obligations. The software keyboard-route assignment is separate. No native hook/input or screenshot inspection was activated.
