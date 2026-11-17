@@ -223,7 +223,7 @@ impl<F: SessionFactory, const D: usize, const L: usize> StoredCoordinator<F, D, 
         {
             if matches!(self.hooks.abandon_at, Some(AbandonPoint::AfterPrepare)) {
                 // §8: model a break the *next* call must detect. Consuming
-                // the token without finishing is the point; `in_flight`
+                // the token on return without finishing is the point; `in_flight`
                 // stays set and nothing breaches in this call.
                 let _ = pending;
                 return Err(StoredRejection::Breached);
@@ -263,7 +263,7 @@ impl<F: SessionFactory, const D: usize, const L: usize> StoredCoordinator<F, D, 
         #[cfg(test)]
         {
             if matches!(self.hooks.abandon_at, Some(AbandonPoint::AfterReserve)) {
-                // Consuming the token without finishing is the point (§8).
+                // The token drops on return without finishing (§8).
                 let _ = pending;
                 return Err(StoredRejection::Breached);
             }
@@ -318,7 +318,7 @@ impl<F: SessionFactory, const D: usize, const L: usize> StoredCoordinator<F, D, 
                 self.hooks.abandon_at,
                 Some(AbandonPoint::AfterClassification)
             ) {
-                // Consuming the token without finishing is the point (§8).
+                // The token drops on return without finishing (§8).
                 let _ = pending;
                 return Err(StoredRejection::Breached);
             }
@@ -332,7 +332,7 @@ impl<F: SessionFactory, const D: usize, const L: usize> StoredCoordinator<F, D, 
         // duplicate its poisoning code).
         #[cfg(test)]
         let finished = if self.hooks.fail_finish {
-            // Consuming the token without finishing is the point (§8).
+            // The token drops on return without finishing (§8).
             let _ = pending;
             Err(Rejected::StalePending)
         } else {

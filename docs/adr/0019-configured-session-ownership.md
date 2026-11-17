@@ -13,6 +13,12 @@
 
 ## Context
 
+ADR0020's accepted stored-wrapper amendment adds `kvm-layout-store` and
+`kvm-layout-store-fs` to this crate and moves `kvm-layout` to normal dependencies.
+Those are the specific exceptions to the original W23 and implementation-scope dependency
+restrictions. The sealed factory, agent isolation and readiness restrictions remain in force.
+Only the stored wrapper calls the new crate-private restored constructor outside tests.
+
 ADR 0017 §5 defines a single non-`Clone` `UseLease` that blocks commits. It leaves the wiring to a
 later ADR:
 

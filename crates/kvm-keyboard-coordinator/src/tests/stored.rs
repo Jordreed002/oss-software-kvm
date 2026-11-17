@@ -1,7 +1,11 @@
 //! ADR 0020 §10 acceptance rows V1–V21 (V22's tree/lockfile/source checks
 //! and V23's unchanged adjacent suites run as validation commands outside
 //! this file). Every public call goes through the stored rig wrappers,
-//! which assert I1–I8, J1–J8 and K1–K11 after each call.
+//! which run the shared state checker. Commit wrappers check K4, session
+//! wrappers check K8, and rejection wrappers check K9/K12. K1 is checked
+//! in its dedicated rows, K3 by source review, K10/K13 by outcome checks
+//! and source review, and K14 in the abandonment rows. Restored refusal
+//! uses the labelled readiness fixture in V4.
 //!
 //! Every test owns unique directories directly under the process temp root:
 //! the name is the process id, the test name and an in-test counter, and
@@ -243,7 +247,8 @@ impl StoredCtx {
 }
 
 /// The K1–K11 checker (§10), run in addition to I1–I8 and J1–J8 through the
-/// inner configured coordinator after every public call. K3 is source review
+/// inner configured coordinator after every public call. K1 is per-row;
+/// K3 is source review
 /// plus the V22 commands, not a runtime check; K10's publication rule is
 /// enforced by construction and by the per-row assertions on outcomes.
 fn check_stored(env: &OwnedDir, ctx: &StoredCtx) {
@@ -364,6 +369,11 @@ fn reopen(
     instance: u128,
     candidate: u128,
 ) -> Result<(), StoredOpenError> {
+    let prior_binding = fs::read(env.primary()).ok().and_then(|bytes| {
+        decode::<DEFAULT_DISPLAY_CAPACITY, DEFAULT_LINK_CAPACITY>(&bytes)
+            .ok()
+            .map(|image| image.store().get())
+    });
     env.release();
     let wrapper = open_stored(env.path(), instance, candidate)?;
     env.hold(wrapper);
@@ -375,6 +385,12 @@ fn reopen(
         Err(_) => candidate,
     };
     ctx.pinned_bytes = None;
+    if let Some(previous) = prior_binding {
+        assert_eq!(
+            ctx.binding, previous,
+            "K2: reopen changed the store identity"
+        );
+    }
     check_stored(env, ctx);
     Ok(())
 }
@@ -1533,6 +1549,21 @@ fn v14_content_indeterminate() {
     let inner = shared(&env).test_configured().inner();
     assert_eq!(inner.lifecycle.phase(), Phase::Paused);
     assert!(!inner.lifecycle.is_latched());
+    assert_eq!(
+        scall_commit(&mut env, &mut ctx, &draft),
+        Err(StoredRejection::Configured(ConfiguredRejection::Config(
+            Rejected::Unsettled
+        )))
+    );
+    assert_eq!(
+        scall_resume(&mut env, &mut ctx),
+        Err(ConfiguredRejection::Config(Rejected::Unsettled))
+    );
+    assert_eq!(
+        open_stored(env.path(), 99, STORE_B).err(),
+        Some(StoredOpenError::Store(OpenError::Busy)),
+        "an unsettled wrapper retains the writer lock"
+    );
     // Reopen with the obstacle present: Blocked(Unreadable).
     env.release();
     assert_eq!(
@@ -1591,7 +1622,7 @@ fn v15_abandonment_detected_by_the_next_call() {
         );
         assert!(
             shared(&env).test_configured().config().has_pending_commit(),
-            "K11: the token was never finished"
+            "K14: the token was never finished"
         );
         assert_ne!(
             shared(&env).status().writes,
@@ -1613,7 +1644,7 @@ fn v15_abandonment_detected_by_the_next_call() {
             "the pending slot still fences"
         );
         assert_eq!(shared(&env).status().writes, WriteView::Breached);
-        // Every later call leaves the names frozen (K11: no store I/O after
+        // Every later call leaves the names frozen (K14: no store I/O after
         // the breach), and commit gives Breached.
         let _ = scall_step(&mut env, &mut ctx);
         let _ = scall_pause(&mut env, &mut ctx);
@@ -2155,7 +2186,7 @@ fn v21_redaction() {
         env.path().to_string_lossy().to_string(),
     ];
     let mut ctx = StoredCtx::fresh(u128::MAX - 1);
-    let wrapper = open_stored(env.path(), u128::MAX, u128::MAX - 1).expect("open");
+    let wrapper = open_stored(env.path(), u128::MAX - 2, u128::MAX - 1).expect("open");
     env.hold(wrapper);
     assert_redacted(
         &format!("{:?}", shared(&env)),

@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Stored configured owner accepted within scope, 2026-11-17
+
+Independent Opus review found no correctness blockers at 1a28ceb. Root corrected duplicate invariant identifiers and overstated checker/call-site-test claims, documented exact per-row versus source-review evidence, and corrected token-lifetime comments. Small test improvements pin content-Indeterminate commit/resume refusals, continued lock ownership while Unsettled, identity across helper reopens and fresh instances in the redaction reopen. ADR0020 records the remaining gaps rather than claiming every invariant runs after every call.
+
+All 105 coordinator tests pass again on Windows and native WSL Linux after correction. Strict host clippy passes on both, Apple Silicon cross-clippy passes, and formatting is clean. Full rebuild scripts had already passed on both hosts at the reviewed checkpoint. Acceptance covers call-completed storage ownership in test-owned temporary directories with fake sessions. Production paths, physical durability, active-session drop policy, readiness owners, repair/reset and native input remain separate work. ADR0018 and ADR0019 now record the specific dependency and restore-caller amendments.
+
 ## Stored configured owner delivered under review, 2026-11-17
 
 GLM delivered ADR0020 in the coordinator crate, adding its concrete store dependencies and two existing lockfile dependency names. The stored wrapper owns the lock and restores from that handle's recovery, then keeps prepare, reservation, content and owner finish inside one call. An unfinished commit is detected before the next mutation; real and simulated finish errors share the breach branch. The configured owner's lease rules remain unchanged and restored inventory remains None. No production factory or path exists.

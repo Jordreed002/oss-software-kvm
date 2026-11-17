@@ -1,6 +1,6 @@
 # ADR 0020: Stored configured ownership (call-completed layout store × configured owner)
 
-- **Status:** Proposed, 2026-11-17. This is a software-only integration contract that joins the
+- **Status:** Accepted software integration in test-owned directories, 2026-11-17. It joins the
   accepted call-completed layout store ([ADR 0018](0018-configuration-storage-recovery.md),
   Stage 2 `kvm-layout-store-fs`) to the accepted configured session owner
   ([ADR 0019](0019-configured-session-ownership.md), `ConfiguredCoordinator`) so that a commit
@@ -54,7 +54,7 @@ another codec, another recovery model or any positive authority claim.
    obstacles and in-crate `cfg(test)` switches, never a fake store.
 3. **Types can't prove a restore (K-F10).** The owner must call `FsLayoutStore::open` itself and
    restore from the `Recovery` value returned by that same call, in the same function. Review
-   checks this, and a single call-site test pins it. It is not a type-level guarantee, and this ADR
+   checks this, and source review checks the single call site. It is not a type-level guarantee, and this ADR
    doesn't claim one.
 4. **Reconciliation can't be observed in memory (K-F5, K-F9).** Both high-water marks are private.
    Agreement holds by construction (restore from the image, then advance in lockstep). Tests
@@ -363,7 +363,7 @@ commit call are file obstacles the test creates itself (§10).
 
 | # | Amendment | Where | Why it is minimal |
 | --- | --- | --- | --- |
-| **A1** | Add `pub(crate) fn restored(instance, factory, committed: Option<(NonZeroU64, Layout<D, L>)>, reserved: u64) -> Result<Self, Rejected>`, the body of today's `test_restored` as non-test code. `test_restored` stays and delegates to it, so existing tests are untouched. | `configured.rs` | ADR 0019 §2 limited restored owners to tests because production `restore` was unwired (B-D4). Its identity argument still holds: the same `instance` builds both owners. It is crate-private, and its only non-test call site is `StoredCoordinator::open`. A test pins that. |
+| **A1** | Add `pub(crate) fn restored(instance, factory, committed: Option<(NonZeroU64, Layout<D, L>)>, reserved: u64) -> Result<Self, Rejected>`, the body of today's `test_restored` as non-test code. `test_restored` stays and delegates to it, so existing tests are untouched. | `configured.rs` | ADR 0019 §2 limited restored owners to tests because production `restore` was unwired (B-D4). Its identity argument still holds: the same `instance` builds both owners. It is crate-private, and its only non-test call site is `StoredCoordinator::open`. Source review checks that. |
 | **A2** | Add `pub(crate) fn store_breach(&mut self)`, which calls `self.coordinator.breach(None)`. | `configured.rs` | `stored` is a sibling module and can't reach the private `coordinator` field (K-F4). This exposes only the existing poison and latch path, with no new transition. |
 | **A3** | Move `kvm-layout` from `[dev-dependencies]` to `[dependencies]`. Add `kvm-layout-store` and `kvm-layout-store-fs` path dependencies. | coordinator `Cargo.toml` | A1's signature names `Layout` (K-F11). The store crates are needed for `StoreId`, `BlockReason` and `FsLayoutStore`. The lockfile gains no package node: two names are added to the coordinator's dependency list, and `kvm-layout` is already listed. |
 | **A4** | Wording only. ADR 0019 §10 and W23's "no store crate" applies to `kvm-keyboard-coordinator` **except** these two crates, used only by `stored`. ADR 0018 §9 item 1's "storage adapter" caller is read as "the integration that owns the adapter handle and its lock, in the same function as `open`". | ADR 0019, ADR 0018 (root edits on acceptance) | The adapter crate itself can't construct the configured owner (K-F3, and ADR 0019's no-existing-owner rule). No behavior changes. |
@@ -422,19 +422,20 @@ commit call are file obstacles the test creates itself (§10).
 - **K8 Session calls do no I/O.** The snapshot of all three names (presence and bytes) is unchanged
   across `resume`, `step`, `pause`, `failsafe`, `retry_cleanup`, `record_observation_loss` and
   `advance_inventory_generation`.
-- **K9 Rejection immutability.** Ordinary rejected operations preserve wrapper flags, configured
+- **K12 Rejection immutability.** Ordinary rejected operations preserve wrapper flags, configured
   state and all three names. Detecting an abandoned in-flight commit is explicitly a breach
   transition, not an immutable rejection.
-- **K10 Publication.** No pending or burned revision is returned as a successful commit before
+- **K13 Publication.** No pending or burned revision is returned as a successful commit before
   the store reports `Applied` and the owner successfully finishes. Shared reads of an earlier
   committed or restored record remain allowed.
-- **K11 Interrupted finish.** An unfinished commit leaves `in_flight` set. The next mutating call
+- **K14 Interrupted finish.** An unfinished commit leaves `in_flight` set. The next mutating call
   poisons and latches before delegation, and no later call performs store I/O in that wrapper.
 - **K9 Refusal immutability.** Every `Err(Configured(_))`, and every `Err(Breached)` on a wrapper
   that was already breached, leaves the snapshot, the ADR 0019 no-mutation view and the wrapper
   flags unchanged.
-- **K10 No early publication.** No return value, status or `Debug` output carries a revision
-  value, except `Committed(r)` after `Applied`. `Debug` never prints even that.
+- **K10 No early publication.** No pending or burned revision is returned as a successful commit
+  before `Applied` and owner finish. Shared reads may expose earlier committed or restored
+  revisions. `Debug` never prints revision values.
 - **K11 Restored refusal.** For `origin == Restored`, until the first `Committed`,
   `config().committed().inventory()` is `None` and `resume` returns `InventoryNotCurrent` for any
   readiness that passes the lifecycle dry run.
@@ -560,6 +561,32 @@ Validation, on Windows and on Linux (WSL, with `std::env::temp_dir()` on the Lin
 - Any assertion seems to need a durability or readiness claim.
 
 ## Consequences
+
+### Acceptance record, 2026-11-17
+
+Independent Opus review found no correctness blockers at `1a28ceb`. Root corrected duplicate
+invariant identifiers, qualified the shared-checker coverage claim and changed the claimed
+single-call-site test to source-review evidence. Comments now describe token drop on return.
+Focused tests additionally check content-Indeterminate refusals, continued writer-lock ownership
+while Unsettled, store identity across helper reopens and distinct redaction-test instances.
+
+Root's full Windows and native WSL rebuild scripts passed at the checkpoint. After correction,
+105 coordinator tests pass on each host, strict host lint and installed Apple cross-clippy pass,
+and formatting is clean. This acceptance covers call-completed software behavior only.
+
+Remaining coverage limits: not every forwarded method is separately exercised as the first
+abandonment detector, though source review checks their common entry call. The reserve-phase
+finish-error branch lacks fault injection. V10's InventoryUnknown setup deliberately reuses an
+instance to create that otherwise inaccessible draft, the same hazard labelled N1. V20 measures
+no minimum successful-commit count, and its separate reopen path derives the binding from disk.
+Busy while breached is not separately tested. Windows locked-file snapshots observe presence,
+not bytes. External non-cooperating writers and physical durability remain excluded.
+
+The K11 restored-refusal row uses the readiness fixture, not every readiness combination.
+K1 is tested per row, K3 by review, K4 on commit, K8 on session calls and K14 in abandonment
+cases. Neither the shared checker nor test success is a claim that all invariants run at runtime
+after every operation. Production factory work must re-review scripted configured commits,
+drop behavior with retained sessions and synchronous storage blocking the owner thread.
 
 - The configured owner's commits are reported by the store handle it owns, never by its caller. Its
   restores come only from that handle's own recovery under the held lock. Every prepared token is

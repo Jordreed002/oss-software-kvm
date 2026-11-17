@@ -40,7 +40,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0017](0017-committed-configuration-topology.md) | Committed configuration and topology ownership | Accepted pure in-memory component | 2026-11-17 |
 | [0018](0018-configuration-storage-recovery.md) | Layout codec, storage protocol and recovery | Accepted model and isolated call-completed adapter | 2026-11-17 |
 | [0019](0019-configured-session-ownership.md) | Configuration lease and session ownership | Accepted software-simulation integration | 2026-11-17 |
-| [0020](0020-stored-configured-ownership.md) | Stored configuration and session ownership | Proposed, contract reviewed for implementation | 2026-11-17 |
+| [0020](0020-stored-configured-ownership.md) | Stored configuration and session ownership | Accepted software integration in test-owned directories | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does

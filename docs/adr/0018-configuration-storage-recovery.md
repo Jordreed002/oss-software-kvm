@@ -14,6 +14,11 @@
 
 ## Context
 
+ADR0020 amends the restore-caller rule to include the integration that owns the concrete
+adapter handle and its lock and consumes recovery from that handle's own open call. This
+slice declines in-process replacement of an unsettled owner. It requires drop and reopen
+with a fresh instance instead. These amendments establish no production path or durability.
+
 ADR 0017 gave committed layout revisions their in-memory semantics. Its §10 lists what real storage
 still needs: a schema with a concrete version delta, strict decoding, a durable write with
 read-back, a persisted revision high-water mark reserved before content, a journal and recovery,
