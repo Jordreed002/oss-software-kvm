@@ -430,3 +430,9 @@ Native suppression safety and hook timing or survival are not established. Neith
 - [ ] Draft the ADR 0010 amendment for `submit_release` (D13), and the `PressLedger::occupied`
   amendment if D3 chooses refusal.
 - [ ] Verify the D2 desktop-switch API from primary documentation before writing 0011b.
+
+Coordinator primary-document review is recorded in
+[desktop observation review](../overhaul/desktop-observation-review.md).
+It identifies event plus retained-desktop UOI_IO observations as candidates,
+including their asynchronous gaps and handle-lifetime obligations. It closes
+neither D2's native/physical evidence requirement nor native activation readiness.

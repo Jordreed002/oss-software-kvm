@@ -432,3 +432,9 @@ Opus delivered proposed ADR0011 defining single-writer hook/worker/owner cores, 
 Coordinator corrected three design claims: the allocation probe is committed; passing AltGr's oversized synthetic scan is an unvalidated native asymmetry rather than proven safe; and stress acceptance permits an effect racing closure after its current check while the reservation fences drain. The D3 rebaseline recommendation now refuses native reactivation after observation loss until reviewed policy exists, because ignoring stale Local ledger entries would miss the stated leakage risk.
 
 Coordinator approves only the software-core implementation scope and its 32-case adversarial matrix. No native suppression is accepted, and desktop switching, hook survival, missed-release rebaseline, physical emergency reachability, publication timing, panic/reentrancy and release-only native cleanup remain unresolved. The complete rebuild remains incomplete. This checkpoint launches no native input.
+
+## Input-desktop API review, 2026-11-17
+
+Coordinator checked primary Microsoft documentation for EVENT_SYSTEM_DESKTOPSWITCH, SetWinEventHook/UnhookWinEvent, GetThreadDesktop, GetUserObjectInformationW UOI_IO, OpenInputDesktop and desktop access/lifetime rules. desktop-observation-review.md records supported API behavior, an event-plus-retained-desktop observation candidate and the remaining test matrix. A borrowed GetThreadDesktop handle must not receive the CloseDesktop destructor used for owned OpenInputDesktop handles.
+
+Queued WinEvent delivery and periodic queries cannot prove immediate revocation. Query failure/inactive state must latch observation loss; return to the original desktop cannot automatically resume. No native observer or hook was installed. ADR0011 D2 remains open for implementation review, revocation-gap measurement and physical evidence. Software-core and release-only cleanup design assignments continue separately.
