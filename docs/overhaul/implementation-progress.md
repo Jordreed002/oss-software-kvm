@@ -24,6 +24,12 @@ GLM now owns the new crate implementation. A separate Opus design task addresses
 
 The redaction correction passes 15 lifecycle and 14 unchanged agent tests on both Windows and native WSL Linux, strict all-target model clippy on each host and Apple Silicon cross-clippy. Exact output assertions cover ticket, drain ticket, nested effects and lifecycle states. These checks activate no keyboard session or native input.
 
+## Durable keyboard cleanup evidence contract, 2026-11-17
+
+Opus delivered proposed ADR0014 for ADR0013 K1. The reviewed contract adds an opaque route identity and latest-route Copy report, preserving independent drain, cleanup, latch, fault, retirement and teardown facts. A new activation invalidates the old report; late cleanup acknowledgements never upgrade Unacknowledged. Confirmation means acknowledged sink acceptance and drained reservations plus confirmed shutdown, never delivery or input authority.
+
+Coordinator clarified that teardown evidence records actual Stop/join outcomes rather than deriving them from the returned SessionState. A forced retirement can coexist with confirmed shutdown. The unmeasured memory-size estimate was removed. No source changed or tests ran for this documentation checkpoint. Implementation is deliberately sequenced after ADR0013 acceptance, preserving that active lane's accepted-crate baseline and conservative cleanup rule. Adoption by the coordinator requires a later reviewed amendment. Native integration remains disabled.
+
 ## Publication benchmark review evidence, 2026-11-17
 
 Renewed independent Opus review found no blocker in the timing experiment at source blob b4af9b7b6d43240149bb3b6e7d84c5b553156182. Three scratch-target Windows benchmark runs pass all ordered-frame, current-reservation and final-drain assertions. Strict all-target clippy and focused formatting pass. The reviewer verified percentile arithmetic, timed operations, bounded handshakes and recorded source identity. No source logic changed for acceptance.
