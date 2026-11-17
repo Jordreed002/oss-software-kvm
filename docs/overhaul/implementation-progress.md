@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Coordinator close-report adoption delivered under review, 2026-11-17
+
+GLM delivered ADR0015 only in coordinator lib.rs, status.rs and tests, with a new evidence test module. No manifest, lockfile, route/model/agent or runtime integration changed. The binding compares route identity before/after activation and is retained across the slot transitions. Teardown reads the exact report before dropping the session, propagates safety facts independently, and fails closed with poison and a latch for missing/mismatched bound evidence. No-route cancellation retains its prior confirmed teardown behavior.
+
+The suite now contains 43 tests, including revised clean fault-close outcomes and 12 added evidence cases. Independent full Windows and native WSL Linux script runs are in progress. Root verified the agent dependency tree still contains neither route nor coordinator. A separate Opus acceptance review is active; delivery is not acceptance. The proposed amendment does not enable native input, agent commands, production factories, authority reporting or recovery from a latch.
+
+Recorded delivery bounds: the reused-session pre-open case can retire PreconditionHeld before gate open; exhaustion still combines isolated allocator and common helper coverage; actual GateContended and impossible Ok-with-unchanged-id outcomes lack deterministic runtime probes. Review must assess these bounds and the exact route/lifecycle binding.
+
 ## Coordinator close-report adoption contract, 2026-11-17
 
 Opus delivered ADR0015 against the accepted coordinator and close-report APIs. Coordinator review approved the implementation contract, adding explicit lifecycle latching when a bound route's report is missing or mismatched. Binding compares route_id before and after activation; an unchanged previous id cannot confirm a new attempt. Read the report after teardown and latch independently before reporting cleanup completion. Confirmed fault cleanup then reaches SafetyLatched, not a false cleanup failure, while remaining permanently gated.

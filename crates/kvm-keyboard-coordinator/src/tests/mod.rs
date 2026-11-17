@@ -4,19 +4,20 @@
 //! calls Win32, enables `native-injection` or `test-support`, spawns a
 //! coordinator thread or touches `kvm-agent`.
 
+mod evidence;
 mod matrix;
 mod sequences;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::sync_channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kvm_agent_model::{Lifecycle, Phase, Prerequisite, Readiness};
 use kvm_keyboard_route::{
-    DirectHookSide, DirectWorkerSide, Epoch, EventSlot, FakeClock, FakeSink, Gate, HookSide,
-    HookSignals, InputEngine, JoinStatus, KeyboardSession, MaxEventAge, PeerId, RawKeyboard,
-    SessionConfig, SessionState, SideError, StdPublisher, Verdict, WorkerSide, WorkerSignals,
-    EVENT_CHANNEL_CAPACITY,
+    CloseCause, CloseReport, DirectHookSide, DirectWorkerSide, Epoch, EventSlot, FakeClock,
+    FakeSink, Gate, HookSide, HookSignals, InputEngine, JoinStatus, KeyboardSession, MaxEventAge,
+    PeerId, RawKeyboard, Reservation, RouteId, SessionConfig, SessionState, SideError,
+    StdPublisher, Verdict, WorkerSide, WorkerSignals, EVENT_CHANNEL_CAPACITY,
 };
 
 use crate::{
@@ -82,6 +83,20 @@ pub(super) enum FactoryFlaw {
     UnconfirmedTeardown,
     /// The wrapped hook side misses its join deadline at teardown (C20).
     HangHookJoin,
+    /// Inside `assemble`, the fresh session activates, closes `Normal`,
+    /// settles to `Ready`, and then the route gate is pre-opened: the
+    /// coordinator receives a session that already opened and cleanly
+    /// closed a route, whose stale `RouteId` a naive capture would trust
+    /// (C33, C34; ADR 0015 §5).
+    ReusedCleanRoute,
+    /// The wrapped worker side refuses `WorkerCommand::Cleanup`, so the
+    /// cleanup dispatch is unacknowledged (C39).
+    RefuseCleanup,
+    /// The wrapped worker side reserves on the cleanup gate under the
+    /// cleanup epoch before forwarding `Cleanup`, and keeps the
+    /// `Reservation` in a slot shared with the factory, so the cleanup
+    /// gate can never drain under its deadline (C41).
+    HoldCleanupGuard,
 }
 
 /// The hook transport: a direct side plus scripted flaws.
@@ -120,6 +135,12 @@ pub(super) struct SimWorkerSide {
     pub(super) inner: DirectWorkerSide<FakeSink, FakeClock>,
     refuse_activate: bool,
     refuse_warmup: bool,
+    refuse_cleanup: bool,
+    /// Set for [`FactoryFlaw::HoldCleanupGuard`]: where the wrapper parks
+    /// the cleanup reservation it takes before forwarding `Cleanup`. The
+    /// slot is shared with the factory, so the guard outlives the session
+    /// and a test can drop it later.
+    guard_slot: Option<Arc<Mutex<Option<Reservation>>>>,
 }
 
 impl WorkerSide for SimWorkerSide {
@@ -127,6 +148,20 @@ impl WorkerSide for SimWorkerSide {
         &mut self,
         command: kvm_keyboard_route::WorkerCommand,
     ) -> Result<kvm_keyboard_route::WorkerAck, SideError> {
+        if self.refuse_cleanup && matches!(command, kvm_keyboard_route::WorkerCommand::Cleanup(_)) {
+            return Err(SideError::Closed);
+        }
+        if let (Some(slot), kvm_keyboard_route::WorkerCommand::Cleanup(epoch)) =
+            (&self.guard_slot, command)
+        {
+            // Reserve before forwarding and keep the reservation: the
+            // cleanup gate can then never drain under its deadline. The
+            // cleanup epoch is open at dispatch (the owner opens it before
+            // `send_cleanup`).
+            let gate = self.inner.cleanup_gate();
+            let guard = gate.reserve(epoch).expect("cleanup epoch open at dispatch");
+            slot.lock().expect("uncontended guard slot").replace(guard);
+        }
         if (self.refuse_activate
             && matches!(command, kvm_keyboard_route::WorkerCommand::Activate { .. }))
             || (self.refuse_warmup && matches!(command, kvm_keyboard_route::WorkerCommand::Warmup))
@@ -180,6 +215,10 @@ pub(super) struct SimulatedFactory {
     pub(super) script: Vec<Result<(), kvm_keyboard_route::SinkError>>,
     /// The flaw applied to the next assembly.
     pub(super) flaw: FactoryFlaw,
+    /// For [`FactoryFlaw::HoldCleanupGuard`]: the slot holding the wrapper's
+    /// kept cleanup reservation, so a test can drop the guard after the
+    /// drain completes (C41).
+    pub(super) guard_slot: Option<Arc<Mutex<Option<Reservation>>>>,
 }
 
 pub(super) fn simulated_factory() -> SimulatedFactory {
@@ -192,6 +231,7 @@ pub(super) fn simulated_factory() -> SimulatedFactory {
         journal: None,
         script: Vec::new(),
         flaw: FactoryFlaw::None,
+        guard_slot: None,
     }
 }
 
@@ -261,6 +301,16 @@ impl SessionFactory for SimulatedFactory {
             self.clock.clone(),
             CLEANUP_BUDGET,
         );
+        // The HoldCleanupGuard wrapper's kept-reservation slot, shared with
+        // the factory so the guard outlives the session.
+        self.guard_slot = None;
+        let worker_guard_slot = if self.flaw == FactoryFlaw::HoldCleanupGuard {
+            let slot = Arc::new(Mutex::new(None));
+            self.guard_slot = Some(Arc::clone(&slot));
+            Some(slot)
+        } else {
+            None
+        };
         let session = KeyboardSession::assemble(
             sim_config(),
             self.clock.clone(),
@@ -272,10 +322,28 @@ impl SessionFactory for SimulatedFactory {
                 inner: DirectWorkerSide::new(worker_core, worker_receiver),
                 refuse_activate: self.flaw == FactoryFlaw::RefuseActivate,
                 refuse_warmup: self.flaw == FactoryFlaw::WorkerWarmup,
+                refuse_cleanup: self.flaw == FactoryFlaw::RefuseCleanup,
+                guard_slot: worker_guard_slot,
             },
         );
         match session {
-            Ok(session) => {
+            Ok(mut session) => {
+                if self.flaw == FactoryFlaw::ReusedCleanRoute {
+                    // The session opens and cleanly closes one route before
+                    // handover, then the route gate is pre-opened: the
+                    // coordinator's S2 then fails before opening any route
+                    // while `route_id()` still holds the stale id.
+                    let _ = session.activate().expect("flawed session activates");
+                    let _ = session
+                        .begin_close(CloseCause::Normal)
+                        .expect("flawed session closes");
+                    let settled = session.settle(8);
+                    assert!(
+                        matches!(settled, SessionState::Ready),
+                        "the in-factory close must settle to Ready, got {settled:?}"
+                    );
+                    let _ = route.open().expect("pre-open the reused route gate");
+                }
                 if self.flaw == FactoryFlaw::PreopenedRoute {
                     let _ = route.open().expect("fresh gate opens for the flaw");
                 }
@@ -426,6 +494,60 @@ pub(super) fn active_epoch(c: &TestCoordinator) -> Epoch {
     }
 }
 
+/// The slot's route binding (ADR 0015 §1), if the slot carries one.
+/// Test-only view of the private field; the coordinator never exposes it.
+pub(super) fn bound_route_of(c: &TestCoordinator) -> Option<RouteId> {
+    match &c.slot {
+        Slot::Sharing { route, .. } | Slot::Closing { route, .. } => *route,
+        _ => None,
+    }
+}
+
+/// The live session's `route_id()` (ADR 0015 §2's `before`/`after`
+/// readings), if a session exists.
+pub(super) fn route_id_of(c: &mut TestCoordinator) -> Option<RouteId> {
+    c.live_session().and_then(|session| session.route_id())
+}
+
+/// The bound route's close report read through the live session, if the
+/// slot holds a session and a binding that still matches its latest route.
+pub(super) fn live_close_report(c: &mut TestCoordinator) -> Option<CloseReport> {
+    let bound = bound_route_of(c)?;
+    let session = c.live_session()?;
+    match session.route_id() {
+        Some(latest) if latest == bound => session.close_report(bound),
+        _ => None,
+    }
+}
+
+/// Drives a closing slot to completion with raw `step` calls, for rows
+/// whose forced drift breaks I7/I8 until the slot leaves `Closing`
+/// (ADR 0015 §5); the invariants are checked once it has.
+pub(super) fn raw_drain_to_completion(c: &mut TestCoordinator) -> Progress {
+    for _ in 0..16 {
+        let progress = c.step(TEST_READINESS_FIXTURE);
+        if matches!(
+            progress,
+            Progress::DrainedConfirmed | Progress::DrainedUnconfirmed
+        ) {
+            check_invariants(c);
+            return progress;
+        }
+    }
+    panic!("raw drain did not complete in 16 steps");
+}
+
+/// Drops a held cleanup guard (`FactoryFlaw::HoldCleanupGuard`) after the
+/// drain completed; C41 asserts this changes nothing.
+pub(super) fn drop_cleanup_guard(c: &TestCoordinator) {
+    let slot = c
+        .factory
+        .guard_slot
+        .as_ref()
+        .expect("a guard slot exists for HoldCleanupGuard");
+    slot.lock().expect("uncontended guard slot").take();
+}
+
 /// Feeds one simulated raw keyboard event through the live session's
 /// `DirectHookSide::on_keyboard` (the §6 cfg(test) path).
 pub(super) fn feed(c: &mut TestCoordinator, raw: RawKeyboard) -> Verdict {
@@ -518,6 +640,33 @@ pub(super) fn check_invariants(c: &TestCoordinator) {
     }
     // I6: once poisoned, the factory count never moves again; the wrappers
     // assert this around every call.
+    // I7: a non-poisoned Sharing slot holds the route its activation
+    // opened, and the session still names it (ADR 0015 §1). Forced-drift
+    // rows that break this deliberately call the raw method and check again
+    // once the slot has left Sharing.
+    if let Slot::Sharing { session, route, .. } = &c.slot {
+        if !c.poisoned {
+            let bound = route.expect("I7: a non-poisoned Sharing slot has a bound route");
+            assert_eq!(
+                session.route_id(),
+                Some(bound),
+                "I7: the session's route diverged from the binding"
+            );
+        }
+    }
+    // I8: a Closing slot with a session and a bound route keeps them equal.
+    if let Slot::Closing {
+        session: Some(session),
+        route: Some(bound),
+        ..
+    } = &c.slot
+    {
+        assert_eq!(
+            session.route_id(),
+            Some(*bound),
+            "I8: the closing session's route diverged from the binding"
+        );
+    }
 }
 
 /// Wraps `resume`: the factory is never invoked; I1–I6 hold after.

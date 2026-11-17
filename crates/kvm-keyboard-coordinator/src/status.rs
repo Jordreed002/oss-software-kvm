@@ -57,6 +57,10 @@ pub enum FailureCategory {
     TeardownIncomplete,
     /// Preparation was refused or failed without a confirmable teardown.
     PrepareUnconfirmed,
+    /// A `Ready` session whose bound close report was unconfirmed, missing
+    /// or mismatched, or that held a route the coordinator never bound
+    /// (ADR 0015 §3).
+    CloseUnconfirmed,
 }
 
 impl From<&FailedOutcome> for FailureCategory {
@@ -78,6 +82,7 @@ impl From<&FailedOutcome> for FailureCategory {
             },
             FailedOutcome::Teardown(_) => Self::TeardownIncomplete,
             FailedOutcome::PrepareUnconfirmed => Self::PrepareUnconfirmed,
+            FailedOutcome::CloseUnconfirmed => Self::CloseUnconfirmed,
         }
     }
 }

@@ -502,18 +502,24 @@ fn c14_emergency_chord_latches_and_fails_the_drain() {
                 assert_eq!(call_step(&mut c, TEST_READINESS_FIXTURE), Progress::Closing);
                 assert!(c.lifecycle.is_latched());
                 let (progress, pre_teardown) = super::drain_to_completion_observed(&mut c);
-                assert_eq!(progress, Progress::DrainedUnconfirmed);
+                assert_eq!(
+                    progress,
+                    Progress::DrainedConfirmed,
+                    "ADR 0015 C14: the report (Spontaneous, hook Emergency, Clean, both drains \
+                     Drained, Stopped) confirms"
+                );
                 assert_eq!(
                     pre_teardown,
                     SessionState::Retired(RetireReason::HookLatched(LatchReason::Emergency))
                 );
-                assert_eq!(phase_of(&c), Phase::Draining);
+                assert_eq!(phase_of(&c), Phase::SafetyLatched);
                 assert!(c.lifecycle.is_latched());
-                assert!(c.lifecycle.cleanup_failed());
-                assert_eq!(
-                    c.status().route,
-                    SimulatedRoute::Failed(FailureCategory::HookLatched)
-                );
+                assert!(!c.lifecycle.cleanup_failed());
+                assert_eq!(slot_kind(&c), "empty");
+                assert_eq!(c.status().route, SimulatedRoute::None);
+                let journal = journal(&c);
+                assert_eq!(journal.errors(), 0);
+                assert_eq!(journal.releases(), journal.downs());
             }
         }
     }
@@ -541,7 +547,11 @@ fn c15_worker_fault_releases_the_held_entry_and_fails_the_drain() {
     assert_eq!(call_step(&mut c, TEST_READINESS_FIXTURE), Progress::Closing);
     assert!(c.lifecycle.is_latched());
     let (progress, pre_teardown) = super::drain_to_completion_observed(&mut c);
-    assert_eq!(progress, Progress::DrainedUnconfirmed);
+    assert_eq!(
+        progress,
+        Progress::DrainedConfirmed,
+        "ADR 0015 C15: the report (worker_fault EffectRejected, Clean) confirms"
+    );
     assert!(matches!(
         pre_teardown,
         SessionState::Retired(RetireReason::WorkerFaulted(WorkerFault::EffectRejected))
@@ -554,10 +564,9 @@ fn c15_worker_fault_releases_the_held_entry_and_fails_the_drain() {
         "the held entry is released in cleanup"
     );
     assert_eq!(journal.downs(), 0, "the rejected down never landed");
-    assert_eq!(
-        c.status().route,
-        SimulatedRoute::Failed(FailureCategory::WorkerFaulted)
-    );
+    assert_eq!(phase_of(&c), Phase::SafetyLatched);
+    assert!(!c.lifecycle.cleanup_failed());
+    assert_eq!(slot_kind(&c), "empty");
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +576,9 @@ fn c15_worker_fault_releases_the_held_entry_and_fails_the_drain() {
 
 #[test]
 fn c16_observation_loss_covers_every_live_state() {
-    // In Sharing: fault close plus failsafe.
+    // In Sharing: fault close plus failsafe. ADR 0015 C16: the report
+    // (origin ObservationLoss, observation_loss, Clean) confirms under the
+    // latch.
     let mut c = sharing_coordinator(1);
     assert_eq!(
         call_observation_loss(&mut c),
@@ -579,13 +590,14 @@ fn c16_observation_loss_covers_every_live_state() {
         Some(SessionState::Draining { faulted: true, .. })
     ));
     let (progress, pre_teardown) = super::drain_to_completion_observed(&mut c);
-    assert_eq!(progress, Progress::DrainedUnconfirmed);
+    assert_eq!(progress, Progress::DrainedConfirmed);
     assert_eq!(
         pre_teardown,
         SessionState::Retired(RetireReason::ObservationLoss)
     );
     assert!(c.lifecycle.is_latched());
-    assert!(c.lifecycle.cleanup_failed());
+    assert!(!c.lifecycle.cleanup_failed());
+    assert_eq!(phase_of(&c), Phase::SafetyLatched);
 
     // In Preparing/Assembled: the session records the loss (retiring the
     // Ready session), then failsafe fences the preparation; the drain
@@ -1014,7 +1026,11 @@ fn c24_spontaneous_fault_during_user_pause_drain_latches() {
         "the owner has not observed the latch yet"
     );
     let (progress, pre_teardown) = super::drain_to_completion_observed(&mut c);
-    assert_eq!(progress, Progress::DrainedUnconfirmed);
+    assert_eq!(
+        progress,
+        Progress::DrainedConfirmed,
+        "ADR 0015 C24: the report (origin Owner, hook Emergency, Clean, Stopped) confirms"
+    );
     assert_eq!(
         pre_teardown,
         SessionState::Retired(RetireReason::HookLatched(LatchReason::Emergency))
@@ -1023,11 +1039,10 @@ fn c24_spontaneous_fault_during_user_pause_drain_latches() {
         c.lifecycle.is_latched(),
         "failsafe was called with effect None"
     );
-    assert!(c.lifecycle.cleanup_failed());
-    assert_eq!(
-        c.status().route,
-        SimulatedRoute::Failed(FailureCategory::HookLatched)
-    );
+    assert!(!c.lifecycle.cleanup_failed());
+    assert_eq!(phase_of(&c), Phase::SafetyLatched);
+    assert_eq!(slot_kind(&c), "empty");
+    assert_eq!(c.status().route, SimulatedRoute::None);
     assert_eq!(journal(&c).calls(), 0, "nothing was delivered or released");
 }
 
@@ -1349,9 +1364,13 @@ fn render_every_state(instance: u128) -> Vec<String> {
         FailureCategory::SideClosed,
         FailureCategory::TeardownIncomplete,
         FailureCategory::PrepareUnconfirmed,
+        FailureCategory::CloseUnconfirmed,
     ] {
         rendered.push(format!("{category:?}"));
     }
+    // The Sharing and Closing renders above are the ADR 0015 C29 bound-route
+    // renders: both slots carry the binding, and their redacted output must
+    // not show route, epoch or instance material.
     rendered
 }
 

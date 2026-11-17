@@ -51,6 +51,23 @@
 //!   `step()` while the slot is `Preparing { Unstarted, cancelled: false }`.
 //! * **I5** a `Closing` slot's drain equals the lifecycle's pending attempt.
 //! * **I6** a poisoned coordinator never invokes the factory again.
+//! * **I7** a non-poisoned `Sharing` slot holds `route == Some(r)` with
+//!   `session.route_id() == Some(r)`: the route its activation opened.
+//! * **I8** a `Closing` slot with a session and a bound route has
+//!   `session.route_id() == Some(r)`.
+//!
+//! The `route` field is the **binding** (ADR 0015 §1): the route this
+//! ticket's activation opened, captured by comparing `route_id()` before and
+//! after `activate` and never re-captured afterwards. `None` means "this
+//! ticket opened no route the coordinator can vouch for", never "unknown,
+//! assume fine". A `RouteId` is opaque: it is only compared with `==` and
+//! only passed to `KeyboardSession::close_report`; it never appears in
+//! `Progress`, `Rejection`, status, errors or `Debug`.
+//!
+//! A drain reported `DrainedConfirmed` means the bound route's ADR 0014
+//! report confirmed software cleanup against fakes, or no route was opened
+//! and teardown was confirmed. It is not delivery, insertion, physical key
+//! state, readiness or input authority.
 
 #![forbid(unsafe_code)]
 
@@ -63,8 +80,8 @@ use kvm_agent_model::{
     DrainTicket, Effect, Lifecycle, Readiness, Rejected as ModelRejected, Ticket,
 };
 use kvm_keyboard_route::{
-    CloseCause, HookSide, InstanceId, KeyboardSession, RetireReason, SessionState, TeardownGap,
-    WorkerSide,
+    CloseCause, HookSide, InstanceId, KeyboardSession, RetireReason, RouteId, SessionState,
+    TeardownGap, WorkerSide,
 };
 
 pub use crate::status::{CoordinatorStatus, Evidence, FailureCategory, SimulatedRoute};
@@ -182,12 +199,14 @@ pub enum Progress {
     FencedDrain,
     /// `step` serviced and pumped a closing session; it is still closing.
     DrainAdvanced,
-    /// A drain completed with a confirmed software teardown: every release
-    /// was accepted by the fake sink. Not native insertion, delivery or
-    /// physical key state.
+    /// A drain completed with a confirmed software teardown: the bound
+    /// route's ADR 0014 report confirmed software cleanup against fakes, or
+    /// no route was opened and teardown was confirmed. Not native insertion,
+    /// delivery or physical key state.
     DrainedConfirmed,
-    /// A drain completed unconfirmed: a retired session, a teardown gap or
-    /// an unconfirmed factory teardown.
+    /// A drain completed unconfirmed: the bound route's ADR 0014 report was
+    /// absent, unconfirmed or mismatched, the session retired, a teardown
+    /// gap appeared, or a factory teardown went unconfirmed.
     DrainedUnconfirmed,
     /// `retry_cleanup` on a failed slot: a fresh attempt answered `false`
     /// at once, without invoking the factory.
@@ -266,6 +285,10 @@ pub enum FailedOutcome {
     /// Preparation failed without a confirmable teardown, or a breach
     /// completed a drain with nothing acquired.
     PrepareUnconfirmed,
+    /// A `Ready` session whose bound report was unconfirmed, missing or
+    /// mismatched, or that held a route the coordinator never bound
+    /// (ADR 0015 §3).
+    CloseUnconfirmed,
 }
 
 impl fmt::Debug for FailedOutcome {
@@ -275,6 +298,7 @@ impl fmt::Debug for FailedOutcome {
             Self::Retired(_) => write!(formatter, "FailedOutcome::Retired({category:?})"),
             Self::Teardown(_) => write!(formatter, "FailedOutcome::Teardown({category:?})"),
             Self::PrepareUnconfirmed => formatter.write_str("FailedOutcome::PrepareUnconfirmed"),
+            Self::CloseUnconfirmed => formatter.write_str("FailedOutcome::CloseUnconfirmed"),
         }
     }
 }
@@ -289,13 +313,20 @@ enum Slot<S> {
         stage: Stage<S>,
         cancelled: bool,
     },
-    /// An active route bound to one ticket.
-    Sharing { ticket: Ticket, session: S },
-    /// A drain in progress against the slot's session, if one exists.
+    /// An active route bound to one ticket. `route` is the binding: the
+    /// route this ticket's activation opened (ADR 0015 §1).
+    Sharing {
+        ticket: Ticket,
+        session: S,
+        route: Option<RouteId>,
+    },
+    /// A drain in progress against the slot's session, if one exists. The
+    /// binding captured at S2 is carried in unchanged (ADR 0015 §3).
     Closing {
         ticket: Ticket,
         drain: DrainTicket,
         session: Option<S>,
+        route: Option<RouteId>,
         absent_teardown_confirmed: bool,
     },
     /// The category outcome kept after `drained(_, false)`; kept for the
@@ -659,8 +690,11 @@ impl<F: SessionFactory> Coordinator<F> {
             }
             Effect::Drain(drain) => {
                 if matches!(self.slot, Slot::Sharing { .. }) {
-                    let Slot::Sharing { ticket, session } =
-                        std::mem::replace(&mut self.slot, Slot::Empty)
+                    let Slot::Sharing {
+                        ticket,
+                        session,
+                        route,
+                    } = std::mem::replace(&mut self.slot, Slot::Empty)
                     else {
                         unreachable!("matched Sharing above");
                     };
@@ -670,7 +704,11 @@ impl<F: SessionFactory> Coordinator<F> {
                         // begin_close from Active always enters Draining;
                         // the session left Active without the owner driving
                         // it.
-                        self.slot = Slot::Sharing { ticket, session };
+                        self.slot = Slot::Sharing {
+                            ticket,
+                            session,
+                            route,
+                        };
                         self.breach(None);
                         return Progress::Idle;
                     }
@@ -678,6 +716,7 @@ impl<F: SessionFactory> Coordinator<F> {
                         ticket,
                         drain,
                         session: Some(session),
+                        route,
                         absent_teardown_confirmed: false,
                     };
                     self.pending_drain = Some(drain);
@@ -732,7 +771,9 @@ impl<F: SessionFactory> Coordinator<F> {
 
     /// Stage S2 (activate and report in one call) or S2' (not ready: no
     /// activation). Resolves M1: the route opens and the lifecycle reaches
-    /// `Sharing` in a single owner step.
+    /// `Sharing` in a single owner step. ADR 0015 §2: the binding is
+    /// captured by comparing `route_id()` immediately before and after
+    /// `activate`, in this one call, and is never re-captured afterwards.
     fn step_activate(&mut self, ticket: Ticket, readiness: Readiness) -> Progress {
         let staged = if let Slot::Preparing { stage, .. } = &mut self.slot {
             std::mem::replace(stage, Stage::Unstarted)
@@ -748,42 +789,86 @@ impl<F: SessionFactory> Coordinator<F> {
             }
         };
         if !readiness.is_ready() {
-            // S2': no activate.
-            self.establish_fenced_drain(ticket, session, readiness);
+            // S2': no activate, so this ticket opened no route.
+            self.establish_fenced_drain(ticket, session, None, readiness);
             return Progress::FencedDrain;
         }
-        if let Ok(SessionState::Active { .. }) = session.activate() {
-            if let Ok(Effect::None) = self.complete_prepared(ticket, true, readiness) {
-                self.slot = Slot::Sharing { ticket, session };
-                return Progress::Sharing;
+        // The rule is purely comparative; `before` is never assumed `None`
+        // (that is what makes the stale-id case safe against a factory that
+        // hands over a session which already opened and cleanly closed a
+        // route, C33).
+        let before = session.route_id();
+        let result = session.activate();
+        let after = session.route_id();
+        let route = (after != before).then_some(after).flatten();
+        match (result, route) {
+            (Ok(SessionState::Active { .. }), Some(route)) => {
+                if let Ok(Effect::None) = self.complete_prepared(ticket, true, readiness) {
+                    self.slot = Slot::Sharing {
+                        ticket,
+                        session,
+                        route: Some(route),
+                    };
+                    return Progress::Sharing;
+                }
+                // Successful, ready activation reports Effect::None; anything
+                // else means the model drifted: park the session in the breach
+                // pen and poison.
+                self.slot = Slot::Sharing {
+                    ticket,
+                    session,
+                    route: Some(route),
+                };
+                self.breach(None);
+                Progress::Idle
             }
-            // Successful, ready activation reports Effect::None; anything
-            // else means the model drifted: park the session in the breach
-            // pen and poison.
-            self.slot = Slot::Sharing { ticket, session };
-            self.breach(None);
-            return Progress::Idle;
+            (Ok(SessionState::Active { .. }), None) => {
+                // `activate` returned `Ok` without opening a new route:
+                // unreachable with the accepted route crate (A1). The session
+                // is still `Active`, so `breach` revokes admission with
+                // `begin_close(Fault)` before this call returns (the
+                // `f953ec2` drift path). Poisoned, so any report under any
+                // id confirms nothing; `prepared(t, true)` is never reported.
+                self.slot = Slot::Sharing {
+                    ticket,
+                    session,
+                    route: None,
+                };
+                self.breach(None);
+                Progress::Idle
+            }
+            // GateContended leaves the session Ready; ActivationFailed and
+            // NotReady retire it. A changed id (the rollback path) is this
+            // attempt's route and binds; an unchanged id is stale — it
+            // belongs to an earlier route and never certifies this attempt.
+            // All report prepared(false) and let the drain find the
+            // session's own state (§4). (`activate` returns `Ok(Active)` or
+            // an error, so the fourth arm is unreachable defensive shape.)
+            (Err(_) | Ok(_), route) => {
+                self.establish_fenced_drain(ticket, session, route, readiness);
+                Progress::FencedDrain
+            }
         }
-        // GateContended leaves the session Ready; ActivationFailed and
-        // NotReady retire it (an `Ok` that is not `Active` cannot arise
-        // from `activate`). All report prepared(false) and let the drain
-        // find the session's own state (§4).
-        self.establish_fenced_drain(ticket, session, readiness);
-        Progress::FencedDrain
     }
 
     /// Reports `prepared(ticket, false)` and parks the still-owned session
-    /// in a `Closing` slot for teardown on a following step.
+    /// in a `Closing` slot for teardown on a following step. `route` is the
+    /// §2 binding, carried in unchanged (ADR 0015 §3).
     fn establish_fenced_drain(
         &mut self,
         ticket: Ticket,
         session: Session<F>,
+        route: Option<RouteId>,
         readiness: Readiness,
     ) {
         let Ok(Effect::Drain(drain)) = self.complete_prepared(ticket, false, readiness) else {
             // The model guarantees the final Drain for a reported
             // preparation; anything else is a breach.
-            self.slot = Slot::Sharing { ticket, session };
+            self.slot = Slot::Sharing {
+                ticket,
+                session,
+                route,
+            };
             self.breach(None);
             return;
         };
@@ -791,6 +876,7 @@ impl<F: SessionFactory> Coordinator<F> {
             ticket,
             drain,
             session: Some(session),
+            route,
             absent_teardown_confirmed: false,
         };
         self.pending_drain = Some(drain);
@@ -811,6 +897,7 @@ impl<F: SessionFactory> Coordinator<F> {
                     ticket,
                     drain,
                     session: None,
+                    route: None,
                     absent_teardown_confirmed: absent,
                 };
                 self.pending_drain = Some(drain);
@@ -852,16 +939,20 @@ impl<F: SessionFactory> Coordinator<F> {
                 ticket,
                 drain,
                 session: None,
+                route: None,
                 absent_teardown_confirmed: false,
             };
             let _ = self.complete_drained(drain, true);
             self.finish_drain(true, FailedOutcome::PrepareUnconfirmed);
             Progress::DrainedConfirmed
         } else {
+            // A fenced `Assembled` session never ran `activate`, so the
+            // binding is `None` (ADR 0015 §3).
             self.slot = Slot::Closing {
                 ticket,
                 drain,
                 session,
+                route: None,
                 absent_teardown_confirmed: false,
             };
             Progress::FencedDrain
@@ -898,13 +989,17 @@ impl<F: SessionFactory> Coordinator<F> {
             self.breach(None);
             return Progress::Idle;
         };
-        let Slot::Sharing { session, .. } = std::mem::replace(&mut self.slot, Slot::Empty) else {
+        let Slot::Sharing { session, route, .. } = std::mem::replace(&mut self.slot, Slot::Empty)
+        else {
             unreachable!("checked Sharing above");
         };
+        // The spontaneous close uses the route the coordinator already
+        // bound; the binding is carried in unchanged (ADR 0015 §3).
         self.slot = Slot::Closing {
             ticket,
             drain,
             session: Some(session),
+            route,
             absent_teardown_confirmed: false,
         };
         self.pending_drain = Some(drain);
@@ -962,53 +1057,90 @@ impl<F: SessionFactory> Coordinator<F> {
         }
     }
 
-    /// The teardown-and-report step: the pre-teardown state was recorded
-    /// first (M5), teardown runs, then the drain reports the conservative
-    /// success rule (M6): `success` only if the pre-teardown state was
-    /// `Ready` and teardown returned `Stopped`.
+    /// The teardown-and-report step (ADR 0015 §3). Steps 1–3 are the ADR
+    /// 0013 behaviour: record the pre-teardown state first (M5), propagate
+    /// a fault-class retirement to the lifecycle latch, then tear down (a
+    /// gap poisons). Steps 4–7 adopt the bound route's ADR 0014 report:
+    /// read it after teardown and before the session is dropped, latch on
+    /// report-sourced safety facts, compute the §3 confirmation predicate,
+    /// and fail closed — with poison and a latch — when a bound route's
+    /// report is missing or mismatched.
     fn teardown_and_report(&mut self, drain: DrainTicket) -> Progress {
+        let route = match &self.slot {
+            Slot::Closing { route, .. } => *route,
+            _ => None,
+        };
         let Some(mut session) = (match &mut self.slot {
             Slot::Closing { session, .. } => session.take(),
             _ => None,
         }) else {
             unreachable!("teardown_and_report entered with a session");
         };
+        // Steps 1–2: `pre` is `Ready` or `Retired(_)` (A8); a fault-class
+        // retirement latches the lifecycle.
         let pre = session.state();
         if let SessionState::Retired(reason) = pre {
             if fault_class_retire(reason) {
                 let _ = self.lifecycle.failsafe();
             }
         }
+        // Step 3: teardown. `TeardownIncomplete(gap)` poisons, exactly as
+        // today (ADR 0011 D14).
         let after = session.teardown();
-        // Drop the session: a retired session is never reopened,
-        // re-activated or reused.
-        drop(session);
-        let outcome = match (pre, after) {
-            (SessionState::Ready, SessionState::Stopped) if !self.poisoned => None,
-            (_, SessionState::TeardownIncomplete(gap)) => {
-                self.poisoned = true;
-                Some(FailedOutcome::Teardown(gap))
-            }
-            (SessionState::Retired(reason), _) => Some(FailedOutcome::Retired(reason)),
-            // Teardown was entered from Ready or Retired only; any other
-            // pairing cannot arise and is treated as a poison-grade gap.
-            _ => {
-                self.poisoned = true;
-                Some(FailedOutcome::PrepareUnconfirmed)
-            }
+        if matches!(after, SessionState::TeardownIncomplete(_)) {
+            self.poisoned = true;
+        }
+        // Step 4: consult the report after teardown and before the session
+        // is dropped. Only a route the coordinator bound may be asked, and
+        // only while the session still holds it as its latest route.
+        let session_route = session.route_id();
+        let report = match (route, session_route) {
+            (Some(bound), Some(latest)) if bound == latest => session.close_report(bound),
+            _ => None,
         };
-        match outcome {
-            None => {
-                let _ = self.complete_drained(drain, true);
-                self.finish_drain(true, FailedOutcome::PrepareUnconfirmed);
-                Progress::DrainedConfirmed
-            }
-            Some(outcome) => {
-                let _ = self.complete_drained(drain, false);
-                self.finish_drain(false, outcome);
-                Progress::DrainedUnconfirmed
+        // Step 5: the report-sourced latch. This can only add a latch; an
+        // absent field is never treated as proof that no safety event
+        // happened (A6), and neither this nor step 2 clears or skips one.
+        if let Some(report) = report {
+            if report.hook_latch().is_some()
+                || report.worker_fault().is_some()
+                || report.observation_loss()
+            {
+                let _ = self.lifecycle.failsafe();
             }
         }
+        // Step 6: the §3 success rule.
+        let confirmed = !self.poisoned
+            && matches!(after, SessionState::Stopped)
+            && match route {
+                Some(bound) => report.is_some_and(|rep| {
+                    rep.route() == bound && rep.is_settled() && rep.software_cleanup_confirmed()
+                }),
+                None => matches!(pre, SessionState::Ready) && session_route.is_none(),
+            };
+        // A bound route whose report is missing or mismatched breaks the
+        // ADR 0014 F-rules or this coordinator's own binding: poison and
+        // latch before the failed drain is reported (§3 step 7). An
+        // unconfirmed report that is present does not poison.
+        if route.is_some() && report.is_none() {
+            self.poisoned = true;
+            let _ = self.lifecycle.failsafe();
+        }
+        // Step 7: drop the session (a retired session is never reopened,
+        // re-activated or reused), then report. On a `false` result the
+        // outcome is the gap if teardown was incomplete, otherwise the
+        // recorded retirement, otherwise `CloseUnconfirmed`.
+        drop(session);
+        let outcome = if let SessionState::TeardownIncomplete(gap) = after {
+            FailedOutcome::Teardown(gap)
+        } else if let SessionState::Retired(reason) = pre {
+            FailedOutcome::Retired(reason)
+        } else {
+            FailedOutcome::CloseUnconfirmed
+        };
+        let _ = self.complete_drained(drain, confirmed);
+        self.finish_drain(confirmed, outcome);
+        drain_progress(confirmed)
     }
 
     /// Completes the slot after a drain report: success empties the slot
@@ -1043,10 +1175,13 @@ impl<F: SessionFactory> Coordinator<F> {
             _ => None,
         });
 
-        // Pull the slot apart into (ticket, session), keeping whole any
-        // slot that already owns its own drain or outcome.
+        // Pull the slot apart into (ticket, session, route), keeping whole
+        // any slot that already owns its own drain or outcome.
         let mut ticket: Option<Ticket> = None;
         let mut session: Option<Session<F>> = None;
+        // A breach carries a `Sharing` slot's binding into the `Closing` it
+        // builds (ADR 0015 §3); a `Preparing` slot never bound a route.
+        let mut route: Option<RouteId> = None;
         let keep = match std::mem::replace(&mut self.slot, Slot::Empty) {
             Slot::Empty => None,
             kept @ (Slot::Failed { .. } | Slot::Closing { .. }) => Some(kept),
@@ -1063,9 +1198,11 @@ impl<F: SessionFactory> Coordinator<F> {
             Slot::Sharing {
                 ticket: t,
                 session: s,
+                route: r,
             } => {
                 ticket = Some(t);
                 session = Some(s);
+                route = r;
                 None
             }
         };
@@ -1097,6 +1234,7 @@ impl<F: SessionFactory> Coordinator<F> {
                     ticket,
                     drain,
                     session,
+                    route,
                     absent_teardown_confirmed: false,
                 };
                 self.pending_drain = Some(drain);
