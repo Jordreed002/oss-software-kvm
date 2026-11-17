@@ -740,6 +740,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-committed-config"
+version = "0.1.0"
+dependencies = [
+ "kvm-layout",
+]
+
+[[package]]
 name = "kvm-config"
 version = "0.1.0"
 dependencies = [

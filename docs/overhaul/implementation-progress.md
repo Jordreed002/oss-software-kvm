@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Committed layout transaction owner delivered under review, 2026-11-17
+
+GLM delivered kvm-committed-config only as a new no_std crate plus one lockfile node depending on accepted kvm-layout. The owner implements exact-base drafts, two-phase pending commits, burned revisions, single use leases and permanent unsettled state after an indeterminate write. A pending inventory change stays visible and the applied record retains its older validation generation. Lost tokens remain fenced. There is no storage, observed inventory, readiness mapping, agent caller or authority output.
+
+Root added the package and explicit doctests to both rebuild scripts. The independent native WSL Linux full script passes with exit zero; the Windows full script also passes, including strict host clippy, explicit new-crate doctests, 20 fake-effect/record injection tests and installed Apple Silicon cross-clippy. Separate Opus acceptance review remains active. Delivery reports 26 unit tests and four doctests. Source inspection confirms validation before reservation, exact pending lookup, failed/indeterminate map retention and lease rejection ordering. The first pending commit has no committed record, so acquire_use returns NothingCommitted before CommitPending, as the normative order specifies. This is an error-category clarification, not an eligibility change.
+
+The compiler's private tuple-constructor guard uses E0603 rather than the ADR's original E0423 spelling. Inventory advancement while Unsettled is explicitly tested without clearing the unsettled flag. Those adjustments and the comparison helper/redaction/exhaustion cases remain subjects of review; no implementation acceptance is inferred from this checkpoint. Native input and durable configuration remain disabled or unimplemented.
+
 ## Committed layout ownership contract reviewed, 2026-11-17
 
 Opus delivered ADR0017 for the in-memory portion of ADR0016 B2. It defines exact-base whole-layout drafts over accepted kvm-layout, checked revisions burned on failed writes, a single pending slot, use leases and terminal unsettled state after indeterminate persistence. Inventory changes during a pending write are recorded without denying an applied result; the committed record retains its older validation generation. This is no claim of observed inventory, durability, readiness or authority.

@@ -1,0 +1,14 @@
+[package]
+name = "kvm-committed-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-owner in-memory committed configuration topology transactions for the replacement agent"
+
+[lints]
+workspace = true
+
+[dependencies]
+kvm-layout = { path = "../kvm-layout" }

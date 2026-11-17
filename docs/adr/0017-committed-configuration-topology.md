@@ -148,8 +148,8 @@ reserved revision. The token is not `Clone` or `Copy`, and `finish_commit` consu
 `revision()`. The owner exposes `pending_layout(&PendingCommit) -> Result<&Layout, Rejected>` so a
 store step can write exactly the layout that will be committed.
 
-While a commit is pending, `prepare_commit` returns `CommitPending` and `acquire_use` returns
-`CommitPending`. That pending window is the commit's pause: nothing can start using a layout that
+While a commit is pending, `prepare_commit` returns `CommitPending` and `acquire_use` returns CommitPending when a committed record exists, or NothingCommitted
+during the first pending commit, following the section 5 rejection order. That pending window is the commit's pause: nothing can start using a layout that
 is about to be replaced.
 
 Dropping PendingCommit does not clear the pending slot. The owner cannot infer whether an
@@ -384,7 +384,7 @@ helper to a clone taken before the call.
 | T15 | Rejection order | One case per adjacent pair in §4's order, where two conditions hold together, shows the earlier reason wins. |
 | T16 | Revision exhaustion | With the reservation preset to `u64::MAX`, `prepare` → `RevisionExhausted`, no mutation, the previous map kept. Lease, draft and generation calls still work. |
 | T17 | Lease exhaustion | With the lease counter preset to `u64::MAX`, `acquire_use` → `LeaseExhausted`, no mutation, and commits still work. |
-| T18 | Revisions | Over a scripted mix of `Applied` and `NotApplied`, committed revisions strictly increase and never repeat. `ConfigRevision` has no public constructor (`compile_fail` doctest naming `E0423`). |
+| T18 | Revisions | Over a scripted mix of `Applied` and `NotApplied`, committed revisions strictly increase and never repeat. `ConfigRevision` has no public constructor (`compile_fail` doctest naming `E0603`). |
 | T19 | Immutable layout | A `compile_fail` doctest naming `E0599` shows that no `&mut Layout` accessor exists on `Committed`. A passing doctest shows the public commit path end to end with a pure in-memory `Applied`. |
 | T20 | No legacy or cross-type bridge | Source review plus `cargo tree`: no dependency on `kvm-config`, `kvm-topology`, `kvm-types`, readiness, model, API or coordinator. No `From` between `ConfigRevision` and any other revision type. |
 | T21 | Redaction | `Debug` of every public type in §11, with `u128::MAX` instance, `u64::MAX` values, host ID `u128::MAX` and a distinctive rect such as `x = 12345.5`, contains none of those values in decimal, hex or float form. |
