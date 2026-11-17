@@ -50,7 +50,7 @@
 //! ));
 //!
 //! // Anchor moves are strictly increasing; nothing has been observed yet.
-//! ledger.set_config_revision(kvm_agent_readiness::ConfigRevision(1));
+//! ledger.set_config_revision(kvm_agent_readiness::ConfigRevision(1)).unwrap();
 //! assert!(matches!(
 //!     ledger.set_config_revision(kvm_agent_readiness::ConfigRevision(1)),
 //!     Err(kvm_agent_readiness::Rejected::NotNewer)
@@ -250,13 +250,14 @@ impl core::fmt::Debug for Expiry {
 /// ```
 /// let unmet = kvm_agent_readiness::Outcome::unmet();
 /// let faulted = kvm_agent_readiness::Outcome::faulted();
+/// let _expiry = kvm_agent_readiness::Expiry::UntilInvalidated;
 /// assert_eq!(format!("{unmet:?}"), "Outcome::unmet");
 /// assert_eq!(format!("{faulted:?}"), "Outcome::faulted");
 /// ```
 ///
 /// A met outcome cannot be built from outside this crate:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// // No public constructor confirms a fact, by design.
 /// let fabricated =
 ///     kvm_agent_readiness::Outcome::met(kvm_agent_readiness::Expiry::UntilInvalidated);

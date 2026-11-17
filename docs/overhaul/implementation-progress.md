@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Readiness evidence ledger accepted, 2026-11-17
+
+Independent Opus review found no blockers in checkpoint10ca995 and accepts ADR0016 as a standalone software component. It verified both projections over all 78125 vectors, anchor dependencies and ABA invalidation, consumed check identity, rejected-call immutability, cross-fact expiry and monotonic time, exhaustion, redaction and the absence of production confirmation construction. Its scratch probes confirmed opaque PeerLink and absence of public Clone/met paths. Agent behavior remains unchanged.
+
+Root added two regressions for successful completion expiring unrelated evidence without evaluation and rejected future-dated completions preserving both high-water time and unrelated confirmations. The met compile-fail doctest now names E0599 and has an explicit passing Expiry control; the crate example handles its Result. All 25 unit tests and three doctests pass on Windows and native WSL Linux, with strict all-target host clippy and Apple Silicon cross-clippy. The pre-correction full Windows/Linux rebuild scripts also passed, including route/coordinator regression and explicit readiness doctests. A repeated Linux run explicitly reported exit zero after the earlier redirected wrapper returned an ambiguous status despite a success log.
+
+Review bounds retained: several older rejection rows omit their own clone comparison; sweeps against non-dependent tickets and non-confirmed states are supported by source review and reviewer scratch probes, without dedicated retained unit tests. PeerLink remains opaque and no external caller can confirm any fact. Native capture, production readiness sources, agent wiring, mutating commands, recovery and input authority remain unimplemented or disabled as documented.
+
 ## Readiness evidence ledger delivered under review, 2026-11-17
 
 GLM delivered kvm-agent-readiness with the seven-fact ledger, anchor/check binding, eager invalidation, required finite expiries, monotonic time high-water mark and conservative projections to the existing model/API types. The only delivered changes are the new crate and one lockfile package node with two path dependencies. No running agent depends on the ledger, and the met-outcome constructor remains unit-test-only. There is no production source of confirmed readiness or input destination.

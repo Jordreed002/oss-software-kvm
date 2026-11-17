@@ -1,6 +1,6 @@
 # ADR 0016: Readiness and authority evidence ledger
 
-- **Status:** Proposed implementation contract, coordinator-reviewed, 2026-11-17. This is a contract for one pure, software-only component that
+- **Status:** Accepted standalone software component, 2026-11-17. This is a contract for one pure, software-only component that
   resolves [ADR 0013](0013-agent-keyboard-coordination.md) follow-up **K6** (M10). It
   authorizes no agent wiring, no production readiness source, no local-API command support, no
   native API, no input-authority or destination claim and no change to any accepted crate.

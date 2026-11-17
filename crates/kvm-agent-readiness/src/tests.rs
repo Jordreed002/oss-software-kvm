@@ -22,6 +22,46 @@ fn fixture_met(expiry: Expiry) -> Outcome {
 const FAR: Expiry = Expiry::At(Tick(10_000));
 const NOW: Tick = Tick(1);
 
+#[test]
+fn successful_completion_expires_unrelated_evidence_without_evaluation() {
+    let mut ledger = configured_ledger(1);
+    confirm(&mut ledger, Fact::Permissions, Expiry::At(Tick(10)));
+    let ticket = ledger.begin_check(Fact::Configuration).unwrap();
+    ledger
+        .complete_check(ticket, Outcome::unmet(), Tick(50))
+        .unwrap();
+    assert_eq!(
+        ledger.entries[Fact::Permissions.index()].state,
+        FactState::Stale
+    );
+    assert_eq!(ledger.high_water, 50);
+}
+
+#[test]
+fn rejected_future_completions_preserve_time_and_other_evidence() {
+    let mut ledger = configured_ledger(1);
+    confirm(&mut ledger, Fact::Permissions, Expiry::At(Tick(10)));
+    let old = ledger.begin_check(Fact::Configuration).unwrap();
+    let _new = ledger.begin_check(Fact::Configuration).unwrap();
+    assert_rejected_unchanged(&mut ledger, Rejected::StaleCheck, |l| {
+        l.complete_check(old, Outcome::faulted(), Tick(u64::MAX))
+    });
+    let mut foreign = configured_ledger(2);
+    let foreign_ticket = foreign.begin_check(Fact::Permissions).unwrap();
+    assert_rejected_unchanged(&mut ledger, Rejected::StaleCheck, |l| {
+        l.complete_check(foreign_ticket, Outcome::faulted(), Tick(100))
+    });
+    let ticket = ledger.begin_check(Fact::Permissions).unwrap();
+    assert_rejected_unchanged(&mut ledger, Rejected::ExpiryRequired, |l| {
+        l.complete_check(ticket, fixture_met(Expiry::UntilInvalidated), Tick(100))
+    });
+    assert_eq!(ledger.high_water, NOW.0);
+    assert_eq!(
+        ledger.entries[Fact::Permissions.index()].state,
+        FactState::Confirmed
+    );
+}
+
 /// A1 configuration-revision newtype for tests.
 fn config(value: u64) -> ConfigRevision {
     ConfigRevision(value)
