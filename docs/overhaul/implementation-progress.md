@@ -468,3 +468,9 @@ Independent Opus review found no acceptance blocker or missing ADR0012 R1-R14 ca
 Coordinator's prior independent Windows/Linux tests and strict host/Apple checks passed on this implementation. A fresh full Windows cargo check --locked --offline --workspace --all-targets and cargo clippy --locked --offline --workspace --all-targets -- -D warnings also pass. This compiles legacy/reference targets without running their tests or application. Focused format and feature clippy pass after the documentation addition.
 
 Acceptance is limited to the release-only library amendment. Post-route-drain sequencing, dedicated gate use, retry/deadline bounds, held-control confirmation and retirement still require reviewed keyboard-route integration. No physical cleanup, native submission or screenshot inspection was executed. The complete rebuild and native activation remain unfinished.
+
+## Publication timing experiment checkpoint, 2026-11-17
+
+Coordinator added a reservation+try_send timing experiment with two explicitly named consumer schedules. Control handshakes are bounded and outside timing; sequence/currency and final drain are asserted. Windows optimized execution, strict Windows/Apple cross-clippy and focused formatting pass. The independent review call returned "user cancelled". Source identity, observed single-run figures and limits are recorded in performance-baseline.md; this experiment is not accepted and closes no native-publication gate. The consumer-ready scenario is not proof of parking.
+
+The Opus utility lifecycle assignment again returned "user cancelled"; its source remains unchanged. No replacement UI work was performed by another model. The software keyboard-route assignment remains separate. No hook or native input was run.

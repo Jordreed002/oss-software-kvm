@@ -8,3 +8,7 @@ description = "Revocable native-session admission and in-flight reservation fenc
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "publication"
+harness = false
