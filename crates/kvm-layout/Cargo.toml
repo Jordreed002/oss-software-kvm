@@ -9,3 +9,7 @@ description = "Dependency-free no_std display layout geometry and explicit cross
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "layout_crossing"
+harness = false

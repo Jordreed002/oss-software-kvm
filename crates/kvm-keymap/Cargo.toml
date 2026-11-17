@@ -9,3 +9,7 @@ description = "Pure no_std USB HID key identity, Windows Set-1 scan-code mapping
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "keymap_lookup"
+harness = false

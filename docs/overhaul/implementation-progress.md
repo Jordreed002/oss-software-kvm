@@ -400,3 +400,9 @@ Coordinator committed ADR 0010 and implemented standalone kvm-input-windows afte
 Windows default tests pass four cases; feature-enabled tests pass those plus two native record-construction checks. No test calls submit or SendInput. Strict feature-enabled Windows clippy, pure Apple cross-clippy and focused formatting pass. The only lockfile delta is the new package node referencing existing dependencies; windows0.62.2 was already present. No Linux execution of this crate is recorded yet.
 
 The requested Opus review call returned "user cancelled". This is an unaccepted draft with no binary, hooks, UI/agent registration or running native code. Cleanup after closure requires a separate contract and is explicitly outside normal submission. No capture, injection, sharing or screenshot inspection was activated. Mapping/layout benchmark work remains separate.
+
+## Mapping/layout benchmark acceptance and Linux injection encoding, 2026-11-17
+
+Opus reviewed both GLM batch benchmarks and accepted the timing/checksum/statistics method with four corrections. Coordinator corrected runtime-toolchain/source claims, accurately described checksum consumption of results, and black-boxed the full linked-handoff result. Corrected optimized runs passed all semantic assertions; strict all-target clippy and focused formatting passed. Exact source hashes and whole-batch observations are recorded in performance-baseline.md. No native performance or budget claim follows.
+
+Linux passed four pure Windows-injection encoding tests and strict all-target clippy. Its newer Cargo warned that the session-gate dependency was unused in pure builds. Both gate and windows bindings are now target-specific optional dependencies enabled only by native-injection. Feature-enabled Windows tests still pass six cases without submitting input, and strict clippy passes. The injection draft remains unaccepted pending Opus review, and no actual native input was run.

@@ -248,3 +248,25 @@ No supported performance comparison follows from the superseded single-call timi
 Actual Windows script checks passed IPC 12, model 14, foundation 23 unit tests plus one allocator integration test, host strict clippy and Apple Silicon strict cross-clippy. Actual Ubuntu WSL script checks passed IPC 9, model 14, foundation 23 unit tests plus one allocator integration test and Linux strict clippy. WSL skipped the optional macOS check because no Apple target was installed. Its existing isolated Rust installation and output remain under ignored `target/wsl-tools` and `target/wsl-check`; no installation was performed.
 
 Windows uses Rust 1.97.1; Linux uses Rust 1.100.0. These are correctness checks on different toolchains, not controlled same-toolchain performance comparisons. No new performance measurements or benchmarks were run. The historical lifecycle batch measurements above retain their original build identity and interpretation. Hardware measurements, actual macOS execution, native agent integration and physical input acceptance remain pending.
+
+## Reviewed keymap and layout batch measurements, 2026-11-17
+
+Coordinator reran both optimized benchmarks at bcf0a2e with dirty benchmark additions and review corrections. Corrected benchmark blob hashes are 576848af22ae82f100593ae2b57db02ba8ac9c68 for keymap_lookup.rs and f882e9189d0a188dd13b02532c0c89f0f9403896 for layout_crossing.rs. Manifest changes add only harness=false bench targets. A separate dirty Windows-injection feature-dependency correction does not participate in these timed components.
+
+Commands were cargo bench --locked --offline -p kvm-keymap --bench keymap_lookup and cargo bench --locked --offline -p kvm-layout --bench layout_crossing. Cargo reported optimized builds on Windows x86_64 with debug_assertions=false. The available compiler was rustc 1.97.1 (8bab26f4f 2026-07-14), Cargo 1.97.1 (c980f4866 2026-06-30). The benchmark's runtime rustc probe proves only compiler availability at runtime, not compiler provenance of a cached executable. file! reports a path, not a source revision. The hashes above identify the source measured in the corrected rerun.
+
+Each scenario uses 3 warmup batches, 30 measured samples and 4096 defined operations per batch. Setup, assertions and sample allocation are outside timing. Inputs cross black_box; results feed checksums covering all 33 batches. The linked-handoff result also crosses black_box in full so arrival computation cannot be elided merely because the checksum compares destinations. Opus independently reviewed timer placement, checksums and median/nearest-rank p95 arithmetic; coordinator fixed its four report/retention conditions. Strict all-target clippy and focused formatting pass after corrections.
+
+Corrected-run whole-batch durations in nanoseconds:
+
+| Scenario | Minimum | Median | p95 |
+| --- | ---: | ---: | ---: |
+| Supported scan lookup | 96,700 | 118,700 | 172,100 |
+| Unsupported scan lookup | 136,500 | 136,800 | 150,300 |
+| HID to injectable scan | 40,900 | 54,350 | 64,900 |
+| Modifier press/release/read | 5,500 | 5,600 | 5,700 |
+| Linked layout handoff | 66,400 | 66,800 | 112,500 |
+| Unlinked first exit | 29,800 | 29,900 | 35,600 |
+| Movement inside display | 17,700 | 17,800 | 21,100 |
+
+These are synthetic whole-batch observations, including pool indexing, black_box, checksum, loop and timer overhead. Dividing a batch statistic by 4096 gives an amortized batch cost, not an individual-event percentile, a standalone raw-function upper bound, or physical latency. Thirty samples give a noisy p95. Decimal display precision is not timer resolution. There is no allocation instrumentation, hardware/power/thermal characterization, authenticated transport, native injection or release-budget acceptance. This is harness acceptance and a scoped observation only. Earlier uncorrected runs are not used as current measurement evidence.
