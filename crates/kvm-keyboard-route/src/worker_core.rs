@@ -1,0 +1,1189 @@
+//! The destination worker core.
+//!
+//! [`WorkerCore`] owns the event-channel consumption, the
+//! [`kvm_input_engine::InputEngine`] (capacity 1: the publication channel is
+//! the real bound), the destination-held [`kvm_foundation::HeldSet`] and the
+//! sink. Its per-message algorithm is ADR 0011 §4; its cleanup pass is the
+//! cleanup-after-close contract of §5: a dedicated cleanup gate, release-only
+//! submissions, at most three attempts per control, one deadline for the
+//! whole pass.
+//!
+//! Only W mutates `HeldSet` and `InputEngine`. A fault is terminal for this
+//! core; the owner retires the session.
+
+use core::fmt;
+
+use kvm_foundation::{
+    DeviceId, EventKind, HeldControl, HeldError, HeldSet, InputEvent, KeyCode,
+    Transition as FoundationTransition,
+};
+use kvm_input_engine::{
+    ConsumeError, EngineSnapshot, EnqueueError, FaultReason, InputEngine, RouteEpoch,
+};
+use kvm_input_windows::{Event, InjectionError, Transition as WinTransition};
+use kvm_keymap::HidKey;
+use kvm_session_gate::{Epoch, Gate, Reservation};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+
+use crate::session::Clock;
+
+/// Loopback device identity for this increment's adapter convention
+/// (ADR 0011 §1): `KeyCode::from_raw(hid.usage())` with device 1.
+const LOOPBACK_DEVICE_RAW: u32 = 1;
+
+/// Maximum cleanup submission attempts per held control (ADR 0011 §5).
+const MAX_CLEANUP_ATTEMPTS: u32 = 3;
+
+/// Hard bound on cleanup steps in one pass: every held control needs at most
+/// `MAX_CLEANUP_ATTEMPTS` failing steps plus one confirming step, and one
+/// final finish step closes a clean pass.
+const CLEANUP_STEP_BOUND: usize = crate::HELD_CAPACITY * (MAX_CLEANUP_ATTEMPTS as usize + 1) + 16;
+
+/// Why a sink effect failed. Category only; never carries key content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SinkError {
+    /// The reservation was no longer current; the effect may have raced, so
+    /// the caller keeps any held entry instead of assuming failure.
+    StaleReservation,
+    /// The destination refused the effect.
+    NativeRejected,
+    /// The key has no injectable encoding.
+    UnsupportedKey,
+}
+
+impl From<InjectionError> for SinkError {
+    fn from(error: InjectionError) -> Self {
+        match error {
+            InjectionError::UnsupportedKey => Self::UnsupportedKey,
+            InjectionError::StaleReservation => Self::StaleReservation,
+            InjectionError::NativeRejected => Self::NativeRejected,
+        }
+    }
+}
+
+/// A release-only submission: an Up transition and nothing else. There is no
+/// way to construct a Down through this type, and [`Sink::submit_release`] is
+/// the only effect path that accepts it (ADR 0011 §6, D13).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Release(HidKey);
+
+impl Release {
+    /// Builds a release from a held control, converting the loopback key code
+    /// back through `HidKey::from_usage`; failure is a fault per ADR 0011 §1.
+    /// Pointer buttons are out of scope for this increment and return `None`.
+    #[must_use]
+    pub const fn from_held(control: HeldControl) -> Option<Self> {
+        match control {
+            HeldControl::Key { code, .. } => match HidKey::from_usage(code.raw()) {
+                Some(key) => Some(Self(key)),
+                None => None,
+            },
+            HeldControl::Button { .. } => None,
+        }
+    }
+
+    /// The key this release will submit.
+    #[must_use]
+    pub const fn key(self) -> HidKey {
+        self.0
+    }
+}
+
+impl fmt::Debug for Release {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Release([REDACTED])")
+    }
+}
+
+/// The destination effect boundary. The native adapter lands in 0011b; every
+/// test in this crate uses [`FakeSink`].
+pub trait Sink: Send {
+    /// Submits one key effect under the given reservation. The caller keeps
+    /// the reservation alive through this call and its outcome handling.
+    ///
+    /// # Errors
+    /// Returns the failure category; see [`SinkError`].
+    fn submit(&mut self, reservation: &Reservation, event: Event) -> Result<(), SinkError>;
+
+    /// Submits one cleanup release under the given reservation of the
+    /// dedicated cleanup gate. Up transitions only, by construction of
+    /// [`Release`].
+    ///
+    /// # Errors
+    /// Returns the failure category; see [`SinkError`].
+    fn submit_release(
+        &mut self,
+        reservation: &Reservation,
+        release: Release,
+    ) -> Result<(), SinkError>;
+}
+
+/// What a scripted [`FakeSink`] call records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SinkRecordKind {
+    /// A Down key effect.
+    Down,
+    /// An Up key effect.
+    Up,
+    /// A cleanup release.
+    Release,
+}
+
+/// One bounded, redacted record of a [`FakeSink`] call.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct SinkRecord {
+    kind: SinkRecordKind,
+    usage: u16,
+}
+
+impl SinkRecord {
+    /// What kind of submission this was.
+    #[must_use]
+    pub const fn kind(self) -> SinkRecordKind {
+        self.kind
+    }
+
+    /// The raw usage of the submitted key. Test assertions only; never shown
+    /// in Debug output.
+    #[must_use]
+    pub const fn usage(self) -> u16 {
+        self.usage
+    }
+}
+
+impl fmt::Debug for SinkRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SinkRecord([REDACTED])")
+    }
+}
+
+const SINK_SCRIPT_CAPACITY: usize = 16;
+const SINK_LOG_CAPACITY: usize = 512;
+
+/// Shared, thread-safe observation handle over a [`FakeSink`]. Cheap to
+/// clone; reads are counts and bounded redacted records only.
+pub struct SinkJournal {
+    calls: AtomicU64,
+    downs: AtomicU64,
+    ups: AtomicU64,
+    releases: AtomicU64,
+    errors: AtomicU64,
+    records: std::sync::Mutex<SinkLog>,
+}
+
+struct SinkLog {
+    entries: [Option<SinkRecord>; SINK_LOG_CAPACITY],
+    len: usize,
+    overflowed: bool,
+}
+
+impl SinkJournal {
+    fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            downs: AtomicU64::new(0),
+            ups: AtomicU64::new(0),
+            releases: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            records: std::sync::Mutex::new(SinkLog {
+                entries: [None; SINK_LOG_CAPACITY],
+                len: 0,
+                overflowed: false,
+            }),
+        }
+    }
+
+    fn note(&self, kind: SinkRecordKind, usage: u16) {
+        let Ok(mut log) = self.records.lock() else {
+            return;
+        };
+        let index = log.len;
+        match log.entries.get_mut(index) {
+            Some(slot) => *slot = Some(SinkRecord { kind, usage }),
+            None => log.overflowed = true,
+        }
+        log.len = log.len.saturating_add(1);
+    }
+
+    /// Total submit calls so far (both submit kinds).
+    #[must_use]
+    pub fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// Successful Down submissions so far.
+    #[must_use]
+    pub fn downs(&self) -> u64 {
+        self.downs.load(Ordering::Relaxed)
+    }
+
+    /// Up submissions so far (route effects only).
+    #[must_use]
+    pub fn ups(&self) -> u64 {
+        self.ups.load(Ordering::Relaxed)
+    }
+
+    /// Cleanup release submissions so far.
+    #[must_use]
+    pub fn releases(&self) -> u64 {
+        self.releases.load(Ordering::Relaxed)
+    }
+
+    /// Failed submissions so far.
+    #[must_use]
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    /// The recorded call at `index`, oldest first.
+    #[must_use]
+    pub fn record(&self, index: usize) -> Option<SinkRecord> {
+        let log = self.records.lock().ok()?;
+        match log.entries.get(index) {
+            Some(Some(record)) => Some(*record),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for SinkJournal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SinkJournal([REDACTED])")
+    }
+}
+
+/// Deterministic fake sink: scripted results in order (then `Ok`), a shared
+/// bounded redacted journal, and an optional one-shot barrier that blocks a
+/// chosen call while the reservation stays held (A16). Construction does not
+/// allocate; calls do not allocate.
+pub struct FakeSink {
+    script: [Option<Result<(), SinkError>>; SINK_SCRIPT_CAPACITY],
+    next: usize,
+    journal: Arc<SinkJournal>,
+    block_on_call: Option<usize>,
+    barrier: Option<Arc<Barrier>>,
+    entered: Option<Arc<AtomicBool>>,
+    calls: usize,
+}
+
+impl FakeSink {
+    /// Builds a sink answering with `script` in order, then `Ok`, together
+    /// with the shared observation handle.
+    #[must_use]
+    pub fn with_journal(script: &[Result<(), SinkError>]) -> (Self, Arc<SinkJournal>) {
+        let mut filled = [None; SINK_SCRIPT_CAPACITY];
+        for (slot, outcome) in filled.iter_mut().zip(script.iter()) {
+            *slot = Some(*outcome);
+        }
+        let journal = Arc::new(SinkJournal::new());
+        (
+            Self {
+                script: filled,
+                next: 0,
+                journal: Arc::clone(&journal),
+                block_on_call: None,
+                barrier: None,
+                entered: None,
+                calls: 0,
+            },
+            journal,
+        )
+    }
+
+    /// Builds the sink without retaining the journal handle.
+    #[must_use]
+    pub fn new(script: &[Result<(), SinkError>]) -> Self {
+        Self::with_journal(script).0
+    }
+
+    /// Makes call number `call` (zero-based, over both submit kinds) raise
+    /// `entered`, then block on `barrier` before returning its scripted
+    /// result. Used to hold a reservation across a closure race.
+    #[must_use]
+    pub fn with_block(
+        mut self,
+        call: usize,
+        barrier: Arc<Barrier>,
+        entered: Arc<AtomicBool>,
+    ) -> Self {
+        self.block_on_call = Some(call);
+        self.barrier = Some(barrier);
+        self.entered = Some(entered);
+        self
+    }
+
+    fn answer(&mut self) -> Result<(), SinkError> {
+        let outcome = match self.script.get(self.next) {
+            Some(Some(scripted)) => *scripted,
+            _ => Ok(()),
+        };
+        self.next = self.next.saturating_add(1);
+        outcome
+    }
+
+    fn maybe_block(&self) {
+        if self.block_on_call == Some(self.calls) {
+            if let Some(entered) = &self.entered {
+                entered.store(true, Ordering::SeqCst);
+            }
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for FakeSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("FakeSink([REDACTED])")
+    }
+}
+
+impl Sink for FakeSink {
+    fn submit(&mut self, _reservation: &Reservation, event: Event) -> Result<(), SinkError> {
+        let Event::Key { key, transition } = event else {
+            return Err(SinkError::UnsupportedKey);
+        };
+        self.maybe_block();
+        self.calls = self.calls.saturating_add(1);
+        let kind = if transition == WinTransition::Up {
+            SinkRecordKind::Up
+        } else {
+            SinkRecordKind::Down
+        };
+        self.journal.calls.fetch_add(1, Ordering::Relaxed);
+        self.journal.note(kind, key.usage());
+        match self.answer() {
+            Ok(()) => {
+                match kind {
+                    SinkRecordKind::Up => {
+                        self.journal.ups.fetch_add(1, Ordering::Relaxed);
+                    }
+                    SinkRecordKind::Down => {
+                        self.journal.downs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    SinkRecordKind::Release => {}
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.journal.errors.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+
+    fn submit_release(
+        &mut self,
+        _reservation: &Reservation,
+        release: Release,
+    ) -> Result<(), SinkError> {
+        self.maybe_block();
+        self.calls = self.calls.saturating_add(1);
+        self.journal.calls.fetch_add(1, Ordering::Relaxed);
+        self.journal
+            .note(SinkRecordKind::Release, release.key().usage());
+        match self.answer() {
+            Ok(()) => {
+                self.journal.releases.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                self.journal.errors.fetch_add(1, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Why this worker core faulted. Terminal; carries categories only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerFault {
+    /// The admission engine faulted on the named bound.
+    Engine(FaultReason),
+    /// The worker fed its own engine a stale epoch (invariant breach).
+    EngineMisuse,
+    /// The sink rejected the effect.
+    EffectRejected,
+    /// The sink could not encode the key.
+    EffectUnsupported,
+    /// The held set is full.
+    HeldFull,
+    /// The held set was sealed when a press arrived.
+    HeldBusy,
+    /// A held control could not be represented as a release.
+    ReleaseUnrepresentable,
+}
+
+/// Engine-fault codes carry the admission bound: `ENGINE_BASE + index`.
+const ENGINE_BASE: u32 = 100;
+/// Inclusive upper engine-fault code (`ENGINE_BASE + 4`), named so range
+/// patterns can use it as a path.
+const ENGINE_LAST: u32 = ENGINE_BASE + 4;
+
+const fn fault_code(fault: WorkerFault) -> u32 {
+    match fault {
+        WorkerFault::Engine(reason) => {
+            ENGINE_BASE
+                + match reason {
+                    FaultReason::NonFiniteInput => 0,
+                    FaultReason::FutureTimestamp => 1,
+                    FaultReason::ExcessiveAge => 2,
+                    FaultReason::QueueFull => 3,
+                    FaultReason::StaleQueuedInput => 4,
+                }
+        }
+        WorkerFault::EngineMisuse => 2,
+        WorkerFault::EffectRejected => 3,
+        WorkerFault::EffectUnsupported => 4,
+        WorkerFault::HeldFull => 5,
+        WorkerFault::HeldBusy => 6,
+        WorkerFault::ReleaseUnrepresentable => 7,
+    }
+}
+
+const fn fault_from_code(code: u32) -> Option<WorkerFault> {
+    match code {
+        2 => Some(WorkerFault::EngineMisuse),
+        3 => Some(WorkerFault::EffectRejected),
+        4 => Some(WorkerFault::EffectUnsupported),
+        5 => Some(WorkerFault::HeldFull),
+        6 => Some(WorkerFault::HeldBusy),
+        7 => Some(WorkerFault::ReleaseUnrepresentable),
+        ENGINE_BASE..=ENGINE_LAST => Some(WorkerFault::Engine(match code - ENGINE_BASE {
+            0 => FaultReason::NonFiniteInput,
+            1 => FaultReason::FutureTimestamp,
+            2 => FaultReason::ExcessiveAge,
+            3 => FaultReason::QueueFull,
+            _ => FaultReason::StaleQueuedInput,
+        })),
+        _ => None,
+    }
+}
+
+/// The worker's routing state. Epochs are opaque and redacted in Debug
+/// output.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum WorkerRoute {
+    /// No route; every published message is stale.
+    Idle,
+    /// Routing under the gate epoch and engine route.
+    Active {
+        /// The gate epoch H publishes under.
+        gate: Epoch,
+        /// The engine's exact route identity.
+        route: RouteEpoch,
+    },
+    /// Closed; every published message for the closed gate is dropped.
+    Closing {
+        /// The closed gate epoch.
+        gate: Epoch,
+    },
+    /// Cleanup sealed the held set with the cleanup epoch as token.
+    Cleaning {
+        /// The cleanup gate epoch that owns this pass.
+        cleanup: Epoch,
+    },
+    /// Terminal fault.
+    Faulted(WorkerFault),
+    /// Stopped.
+    Stopped,
+}
+
+impl fmt::Debug for WorkerRoute {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Idle => formatter.write_str("WorkerRoute::Idle"),
+            Self::Active { .. } => formatter.write_str("WorkerRoute::Active([REDACTED])"),
+            Self::Closing { .. } => formatter.write_str("WorkerRoute::Closing([REDACTED])"),
+            Self::Cleaning { .. } => formatter.write_str("WorkerRoute::Cleaning([REDACTED])"),
+            Self::Faulted(fault) => write!(formatter, "WorkerRoute::Faulted({fault:?})"),
+            Self::Stopped => formatter.write_str("WorkerRoute::Stopped"),
+        }
+    }
+}
+
+/// Mode-only mirror for shared snapshots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerModeView {
+    /// Mirrors [`WorkerRoute::Idle`].
+    Idle,
+    /// Mirrors [`WorkerRoute::Active`].
+    Active,
+    /// Mirrors [`WorkerRoute::Closing`].
+    Closing,
+    /// Mirrors [`WorkerRoute::Cleaning`].
+    Cleaning,
+    /// Mirrors [`WorkerRoute::Faulted`].
+    Faulted(WorkerFault),
+    /// Mirrors [`WorkerRoute::Stopped`].
+    Stopped,
+}
+
+/// Shared W signals: one `SeqCst` fault word, Relaxed counters, and a mode
+/// mirror. Snapshots carry counts and modes only.
+pub struct WorkerSignals {
+    mode: AtomicU32,
+    latch: AtomicU32,
+    stale_dropped: AtomicU64,
+    stale_reservation: AtomicU64,
+    effects: AtomicU64,
+    releases: AtomicU64,
+    cleanup_releases: AtomicU64,
+    cleanup_failures: AtomicU64,
+    warmups: AtomicU64,
+}
+
+impl WorkerSignals {
+    /// Fresh, unfaulted signals in `Idle` mode.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            mode: AtomicU32::new(0),
+            latch: AtomicU32::new(0),
+            stale_dropped: AtomicU64::new(0),
+            stale_reservation: AtomicU64::new(0),
+            effects: AtomicU64::new(0),
+            releases: AtomicU64::new(0),
+            cleanup_releases: AtomicU64::new(0),
+            cleanup_failures: AtomicU64::new(0),
+            warmups: AtomicU64::new(0),
+        }
+    }
+
+    /// Records the first fault; later faults keep the original category.
+    pub fn record_fault(&self, fault: WorkerFault) {
+        let _ =
+            self.latch
+                .compare_exchange(0, fault_code(fault), Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The first-recorded fault, if any. An engine-fault category recovered
+    /// from the shared word reports `QueueFull` as its reason placeholder;
+    /// the exact reason lives in the worker's `WorkerRoute::Faulted` value.
+    #[must_use]
+    pub fn faulted(&self) -> Option<WorkerFault> {
+        fault_from_code(self.latch.load(Ordering::SeqCst))
+    }
+
+    fn set_mode(&self, code: u32) {
+        self.mode.store(code, Ordering::SeqCst);
+    }
+
+    fn add_stale_dropped(&self) {
+        self.stale_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_stale_reservation(&self) {
+        self.stale_reservation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_effect(&self) {
+        self.effects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_release(&self) {
+        self.releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_cleanup_release(&self) {
+        self.cleanup_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_cleanup_failure(&self) {
+        self.cleanup_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_warmup(&self) {
+        self.warmups.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A redacted snapshot of counts, mode and fault.
+    #[must_use]
+    pub fn snapshot(&self) -> WorkerSignalsSnapshot {
+        let mode = match self.mode.load(Ordering::SeqCst) {
+            1 => WorkerModeView::Active,
+            2 => WorkerModeView::Closing,
+            3 => WorkerModeView::Cleaning,
+            4 => WorkerModeView::Faulted(
+                fault_from_code(self.latch.load(Ordering::SeqCst))
+                    .unwrap_or(WorkerFault::EngineMisuse),
+            ),
+            5 => WorkerModeView::Stopped,
+            _ => WorkerModeView::Idle,
+        };
+        WorkerSignalsSnapshot {
+            mode,
+            fault: self.faulted(),
+            stale_dropped: self.stale_dropped.load(Ordering::Relaxed),
+            stale_reservation: self.stale_reservation.load(Ordering::Relaxed),
+            effects: self.effects.load(Ordering::Relaxed),
+            releases: self.releases.load(Ordering::Relaxed),
+            cleanup_releases: self.cleanup_releases.load(Ordering::Relaxed),
+            cleanup_failures: self.cleanup_failures.load(Ordering::Relaxed),
+            warmups: self.warmups.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl fmt::Debug for WorkerSignals {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.snapshot().fmt(formatter)
+    }
+}
+
+impl Default for WorkerSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Count-and-mode snapshot of [`WorkerSignals`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkerSignalsSnapshot {
+    /// Current mode mirror.
+    pub mode: WorkerModeView,
+    /// First-recorded fault, if any.
+    pub fault: Option<WorkerFault>,
+    /// Messages dropped because the route was not the message's epoch.
+    pub stale_dropped: u64,
+    /// Messages dropped because their reservation lost a closure race.
+    pub stale_reservation: u64,
+    /// Successful key effects submitted.
+    pub effects: u64,
+    /// Route Up effects that released a held entry.
+    pub releases: u64,
+    /// Cleanup releases submitted successfully.
+    pub cleanup_releases: u64,
+    /// Failed cleanup release attempts.
+    pub cleanup_failures: u64,
+    /// Event-channel warmup markers consumed.
+    pub warmups: u64,
+}
+
+/// Owner-to-W commands.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum WorkerCommand {
+    /// Consume the control warmup (ADR 0011 §5 step 3).
+    Warmup,
+    /// Activate the engine and route under the gate epoch. The engine route
+    /// is minted here and never leaves the worker.
+    Activate {
+        /// The gate epoch H will publish under.
+        gate: Epoch,
+    },
+    /// Close the engine, discard held queue entries, enter `Closing`.
+    Close(Epoch),
+    /// Seal the held set and run the release-only cleanup pass under the
+    /// cleanup gate epoch.
+    Cleanup(Epoch),
+    /// Stop.
+    Stop,
+}
+
+impl fmt::Debug for WorkerCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Warmup => formatter.write_str("WorkerCommand::Warmup"),
+            Self::Activate { .. } => formatter.write_str("WorkerCommand::Activate([REDACTED])"),
+            Self::Close(_) => formatter.write_str("WorkerCommand::Close([REDACTED])"),
+            Self::Cleanup(_) => formatter.write_str("WorkerCommand::Cleanup([REDACTED])"),
+            Self::Stop => formatter.write_str("WorkerCommand::Stop"),
+        }
+    }
+}
+
+/// W's acknowledgement of one command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerAck {
+    /// Warmup consumed.
+    Warmup {
+        /// Held controls at acknowledgement time.
+        held: usize,
+    },
+    /// Activation outcome.
+    Activated {
+        /// Whether the engine allocated a route for this gate epoch.
+        applied: bool,
+        /// Held controls at acknowledgement time.
+        held: usize,
+    },
+    /// Close outcome.
+    Closed {
+        /// Queue entries discarded from the engine.
+        discarded: usize,
+        /// Held controls at acknowledgement time.
+        held: usize,
+    },
+    /// Cleanup pass outcome.
+    Cleanup {
+        /// `Clean` only when every release was inserted and confirmed.
+        outcome: CleanupOutcome,
+        /// Held controls remaining after the pass.
+        held: usize,
+    },
+    /// Stopped.
+    Stopped,
+}
+
+/// Whether a cleanup pass released every held control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupOutcome {
+    /// The held set is empty and unsealed.
+    Clean,
+    /// At least one release could not be completed; entries are retained.
+    Incomplete,
+}
+
+/// One cleanup attempt's result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupStep {
+    /// Another attempt is needed.
+    Continue,
+    /// The pass is over.
+    Done(CleanupOutcome),
+}
+
+/// Cleanup pass bookkeeping.
+#[derive(Clone, Copy)]
+struct CleanupProgress {
+    token: Epoch,
+    head_attempts: u32,
+    deadline_nanos: u64,
+}
+
+/// The worker core. Exclusively owned by the worker thread; never shared.
+pub struct WorkerCore<S: Sink, C: Clock> {
+    route: WorkerRoute,
+    engine: InputEngine<{ crate::ENGINE_QUEUE_CAPACITY }>,
+    held: HeldSet<Epoch, { crate::HELD_CAPACITY }>,
+    sink: S,
+    route_gate: Arc<Gate>,
+    cleanup_gate: Arc<Gate>,
+    signals: Arc<WorkerSignals>,
+    clock: C,
+    cleanup_budget_nanos: u64,
+    cleanup: Option<CleanupProgress>,
+}
+
+impl<S: Sink, C: Clock> WorkerCore<S, C> {
+    /// Builds an idle worker around the owner-supplied, validated engine.
+    ///
+    /// # Caller uniqueness obligations
+    ///
+    /// The engine's `InstanceId` must be unique among live engines in this
+    /// process and its `PeerId` must name exactly one destination peer. This
+    /// core never derives, truncates or recycles either identity: route
+    /// epochs minted by the engine stay bound to the caller's identities. A
+    /// replacement session must supply either a fresh `InstanceId` or an
+    /// engine continuing the generation counter (`new_with_generation_floor`
+    /// with the predecessor's `last_generation`), never a bare reuse.
+    #[must_use]
+    pub fn new(
+        engine: InputEngine<{ crate::ENGINE_QUEUE_CAPACITY }>,
+        sink: S,
+        route_gate: Arc<Gate>,
+        cleanup_gate: Arc<Gate>,
+        signals: Arc<WorkerSignals>,
+        clock: C,
+        cleanup_budget_nanos: u64,
+    ) -> Self {
+        Self {
+            route: WorkerRoute::Idle,
+            engine,
+            held: HeldSet::new(),
+            sink,
+            route_gate,
+            cleanup_gate,
+            signals,
+            clock,
+            cleanup_budget_nanos,
+            cleanup: None,
+        }
+    }
+
+    /// Current routing state.
+    #[must_use]
+    pub const fn route(&self) -> WorkerRoute {
+        self.route
+    }
+
+    /// The route gate this core faults.
+    #[must_use]
+    pub fn route_gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.route_gate)
+    }
+
+    /// The dedicated cleanup gate.
+    #[must_use]
+    pub fn cleanup_gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.cleanup_gate)
+    }
+
+    /// A handle to the shared signals.
+    #[must_use]
+    pub fn signals_handle(&self) -> Arc<WorkerSignals> {
+        Arc::clone(&self.signals)
+    }
+
+    /// A redacted snapshot of the shared signals.
+    #[must_use]
+    pub fn signals_snapshot(&self) -> WorkerSignalsSnapshot {
+        self.signals.snapshot()
+    }
+
+    /// Held controls right now.
+    #[must_use]
+    pub const fn held_len(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Redacted engine snapshot for diagnostics.
+    #[must_use]
+    pub const fn engine_snapshot(&self) -> EngineSnapshot {
+        self.engine.snapshot()
+    }
+
+    /// Consumes one event-channel slot.
+    pub fn on_message(&mut self, slot: crate::publish::EventSlot) {
+        match slot {
+            crate::publish::EventSlot::Warmup => self.signals.add_warmup(),
+            crate::publish::EventSlot::Published(message) => self.on_event(message),
+        }
+    }
+
+    /// The per-message algorithm of ADR 0011 §4. The message — and with it
+    /// its reservation — drops only after the effect and its outcome
+    /// handling, so the message is owned, not borrowed.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn on_event(&mut self, message: crate::publish::Published) {
+        // 1. Stale unless routing exactly under the message's epoch. This
+        //    includes Closing: input is never forwarded after close.
+        let WorkerRoute::Active { gate, route } = self.route else {
+            self.signals.add_stale_dropped();
+            return;
+        };
+        if gate != message.epoch() {
+            self.signals.add_stale_dropped();
+            return;
+        }
+
+        // 2. Engine admission with immediate consumption: the publication
+        //    channel is the real bound; the engine contributes exact
+        //    generation, age and future-timestamp checks.
+        let now = self.clock.now();
+        let event = loopback_event(&message);
+        if let Err(error) = self.engine.enqueue(route, now, event) {
+            self.fault(gate, admission_fault(error));
+            return;
+        }
+        if let Err(error) = self.engine.consume(route, now) {
+            self.fault(gate, consumption_fault(error));
+            return;
+        }
+
+        // 3. Closure race. A dropped Down never reached the destination; a
+        //    dropped Up is released by cleanup.
+        if !message.reservation().is_current() {
+            self.signals.add_stale_reservation();
+            return;
+        }
+
+        // 4./5. The effect, with the reservation held. `message` drops at
+        //    the end of this function — after the effect and its outcome.
+        let control = held_control(&message);
+        let effect = Event::Key {
+            key: message.key(),
+            transition: win_transition(message.is_up()),
+        };
+        if message.is_up() {
+            match self.sink.submit(message.reservation(), effect) {
+                Ok(()) => {
+                    self.signals.add_effect();
+                    if self.held.release(control).unwrap_or(false) {
+                        self.signals.add_release();
+                    }
+                }
+                Err(SinkError::StaleReservation) => {}
+                Err(error) => self.fault(gate, sink_fault(error)),
+            }
+        } else {
+            match self.held.press(control) {
+                Ok(_) => {}
+                Err(HeldError::Full) => {
+                    self.fault(gate, WorkerFault::HeldFull);
+                    return;
+                }
+                Err(_) => {
+                    self.fault(gate, WorkerFault::HeldBusy);
+                    return;
+                }
+            }
+            match self.sink.submit(message.reservation(), effect) {
+                Ok(()) => self.signals.add_effect(),
+                Err(SinkError::StaleReservation) => {}
+                Err(error) => self.fault(gate, sink_fault(error)),
+            }
+        }
+    }
+
+    /// Applies one owner command. `Cleanup` runs the whole pass
+    /// synchronously; see [`WorkerCore::cleanup_step`] for the stepwise form.
+    pub fn on_command(&mut self, command: WorkerCommand) -> WorkerAck {
+        match command {
+            WorkerCommand::Warmup => WorkerAck::Warmup {
+                held: self.held.len(),
+            },
+            WorkerCommand::Activate { gate } => self.on_activate(gate),
+            WorkerCommand::Close(gate) => self.on_close(gate),
+            WorkerCommand::Cleanup(token) => self.on_cleanup(token),
+            WorkerCommand::Stop => {
+                self.route = WorkerRoute::Stopped;
+                self.signals.set_mode(5);
+                WorkerAck::Stopped
+            }
+        }
+    }
+
+    fn on_activate(&mut self, gate: Epoch) -> WorkerAck {
+        let held = self.held.len();
+        if matches!(self.route, WorkerRoute::Active { .. }) {
+            return WorkerAck::Activated {
+                applied: false,
+                held,
+            };
+        }
+        match self.engine.activate() {
+            Ok(route) => {
+                self.route = WorkerRoute::Active { gate, route };
+                self.signals.set_mode(1);
+                WorkerAck::Activated {
+                    applied: true,
+                    held,
+                }
+            }
+            Err(_) => WorkerAck::Activated {
+                applied: false,
+                held,
+            },
+        }
+    }
+
+    fn on_close(&mut self, gate: Epoch) -> WorkerAck {
+        let mut discarded = 0;
+        if let WorkerRoute::Active {
+            gate: current,
+            route,
+        } = self.route
+        {
+            if current == gate {
+                let _ = self.engine.close(route);
+                while let Ok(Some(_discarded)) = self.engine.discard_one() {
+                    discarded += 1;
+                }
+                self.route = WorkerRoute::Closing { gate };
+                self.signals.set_mode(2);
+            }
+        }
+        WorkerAck::Closed {
+            discarded,
+            held: self.held.len(),
+        }
+    }
+
+    /// Seals the held set under the cleanup token and runs the pass to
+    /// completion. Cleanup is refused (and reported `Incomplete`) while a
+    /// route is active, while another cleanup owns the set, or from a
+    /// stopped core: the owner fails closed.
+    pub fn on_cleanup(&mut self, token: Epoch) -> WorkerAck {
+        match self.route {
+            WorkerRoute::Idle | WorkerRoute::Closing { .. } | WorkerRoute::Faulted(_) => {}
+            WorkerRoute::Active { .. } | WorkerRoute::Cleaning { .. } | WorkerRoute::Stopped => {
+                return WorkerAck::Cleanup {
+                    outcome: CleanupOutcome::Incomplete,
+                    held: self.held.len(),
+                };
+            }
+        }
+        if self.held.begin_cleanup(token).is_err() {
+            return WorkerAck::Cleanup {
+                outcome: CleanupOutcome::Incomplete,
+                held: self.held.len(),
+            };
+        }
+        self.route = WorkerRoute::Cleaning { cleanup: token };
+        self.signals.set_mode(3);
+        self.cleanup = Some(CleanupProgress {
+            token,
+            head_attempts: 0,
+            deadline_nanos: self
+                .clock
+                .now()
+                .as_nanos()
+                .saturating_add(self.cleanup_budget_nanos),
+        });
+        let outcome = self.run_cleanup_to_completion();
+        WorkerAck::Cleanup {
+            outcome,
+            held: self.held.len(),
+        }
+    }
+
+    /// Performs at most one cleanup attempt (ADR 0011 §5 step 3): reserve on
+    /// the cleanup gate, peek, build the release, submit it with the
+    /// reservation held through the outcome, confirm on success.
+    pub fn cleanup_step(&mut self) -> CleanupStep {
+        let token = match self.cleanup {
+            Some(progress) => progress.token,
+            None => return CleanupStep::Done(CleanupOutcome::Incomplete),
+        };
+        if !matches!(self.route, WorkerRoute::Cleaning { cleanup } if cleanup == token) {
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        }
+        let Some(head) = self.held.peek_release() else {
+            return match self.held.finish_cleanup(token) {
+                Ok(()) => {
+                    self.route = WorkerRoute::Idle;
+                    self.signals.set_mode(0);
+                    self.cleanup = None;
+                    CleanupStep::Done(CleanupOutcome::Clean)
+                }
+                Err(_) => CleanupStep::Done(CleanupOutcome::Incomplete),
+            };
+        };
+        let (head_attempts, deadline_nanos) = match self.cleanup {
+            Some(progress) => (progress.head_attempts, progress.deadline_nanos),
+            None => return CleanupStep::Done(CleanupOutcome::Incomplete),
+        };
+        if head_attempts >= MAX_CLEANUP_ATTEMPTS {
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        }
+        if self.clock.now().as_nanos() >= deadline_nanos {
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        }
+        // A stale or refused cleanup token fails the pass closed: the pass
+        // never invents authority (A20).
+        let Ok(reservation) = self.cleanup_gate.reserve(token) else {
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        };
+        if !reservation.is_current() {
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        }
+        let Some(release) = Release::from_held(head) else {
+            self.signals
+                .record_fault(WorkerFault::ReleaseUnrepresentable);
+            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        };
+        if let Ok(()) = self.sink.submit_release(&reservation, release) {
+            self.signals.add_cleanup_release();
+            match self.held.confirm_release(token, head) {
+                Ok(()) => {
+                    if let Some(progress) = self.cleanup.as_mut() {
+                        progress.head_attempts = 0;
+                    }
+                    CleanupStep::Continue
+                }
+                Err(_) => CleanupStep::Done(CleanupOutcome::Incomplete),
+            }
+        } else {
+            self.signals.add_cleanup_failure();
+            if let Some(progress) = self.cleanup.as_mut() {
+                progress.head_attempts = progress.head_attempts.saturating_add(1);
+            }
+            CleanupStep::Continue
+        }
+    }
+
+    /// Runs [`WorkerCore::cleanup_step`] until the pass ends, under a hard
+    /// step bound.
+    #[must_use]
+    pub fn run_cleanup_to_completion(&mut self) -> CleanupOutcome {
+        let mut steps = 0;
+        loop {
+            match self.cleanup_step() {
+                CleanupStep::Continue => {
+                    steps += 1;
+                    if steps > CLEANUP_STEP_BOUND {
+                        return CleanupOutcome::Incomplete;
+                    }
+                }
+                CleanupStep::Done(outcome) => return outcome,
+            }
+        }
+    }
+
+    /// Terminal fault: latch the signals, mirror the mode, fault the route
+    /// gate best-effort (a winning close is not an error).
+    fn fault(&mut self, gate: Epoch, fault: WorkerFault) {
+        let _ = self.route_gate.fault(gate);
+        self.route = WorkerRoute::Faulted(fault);
+        self.signals.set_mode(4);
+        self.signals.record_fault(fault);
+    }
+}
+
+impl<S: Sink, C: Clock> fmt::Debug for WorkerCore<S, C> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WorkerCore([REDACTED])")
+    }
+}
+
+/// Maps an admission rejection to its worker fault.
+const fn admission_fault(error: EnqueueError) -> WorkerFault {
+    match error {
+        EnqueueError::Faulted(reason) => WorkerFault::Engine(reason),
+        EnqueueError::StaleEpoch | EnqueueError::NoActiveRoute => WorkerFault::EngineMisuse,
+    }
+}
+
+/// Maps a consumption rejection to its worker fault.
+const fn consumption_fault(error: ConsumeError) -> WorkerFault {
+    match error {
+        ConsumeError::Faulted(reason) => WorkerFault::Engine(reason),
+        ConsumeError::StaleEpoch | ConsumeError::NoActiveRoute => WorkerFault::EngineMisuse,
+    }
+}
+
+/// Builds the engine's view of a message under the loopback adapter
+/// convention (ADR 0011 §1).
+fn loopback_event(message: &crate::publish::Published) -> InputEvent {
+    InputEvent::new(
+        DeviceId::from_raw(LOOPBACK_DEVICE_RAW),
+        message.at(),
+        EventKind::Key {
+            code: KeyCode::from_raw(message.key().usage()),
+            transition: if message.is_up() {
+                FoundationTransition::Up
+            } else {
+                FoundationTransition::Down
+            },
+        },
+    )
+}
+
+/// The held-control identity of a message under the same convention.
+const fn held_control(message: &crate::publish::Published) -> HeldControl {
+    HeldControl::Key {
+        device: DeviceId::from_raw(LOOPBACK_DEVICE_RAW),
+        code: KeyCode::from_raw(message.key().usage()),
+    }
+}
+
+const fn win_transition(up: bool) -> WinTransition {
+    if up {
+        WinTransition::Up
+    } else {
+        WinTransition::Down
+    }
+}
+
+const fn sink_fault(error: SinkError) -> WorkerFault {
+    match error {
+        // A stale reservation never reaches this mapping (the caller keeps
+        // the entry without faulting); map it to the rejected category if it
+        // ever does, so the route still fails closed.
+        SinkError::NativeRejected | SinkError::StaleReservation => WorkerFault::EffectRejected,
+        SinkError::UnsupportedKey => WorkerFault::EffectUnsupported,
+    }
+}

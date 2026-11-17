@@ -816,6 +816,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-keyboard-route"
+version = "0.1.0"
+dependencies = [
+ "kvm-foundation",
+ "kvm-input-engine",
+ "kvm-input-windows",
+ "kvm-keymap",
+ "kvm-press-ledger",
+ "kvm-session-gate",
+]
+
+[[package]]
 name = "kvm-keymap"
 version = "0.1.0"
 

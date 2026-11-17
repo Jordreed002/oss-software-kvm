@@ -474,3 +474,13 @@ Acceptance is limited to the release-only library amendment. Post-route-drain se
 Coordinator added a reservation+try_send timing experiment with two explicitly named consumer schedules. Control handshakes are bounded and outside timing; sequence/currency and final drain are asserted. Windows optimized execution, strict Windows/Apple cross-clippy and focused formatting pass. The independent review call returned "user cancelled". Source identity, observed single-run figures and limits are recorded in performance-baseline.md; this experiment is not accepted and closes no native-publication gate. The consumer-ready scenario is not proof of parking.
 
 The Opus utility lifecycle assignment again returned "user cancelled"; its source remains unchanged. No replacement UI work was performed by another model. The software keyboard-route assignment remains separate. No hook or native input was run.
+
+## Software keyboard-route core delivered under independent review, 2026-11-17
+
+GLM delivered kvm-keyboard-route as a new crate plus one additive lockfile package node. It contains raw/chord policy, hook publication, worker/held cleanup, owner lifecycle and threaded/direct transports with fake sinks. No accepted crate was edited. No Windows bindings, native callback, binary or actual native sink is linked in the normal dependency graph.
+
+Coordinator independently ran 33 simulation tests and three warmed allocation integration tests successfully on Windows and native WSL Linux. This is actual Linux execution, superseding the delivery report's inference that platform independence transfers Windows results. Strict host clippy passed on both; focused formatting and Apple Silicon cross-clippy passed. The normal dependency graph contains only the six workspace component crates. Windows's threaded stress run took substantially longer than Linux's on these different toolchains; these correctness runs are not performance evidence.
+
+Coordinator-owned Opus review is active for the actual lifecycle/interleaving logic and A1-A32 coverage. In particular, the current Release(HidKey) wrapper does not yet implement accepted ADR0012's exact HeldControl preservation, device rejection and validated KeyRelease representation. The delivery predates that integration amendment and must be reconciled before acceptance. Review also covers acknowledgement timeouts, cleanup-gate revocation, conservative held-state tracking, latch/retirement handling and bounded teardown; passing tests alone establish none of those broader claims.
+
+This checkpoint preserves the unaccepted draft. No agent/UI registration, hook installation, native submission, capture or screenshot inspection occurred.

@@ -1,0 +1,19 @@
+[package]
+name = "kvm-keyboard-route"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Software-only Windows keyboard callback, worker and owner cores before native hooks"
+
+[dependencies]
+kvm-foundation = { path = "../kvm-foundation" }
+kvm-input-engine = { path = "../kvm-input-engine" }
+kvm-input-windows = { path = "../kvm-input-windows", default-features = false }
+kvm-keymap = { path = "../kvm-keymap" }
+kvm-press-ledger = { path = "../kvm-press-ledger" }
+kvm-session-gate = { path = "../kvm-session-gate" }
+
+[lints]
+workspace = true
