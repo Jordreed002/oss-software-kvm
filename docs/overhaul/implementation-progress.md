@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Readiness evidence implementation contract, 2026-11-17
+
+Opus delivered ADR0016 to resolve K6 by mapping seven independently owned facts to the model's four readiness fields and the API's six. Coordinator review added config-dependent permission invalidation, clarified that equivalent readiness values never imply an active lifecycle or open route, and specified one ledger per instance epoch plus atomic rejection/time-sweep behavior. Confirmed outcomes are constructible only by unit-test fixtures; no production source is authorized.
+
+The proposed kvm-agent-readiness crate is a pure bounded ledger with anchors, single-use check tickets, expiry and eager invalidation. A changed anchor cannot revive old evidence when its value returns. No agent or coordinator wiring is included, input destination remains independent, and existing agent mutations stay unsupported. The contract remains Proposed pending implementation and independent review. No source behavior or native activation changed here.
+
 ## Coordinator close-evidence adoption accepted, 2026-11-17
 
 Independent Opus review found no blockers in checkpoint748350d and accepts ADR0015 within software simulation. It verified fresh route binding, retention, post-teardown report inspection, independent latch propagation, missing-report poison/latch, no-route cancellation and all failure exclusions. Its 43 tests, formatting and strict clippy pass; root's prior full Windows/Linux scripts and Apple cross-clippy provide the broader platform evidence.
