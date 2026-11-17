@@ -31,6 +31,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0008](0008-native-session-gate.md) | Native session reservation and drain fence | Accepted standalone component | 2026-11-17 |
 | [0009](0009-physical-press-ownership.md) | Physical press ownership across route changes | Accepted standalone component | 2026-11-17 |
 | [0010](0010-windows-injection-boundary.md) | Opt-in Windows injection boundary | Accepted standalone library, no physical execution | 2026-11-17 |
+| [0011](0011-windows-callback-worker.md) | Keyboard callback, worker and owner integration | Proposed, software-only scope approved for implementation | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does
