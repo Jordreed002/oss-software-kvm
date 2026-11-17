@@ -2278,6 +2278,21 @@ fn l3_late_cleanup_ack_does_not_confirm_a_later_stop() {
     // The unacknowledged cleanup failed closed after its bounded drain.
     assert_eq!(settled, SessionState::Retired(RetireReason::SideClosed));
 
+    // ADR 0014 E23: read the route's close report before `into_parts`
+    // consumes the session. The worker really finished (the journal shows
+    // the release), but the late acknowledgement stays Unacknowledged in
+    // the report and confirmation stays false.
+    let route = session.route_id().expect("route captured after activate");
+    let report = session
+        .close_report(route)
+        .expect("report survives retirement");
+    assert_eq!(
+        report.cleanup(),
+        crate::session::CleanupEvidence::Unacknowledged
+    );
+    assert!(!report.software_cleanup_confirmed());
+    assert_eq!(journal.releases(), 1, "the blocked release completed once");
+
     // The late Cleanup acknowledgement is in flight; Stop must be
     // acknowledged by its own acknowledgement, never confirmed by the late
     // one.
@@ -2951,3 +2966,14 @@ fn a30_threaded_stress_activate_close_cycles() {
     assert_eq!(session.route_gate().snapshot().in_flight, 0);
     assert_eq!(session.cleanup_gate().snapshot().in_flight, 0);
 }
+
+// ---------------------------------------------------------------------------
+// ADR 0014 §7: the per-close evidence report acceptance matrix E1–E22 and
+// E24. E23's assertions are added to
+// `l3_late_cleanup_ack_does_not_confirm_a_later_stop` above; E25 is this
+// file's unmodified regression run.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "close_report_tests.rs"]
+mod close_report_tests;

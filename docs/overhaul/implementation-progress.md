@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Durable close report delivered under independent review, 2026-11-17
+
+GLM delivered ADR0014 within session.rs, lib.rs re-exports, added sim assertions and a new close_report_tests module. No manifest, lockfile, worker, transport or coordinator changes were delivered. RouteId scopes the latest-route snapshot; independent drain, cleanup, latch, fault, retirement and teardown facts survive retirement and shutdown. New activation invalidates the old report. Unacknowledged cleanup cannot be upgraded by late acknowledgements or counters.
+
+Coordinator source inspection confirms the additive recording paths and unchanged close causes at refactored internal call sites. Independent Windows and native WSL Linux full rebuild scripts pass, including explicit allocation-test coverage, strict host clippy, 31 unchanged coordinator tests and, on Windows, 20 fake-effect/record injection tests plus Apple Silicon cross-clippy. Opus acceptance review remains active. Delivery's test counts are corrected here: the route suite has 71 library tests, ten allocation integration tests and one default compile-fail doctest. The unchanged coordinator suite has 31 tests. No acceptance is inferred from delivery or from passing tests.
+
+Review explicitly covers observation-loss seeding at report creation, actual Stop/join evidence under forced retirement, late acknowledgements, first-write retention and stale-route rejection. ADR0013 continues using its conservative cleanup success rule. No native input, hook, GUI or screenshot capture is activated by this checkpoint.
+
 ## Software coordinator review accepted after corrections, 2026-11-17
 
 Independent Opus review conditionally accepts ADR0013 after same-call breach revocation/latching and stronger sequence coverage. Coordinator corrected S2 preparation drift, fenced-drain failure and unexpected close outcomes to use the common breach path. Poisoned close requests also revoke an unexpectedly active preserved session and latch immediately. Poisoned cleanup never reports success. A new forced-drift regression asserts the route is no longer Open before S2 returns and remains gated through pause/failsafe and later teardown.

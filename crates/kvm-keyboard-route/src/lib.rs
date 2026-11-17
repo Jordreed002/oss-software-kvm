@@ -118,9 +118,10 @@ pub use raw::{
     RawKeyboard, Verdict, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
 };
 pub use session::{
-    engine_ready_for_prepare, prepare_threaded, spawn_threaded, Clock, CloseCause, DirectHookSide,
-    DirectWorkerSide, FakeClock, HookSide, JoinStatus, KeyboardSession, PrepareError, RetireReason,
-    SessionConfig, SessionError, SessionState, SideError, StdClock, TeardownGap, ThreadedHookSide,
+    engine_ready_for_prepare, prepare_threaded, spawn_threaded, CleanupEvidence, Clock, CloseCause,
+    CloseOrigin, CloseReport, DirectHookSide, DirectWorkerSide, DrainFact, FakeClock, HookSide,
+    JoinStatus, KeyboardSession, PrepareError, RetireReason, RouteId, SessionConfig, SessionError,
+    SessionState, SideError, StdClock, TeardownFact, TeardownGap, ThreadedHookSide,
     ThreadedWorkerSide, WorkerSide,
 };
 pub use worker_core::{

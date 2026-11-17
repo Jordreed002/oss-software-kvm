@@ -857,6 +857,292 @@ pub enum TeardownGap {
     WorkerJoin,
 }
 
+/// Opaque identity of one route activation (one opened route-gate epoch);
+/// ADR 0014 §1.
+///
+/// Wraps the `Epoch` of one successful `route_gate.open()` in `activate`.
+/// Gate instances come from a process-wide counter that never repeats, and
+/// the open state only grows within a gate, so every route opened in the
+/// process has a distinct `RouteId` — across sessions, across rebuilt gates
+/// and across reactivations of one session. Two fresh sessions whose first
+/// opens carry the same generation number still differ in instance.
+///
+/// No public constructor and no numeric accessor: its only operation is
+/// `==`. It is not an `Epoch` mapping — no ticket or engine identity can be
+/// derived from it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RouteId(Epoch);
+
+impl fmt::Debug for RouteId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RouteId([REDACTED])")
+    }
+}
+
+/// What began one close; ADR 0014 §2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseOrigin {
+    /// Owner-initiated `begin_close(Normal)`.
+    Owner,
+    /// Owner-initiated fault close `begin_close(Fault)`.
+    OwnerFault,
+    /// `begin_close(ObservationLoss)`, or observation loss recorded while
+    /// active.
+    ObservationLoss,
+    /// A latch or fault observed by `pump` while active (the M2 fault
+    /// close).
+    Spontaneous,
+    /// A failed activation rolled back through a close.
+    ActivationRollback,
+    /// `teardown` closed an active route.
+    Teardown,
+}
+
+/// One drain's outcome; ADR 0014 §2. `Abandoned` means the close ended
+/// without a confirmed drain by a path other than the deadline; it is never
+/// success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrainFact {
+    /// No drain was ever awaited for this gate.
+    NotStarted,
+    /// The drain is awaited under its deadline.
+    Pending,
+    /// Drain confirmed through `Gate::is_drained`.
+    Drained,
+    /// The drain deadline expired first.
+    DeadlineExpired,
+    /// The close ended (forced retirement) before any drain confirmation.
+    Abandoned,
+}
+
+/// Evidence of the one cleanup pass; ADR 0014 §2.
+///
+/// [`CleanupEvidence::Clean`] means the worker acknowledged a pass in which
+/// the sink **accepted** every release and the held set confirmed empty.
+/// With `FakeSink`, "accepted" is a scripted `Ok`; with a future native
+/// sink it would be insertion (ADR 0012 §4: insertion is not delivery). It
+/// is never delivery, application receipt, physical key state, input
+/// authority or readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupEvidence {
+    /// No cleanup pass was dispatched.
+    NotRun,
+    /// Every release was accepted by the sink and the held set confirmed
+    /// empty.
+    Clean,
+    /// At least one control remained held after the pass.
+    Incomplete {
+        /// Held controls the acknowledgement reported remaining.
+        held: usize,
+    },
+    /// The cleanup dispatch was not acknowledged: a transport failure, the
+    /// bounded wait expiring, or a non-cleanup acknowledgement. Final: a
+    /// late acknowledgement is discarded by the correlated transport
+    /// (`await_ack`) and no later observation can upgrade it.
+    Unacknowledged,
+}
+
+/// What teardown confirmed; ADR 0014 §2. [`TeardownFact::Stopped`] records
+/// confirmed side shutdown (both stops acknowledged and both joins
+/// confirmed), independently of the returned `SessionState`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TeardownFact {
+    /// Teardown has not completed an attempt.
+    NotRun,
+    /// Both stop commands were delivered and both joins confirmed.
+    Stopped,
+    /// The named confirmation was missed.
+    Incomplete(TeardownGap),
+}
+
+/// The per-route close report; ADR 0014 §2. One immutable record of the
+/// facts of one close. Each field is written once, by the owner code path
+/// that observed that fact, and is never derived from retire-reason
+/// precedence. The report survives retirement and teardown (F5) and is
+/// discarded only when the next route opens (F1).
+///
+/// The fields are independent facts mandated one-for-one by ADR 0014 §2;
+/// each sticky boolean is its own observation, so they are held as separate
+/// fields rather than a flags word.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct CloseReport {
+    route: RouteId,
+    origin: CloseOrigin,
+    route_drain: DrainFact,
+    cleanup: CleanupEvidence,
+    cleanup_drain: DrainFact,
+    hook_latch: Option<LatchReason>,
+    worker_fault: Option<WorkerFault>,
+    observation_loss: bool,
+    contended_close: bool,
+    side_lost: bool,
+    cleanup_gate_rejected: bool,
+    retirement: Option<RetireReason>,
+    settled: bool,
+    teardown: TeardownFact,
+}
+
+impl fmt::Debug for CloseReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Redacted by hand: the route identity never renders (E24). Every
+        // other field is a category or a count.
+        formatter
+            .debug_struct("CloseReport")
+            .field("route", &self.route)
+            .field("origin", &self.origin)
+            .field("route_drain", &self.route_drain)
+            .field("cleanup", &self.cleanup)
+            .field("cleanup_drain", &self.cleanup_drain)
+            .field("hook_latch", &self.hook_latch)
+            .field("worker_fault", &self.worker_fault)
+            .field("observation_loss", &self.observation_loss)
+            .field("contended_close", &self.contended_close)
+            .field("side_lost", &self.side_lost)
+            .field("cleanup_gate_rejected", &self.cleanup_gate_rejected)
+            .field("retirement", &self.retirement)
+            .field("settled", &self.settled)
+            .field("teardown", &self.teardown)
+            .finish()
+    }
+}
+
+impl CloseReport {
+    /// The route this report answers for.
+    #[must_use]
+    pub const fn route(self) -> RouteId {
+        self.route
+    }
+
+    /// What began this close.
+    #[must_use]
+    pub const fn origin(self) -> CloseOrigin {
+        self.origin
+    }
+
+    /// The route gate's drain fact. Never [`DrainFact::NotStarted`] for a
+    /// report that exists.
+    #[must_use]
+    pub const fn route_drain(self) -> DrainFact {
+        self.route_drain
+    }
+
+    /// The cleanup pass evidence.
+    #[must_use]
+    pub const fn cleanup(self) -> CleanupEvidence {
+        self.cleanup
+    }
+
+    /// The cleanup gate's drain fact.
+    #[must_use]
+    pub const fn cleanup_drain(self) -> DrainFact {
+        self.cleanup_drain
+    }
+
+    /// The first hook latch observed during this close, if any.
+    #[must_use]
+    pub const fn hook_latch(self) -> Option<LatchReason> {
+        self.hook_latch
+    }
+
+    /// The first worker fault observed during this close, if any.
+    #[must_use]
+    pub const fn worker_fault(self) -> Option<WorkerFault> {
+        self.worker_fault
+    }
+
+    /// Whether observation loss was recorded during this route's lifetime.
+    #[must_use]
+    pub const fn observation_loss(self) -> bool {
+        self.observation_loss
+    }
+
+    /// Whether the normal close lost a gate race and was escalated to a
+    /// fault.
+    #[must_use]
+    pub const fn contended_close(self) -> bool {
+        self.contended_close
+    }
+
+    /// Whether the `Deactivate` or `Close` transport failed during this
+    /// close.
+    #[must_use]
+    pub const fn side_lost(self) -> bool {
+        self.side_lost
+    }
+
+    /// Whether the cleanup gate refused to open for this close's cleanup
+    /// pass.
+    #[must_use]
+    pub const fn cleanup_gate_rejected(self) -> bool {
+        self.cleanup_gate_rejected
+    }
+
+    /// The first `Retired(_)` this route entered, if any. Never
+    /// overwritten, and never dropped by a later `teardown`.
+    #[must_use]
+    pub const fn retirement(self) -> Option<RetireReason> {
+        self.retirement
+    }
+
+    /// Whether the close path has left `Draining`/`Cleaning` (to `Ready` or
+    /// `Retired`).
+    #[must_use]
+    pub const fn is_settled(self) -> bool {
+        self.settled
+    }
+
+    /// The first completed teardown attempt's outcome, when a report
+    /// existed for it.
+    #[must_use]
+    pub const fn teardown(self) -> TeardownFact {
+        self.teardown
+    }
+
+    /// The ADR 0014 §3 confirmation predicate:
+    ///
+    /// ```text
+    /// route_drain == Drained and cleanup == Clean and cleanup_drain == Drained
+    /// and teardown == Stopped and not contended_close and not side_lost
+    /// and not cleanup_gate_rejected and origin != ActivationRollback
+    /// ```
+    ///
+    /// # Meaning
+    ///
+    /// `true` means: every route reservation drained, the worker
+    /// acknowledged a cleanup pass in which the sink accepted every release
+    /// and the held set confirmed empty, every cleanup reservation drained,
+    /// and both sides stopped and joined. With `FakeSink`, "accepted" is a
+    /// scripted `Ok`; with a future native sink it would be insertion
+    /// (ADR 0012 §4). It is **never** delivery, application receipt,
+    /// physical key state, input authority or readiness.
+    ///
+    /// `retirement`, `hook_latch`, `worker_fault` and `observation_loss`
+    /// are deliberately not inputs: they are safety facts for the owner to
+    /// act on (ADR 0013 §5 latches the lifecycle on them), not cleanup
+    /// evidence. A faulted close with confirmed clean cleanup confirms, and
+    /// its latch stays visible beside it.
+    ///
+    /// `teardown == Stopped` is required, so this is false before teardown,
+    /// after a `TeardownIncomplete`, and for any session whose threads (if
+    /// any) were not confirmed joined. `contended_close`, `side_lost`,
+    /// `cleanup_gate_rejected` and `origin == ActivationRollback` are
+    /// anomalies that exclude confirmation even when cleanup reported
+    /// `Clean` — trusting a transport or gate state already shown
+    /// inconsistent would not fail closed.
+    #[must_use]
+    pub const fn software_cleanup_confirmed(self) -> bool {
+        matches!(self.route_drain, DrainFact::Drained)
+            && matches!(self.cleanup, CleanupEvidence::Clean)
+            && matches!(self.cleanup_drain, DrainFact::Drained)
+            && matches!(self.teardown, TeardownFact::Stopped)
+            && !self.contended_close
+            && !self.side_lost
+            && !self.cleanup_gate_rejected
+            && !matches!(self.origin, CloseOrigin::ActivationRollback)
+    }
+}
+
 /// The owner lifecycle state. Epochs and deadlines are redacted in Debug
 /// output.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1041,6 +1327,8 @@ pub struct KeyboardSession<H: HookSide, W: WorkerSide, C: Clock> {
     last_route_epoch: Option<Epoch>,
     retire_reason: Option<RetireReason>,
     observation_loss: bool,
+    route: Option<RouteId>,
+    report: Option<CloseReport>,
 }
 
 impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
@@ -1090,6 +1378,8 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
             last_route_epoch: None,
             retire_reason: None,
             observation_loss: false,
+            route: None,
+            report: None,
         };
         if let Ok(WorkerAck::Warmup { held: 0 }) = session.worker.send(WorkerCommand::Warmup) {
         } else {
@@ -1139,6 +1429,26 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     #[must_use]
     pub const fn worker_held(&self) -> usize {
         self.last_held
+    }
+
+    /// The route opened most recently by `activate` (including one that was
+    /// rolled back); ADR 0014 §1. `None` until a route-gate open succeeds.
+    /// Never cleared: it outlives the route's close, retirement and
+    /// teardown, and is replaced only by the next successful open.
+    #[must_use]
+    pub const fn route_id(&self) -> Option<RouteId> {
+        self.route
+    }
+
+    /// The close report of exactly `route`; ADR 0014 §1. `None` if `route`
+    /// is not this session's latest route, or if that route has not begun
+    /// to close (F2: no report exists while the route is active). A report
+    /// survives retirement and teardown (F5); `into_parts` consumes the
+    /// session, so read the report first. A session never answers for
+    /// another session's `RouteId` (F4: gate instances differ).
+    #[must_use]
+    pub fn close_report(&self, route: RouteId) -> Option<CloseReport> {
+        self.report.filter(|report| report.route == route)
     }
 
     /// Mutable access to the hook side transport (driving software events,
@@ -1199,6 +1509,12 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                 return Err(SessionError::NotReady);
             }
         };
+        // F1 (ADR 0014 §1): the successful open mints the new route's
+        // identity and discards the previous route's report in the same
+        // call, before any worker or hook command. From here on an earlier
+        // close's report is unreadable under any id.
+        self.route = Some(RouteId(epoch));
+        self.report = None;
         if let Ok(WorkerAck::Activated {
             applied: true,
             held,
@@ -1224,7 +1540,10 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     fn rollback_activation(&mut self, epoch: Epoch) {
         self.state = SessionState::Active { gate: epoch };
         self.retire_reason = Some(RetireReason::ActivateFailed);
-        if self.begin_close(CloseCause::Fault).is_err() {
+        if self
+            .begin_close_from(CloseCause::Fault, CloseOrigin::ActivationRollback)
+            .is_err()
+        {
             self.retire(RetireReason::ActivateFailed);
             return;
         }
@@ -1252,12 +1571,13 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         }
         self.observation_loss = true;
         self.retire_reason = Some(RetireReason::ObservationLoss);
+        self.report_note_observation_loss();
         let _ = self
             .hook
             .send(HookCommand::Latch(LatchReason::ObservationLoss));
         match self.state {
             SessionState::Active { .. } => {
-                let _ = self.begin_close(CloseCause::Fault);
+                let _ = self.begin_close_from(CloseCause::Fault, CloseOrigin::ObservationLoss);
             }
             SessionState::Draining { gate, deadline, .. } => {
                 self.state = SessionState::Draining {
@@ -1289,17 +1609,67 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     /// # Errors
     /// Returns [`SessionError::NotActive`] outside `Active`.
     pub fn begin_close(&mut self, cause: CloseCause) -> Result<SessionState, SessionError> {
+        let origin = match cause {
+            CloseCause::Normal => CloseOrigin::Owner,
+            CloseCause::ObservationLoss => CloseOrigin::ObservationLoss,
+            CloseCause::Fault => CloseOrigin::OwnerFault,
+        };
+        self.begin_close_from(cause, origin)
+    }
+
+    /// The close path shared by every origin (ADR 0014 §2): `begin_close`
+    /// maps its cause to an origin, and the internal fault paths — the M2
+    /// spontaneous close, observation loss while active, activation
+    /// rollback and teardown — pass their own. Creates this route's close
+    /// report on entry (F2), then runs the unchanged close logic with a
+    /// recorder at each observation site.
+    fn begin_close_from(
+        &mut self,
+        cause: CloseCause,
+        origin: CloseOrigin,
+    ) -> Result<SessionState, SessionError> {
         let SessionState::Active { gate } = self.state else {
             return Err(SessionError::NotActive);
         };
+        // F2 (ADR 0014 §1): the report exists from entry to the close path
+        // onward, so `close_report(current)` is `None` while the route is
+        // active and readable in every state that follows. Creation seeds
+        // the sticky observation-loss fact from the session flag: the
+        // `record_observation_loss` path sets the flag before it begins
+        // this close, and the fresh report must not lose it.
+        self.report = self.route.map(|route| CloseReport {
+            route,
+            origin,
+            route_drain: DrainFact::Pending,
+            cleanup: CleanupEvidence::NotRun,
+            cleanup_drain: DrainFact::NotStarted,
+            hook_latch: None,
+            worker_fault: None,
+            observation_loss: self.observation_loss,
+            contended_close: false,
+            side_lost: false,
+            cleanup_gate_rejected: false,
+            retirement: None,
+            settled: false,
+            teardown: TeardownFact::NotRun,
+        });
         let hook_latch = self.hook.signals().latch;
         let worker_fault = self.worker.signals().fault;
+        // First signal observation of this close (ADR 0014 §2 recording
+        // table): the first value seen for each field, independently.
+        if let Some(reason) = hook_latch {
+            self.report_note_hook_latch(reason);
+        }
+        if let Some(fault) = worker_fault {
+            self.report_note_worker_fault(fault);
+        }
         let faulted = cause != CloseCause::Normal || hook_latch.is_some() || worker_fault.is_some();
         match cause {
             CloseCause::Normal => {
                 if matches!(self.route_gate.close(gate), Err(Rejected::Contended)) {
                     let _ = self.route_gate.fault(gate);
                     self.retire_reason = Some(RetireReason::ContendedClose);
+                    self.report_note_contended_close();
                 }
             }
             CloseCause::ObservationLoss | CloseCause::Fault => {
@@ -1308,6 +1678,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         }
         if cause == CloseCause::ObservationLoss {
             self.observation_loss = true;
+            self.report_note_observation_loss();
             let _ = self
                 .hook
                 .send(HookCommand::Latch(LatchReason::ObservationLoss));
@@ -1326,6 +1697,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         let worker_closed = self.worker.send(WorkerCommand::Close(gate)).is_ok();
         if !hook_acknowledged || !worker_closed {
             self.retire_reason.get_or_insert(RetireReason::SideClosed);
+            self.report_note_side_lost();
         }
         self.last_route_epoch = Some(gate);
         let deadline = Timestamp::from_nanos(
@@ -1357,23 +1729,29 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                 // clean up and retire.
                 self.observe_latches();
                 if self.retire_reason.is_some() {
-                    let _ = self.begin_close(CloseCause::Fault);
+                    let _ = self.begin_close_from(CloseCause::Fault, CloseOrigin::Spontaneous);
                 }
                 self.state
             }
             SessionState::Draining { gate, deadline, .. } => {
                 if !self.route_gate.is_drained(gate) {
                     if self.clock.now().as_nanos() >= deadline.as_nanos() {
+                        self.report_note_route_drain(DrainFact::DeadlineExpired);
                         self.retire(RetireReason::DrainTimeout);
                         return self.state;
                     }
                     return self.state;
                 }
+                // The drain observation itself (ADR 0014 §2 recording
+                // table): written where `is_drained` was observed.
+                self.report_note_route_drain(DrainFact::Drained);
                 self.observe_latches();
                 let Ok(cleanup) = self.cleanup_gate.open() else {
+                    self.report_note_cleanup_gate_rejected();
                     self.retire(RetireReason::GateRejected);
                     return self.state;
                 };
+                self.report_note_cleanup_drain(DrainFact::Pending);
                 if let Ok(WorkerAck::Cleanup { outcome, held }) = self.worker.send_cleanup(cleanup)
                 {
                     self.last_held = held;
@@ -1381,6 +1759,15 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                         self.retire_reason
                             .get_or_insert(RetireReason::CleanupIncomplete);
                     }
+                    // ADR 0014 §2: `Clean` with a non-empty held set is a
+                    // protocol contradiction that fails closed.
+                    let evidence = match (outcome, held) {
+                        (CleanupOutcome::Clean, 0) => CleanupEvidence::Clean,
+                        (CleanupOutcome::Clean | CleanupOutcome::Incomplete, held) => {
+                            CleanupEvidence::Incomplete { held }
+                        }
+                    };
+                    self.report_note_cleanup(evidence);
                     let _ = self.cleanup_gate.close(cleanup);
                     let deadline = Timestamp::from_nanos(
                         self.clock
@@ -1404,6 +1791,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                     // ahead of an in-flight cleanup guard. The drain
                     // deadline expires into `CleanupDrainTimeout`; a
                     // confirmed drain retires with the observed reason.
+                    self.report_note_cleanup(CleanupEvidence::Unacknowledged);
                     self.observe_latches();
                     self.retire_reason.get_or_insert(RetireReason::SideClosed);
                     if self.cleanup_gate.close(cleanup).is_err() {
@@ -1430,16 +1818,22 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
             } => {
                 if !self.cleanup_gate.is_drained(cleanup) {
                     if self.clock.now().as_nanos() >= deadline.as_nanos() {
+                        self.report_note_cleanup_drain(DrainFact::DeadlineExpired);
                         self.retire(RetireReason::CleanupDrainTimeout);
                         return self.state;
                     }
                     return self.state;
                 }
+                // The drain observation, then the final signal observation
+                // of the close at settlement (ADR 0014 §2).
+                self.report_note_cleanup_drain(DrainFact::Drained);
                 self.observe_latches();
                 match self.retire_reason.take() {
                     Some(reason) => self.retire(reason),
                     None => self.state = SessionState::Ready,
                 }
+                // The close path left Cleaning for Ready or Retired.
+                self.report_note_settled();
                 self.state
             }
             _ => self.state,
@@ -1479,7 +1873,10 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                 return self.state;
             }
             SessionState::Active { .. } => {
-                if self.begin_close(CloseCause::Normal).is_ok() {
+                if self
+                    .begin_close_from(CloseCause::Normal, CloseOrigin::Teardown)
+                    .is_ok()
+                {
                     let _ = self.settle(SETTLE_PUMP_BOUND);
                 }
             }
@@ -1517,6 +1914,15 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         } else {
             None
         };
+        // ADR 0014 §2.1: record the actual stop/join outcome, independent
+        // of the returned state — a forced retirement with confirmed stops
+        // and joins still records `Stopped`, while the failed drain keeps
+        // confirmation false. The first completed attempt wins; later calls
+        // never overwrite it.
+        self.report_note_teardown(match gap {
+            Some(gap) => TeardownFact::Incomplete(gap),
+            None => TeardownFact::Stopped,
+        });
         self.state = match gap {
             Some(gap) => SessionState::TeardownIncomplete(gap),
             None => forced.map_or(SessionState::Stopped, SessionState::Retired),
@@ -1527,6 +1933,12 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     /// Consumes the session and returns both side transports, for callers
     /// that reuse cores (for example carrying H's surviving ledger into a
     /// replacement session).
+    ///
+    /// The per-route close report (ADR 0014 §1 F5) is readable in every
+    /// state that follows a close, `Stopped` and `TeardownIncomplete(_)`
+    /// included, but not after the session is consumed: read
+    /// [`KeyboardSession::route_id`] and [`KeyboardSession::close_report`]
+    /// before calling this. The method itself is unchanged.
     #[must_use]
     pub fn into_parts(self) -> (H, W) {
         (self.hook, self.worker)
@@ -1536,22 +1948,274 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         if let Some(reason) = self.hook.signals().latch {
             self.retire_reason
                 .get_or_insert(RetireReason::HookLatched(reason));
+            self.report_note_hook_latch(reason);
         }
         if let Some(fault) = self.worker.signals().fault {
             self.retire_reason
                 .get_or_insert(RetireReason::WorkerFaulted(fault));
+            self.report_note_worker_fault(fault);
         }
     }
 
     fn retire(&mut self, reason: RetireReason) {
         self.retire_reason = None;
         self.state = SessionState::Retired(reason);
+        // ADR 0014 §2: the single funnel for every `Retired` transition
+        // records the first retirement, abandons any still-pending drain
+        // (a close that ended without a confirmed drain by a path other
+        // than the deadline), and settles the close path. Every recorder
+        // is a no-op without a report.
+        self.report_note_retirement(reason);
+        self.report_abandon_pending_drains();
+        self.report_note_settled();
+    }
+
+    // -----------------------------------------------------------------
+    // ADR 0014 §2.1 write-once recorders. Each fact is written through
+    // exactly one private recorder, from the owner path that observed it.
+    // A write is accepted only from that field's initial or `Pending`
+    // value; a second write is ignored, never merged. Facts move toward
+    // finality and are never rewritten. Recording never changes
+    // `self.state`, `self.retire_reason`, `self.last_held` or any command
+    // sent; without a report every recorder is a no-op.
+    // -----------------------------------------------------------------
+
+    fn report_note_route_drain(&mut self, fact: DrainFact) {
+        if let Some(report) = self.report.as_mut() {
+            if matches!(report.route_drain, DrainFact::Pending) {
+                report.route_drain = fact;
+            }
+        }
+    }
+
+    fn report_note_cleanup(&mut self, evidence: CleanupEvidence) {
+        if let Some(report) = self.report.as_mut() {
+            if matches!(report.cleanup, CleanupEvidence::NotRun) {
+                report.cleanup = evidence;
+            }
+        }
+    }
+
+    fn report_note_cleanup_drain(&mut self, fact: DrainFact) {
+        if let Some(report) = self.report.as_mut() {
+            if matches!(
+                report.cleanup_drain,
+                DrainFact::NotStarted | DrainFact::Pending
+            ) {
+                report.cleanup_drain = fact;
+            }
+        }
+    }
+
+    fn report_note_hook_latch(&mut self, reason: LatchReason) {
+        if let Some(report) = self.report.as_mut() {
+            if report.hook_latch.is_none() {
+                report.hook_latch = Some(reason);
+            }
+        }
+    }
+
+    fn report_note_worker_fault(&mut self, fault: WorkerFault) {
+        if let Some(report) = self.report.as_mut() {
+            if report.worker_fault.is_none() {
+                report.worker_fault = Some(fault);
+            }
+        }
+    }
+
+    fn report_note_observation_loss(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            report.observation_loss = true;
+        }
+    }
+
+    fn report_note_contended_close(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            report.contended_close = true;
+        }
+    }
+
+    fn report_note_side_lost(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            report.side_lost = true;
+        }
+    }
+
+    fn report_note_cleanup_gate_rejected(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            report.cleanup_gate_rejected = true;
+        }
+    }
+
+    fn report_note_retirement(&mut self, reason: RetireReason) {
+        if let Some(report) = self.report.as_mut() {
+            if report.retirement.is_none() {
+                report.retirement = Some(reason);
+            }
+        }
+    }
+
+    fn report_note_settled(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            report.settled = true;
+        }
+    }
+
+    fn report_note_teardown(&mut self, fact: TeardownFact) {
+        if let Some(report) = self.report.as_mut() {
+            if matches!(report.teardown, TeardownFact::NotRun) {
+                report.teardown = fact;
+            }
+        }
+    }
+
+    /// §2.1: a retirement abandons any *still-pending* drain. A drain that
+    /// never started stays `NotStarted` — abandonment means a close ended
+    /// while awaiting a confirmation, never that a gate went unopened.
+    fn report_abandon_pending_drains(&mut self) {
+        if let Some(report) = self.report.as_mut() {
+            if matches!(report.route_drain, DrainFact::Pending) {
+                report.route_drain = DrainFact::Abandoned;
+            }
+            if matches!(report.cleanup_drain, DrainFact::Pending) {
+                report.cleanup_drain = DrainFact::Abandoned;
+            }
+        }
     }
 }
 
 impl<H: HookSide, W: WorkerSide, C: Clock> fmt::Debug for KeyboardSession<H, W, C> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("KeyboardSession([REDACTED])")
+    }
+}
+
+/// Test-only affordances for the ADR 0014 §7 matrix (E1, E21, E22). Not
+/// public API: absent from normal builds, invisible outside this crate.
+#[cfg(test)]
+impl RouteId {
+    /// Wraps an arbitrary epoch, for truth-table construction only.
+    pub(crate) fn test_from_epoch(epoch: Epoch) -> Self {
+        Self(epoch)
+    }
+}
+
+#[cfg(test)]
+impl CloseReport {
+    /// Direct field construction for the E21 predicate truth table. The
+    /// eight confirmation conjuncts and the four deliberate non-inputs are
+    /// varied one at a time; no public constructor exists. The parameter
+    /// list is the ADR 0014 §2 field list, one parameter per field.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub(crate) fn test_report(
+        route: RouteId,
+        origin: CloseOrigin,
+        route_drain: DrainFact,
+        cleanup: CleanupEvidence,
+        cleanup_drain: DrainFact,
+        hook_latch: Option<LatchReason>,
+        worker_fault: Option<WorkerFault>,
+        observation_loss: bool,
+        contended_close: bool,
+        side_lost: bool,
+        cleanup_gate_rejected: bool,
+        retirement: Option<RetireReason>,
+        settled: bool,
+        teardown: TeardownFact,
+    ) -> Self {
+        Self {
+            route,
+            origin,
+            route_drain,
+            cleanup,
+            cleanup_drain,
+            hook_latch,
+            worker_fault,
+            observation_loss,
+            contended_close,
+            side_lost,
+            cleanup_gate_rejected,
+            retirement,
+            settled,
+            teardown,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
+    /// Builds a session left in `Unprepared` (no warmup handshake), for
+    /// E1's teardown-from-`Unprepared` branch. Not reachable through the
+    /// public API, which is why it exists only here.
+    pub(crate) fn test_unprepared(config: SessionConfig, clock: C, hook: H, worker: W) -> Self {
+        let route_gate = worker.route_gate();
+        let cleanup_gate = worker.cleanup_gate();
+        Self {
+            state: SessionState::Unprepared,
+            hook,
+            worker,
+            route_gate,
+            cleanup_gate,
+            clock,
+            config,
+            last_held: 0,
+            last_route_epoch: None,
+            retire_reason: None,
+            observation_loss: false,
+            route: None,
+            report: None,
+        }
+    }
+
+    // E22: direct drives of the private write-once recorders. Each forwards
+    // unchanged; the discipline under test lives in the recorder itself.
+
+    pub(crate) fn test_note_route_drain(&mut self, fact: DrainFact) {
+        self.report_note_route_drain(fact);
+    }
+
+    pub(crate) fn test_note_cleanup(&mut self, evidence: CleanupEvidence) {
+        self.report_note_cleanup(evidence);
+    }
+
+    pub(crate) fn test_note_cleanup_drain(&mut self, fact: DrainFact) {
+        self.report_note_cleanup_drain(fact);
+    }
+
+    pub(crate) fn test_note_hook_latch(&mut self, reason: LatchReason) {
+        self.report_note_hook_latch(reason);
+    }
+
+    pub(crate) fn test_note_worker_fault(&mut self, fault: WorkerFault) {
+        self.report_note_worker_fault(fault);
+    }
+
+    pub(crate) fn test_note_observation_loss(&mut self) {
+        self.report_note_observation_loss();
+    }
+
+    pub(crate) fn test_note_contended_close(&mut self) {
+        self.report_note_contended_close();
+    }
+
+    pub(crate) fn test_note_side_lost(&mut self) {
+        self.report_note_side_lost();
+    }
+
+    pub(crate) fn test_note_cleanup_gate_rejected(&mut self) {
+        self.report_note_cleanup_gate_rejected();
+    }
+
+    pub(crate) fn test_note_retirement(&mut self, reason: RetireReason) {
+        self.report_note_retirement(reason);
+    }
+
+    pub(crate) fn test_note_settled(&mut self) {
+        self.report_note_settled();
+    }
+
+    pub(crate) fn test_note_teardown(&mut self, fact: TeardownFact) {
+        self.report_note_teardown(fact);
     }
 }
 
