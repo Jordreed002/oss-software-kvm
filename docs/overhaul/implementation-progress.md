@@ -30,7 +30,7 @@ GLM delivered kvm-keyboard-coordinator within the new-crate scope and one additi
 
 Coordinator independently passed all 30 tests on Windows and native WSL Linux, including the 1000-seed sequence test, strict all-target clippy on each host and Apple Silicon cross-clippy. The 14 unchanged agent tests also pass on Linux. Delivery adds a separate preserved session for poisoned invariant states and behaviorally checks otherwise-private lifecycle identities. These deviations remain subjects of the active independent Opus acceptance review; passing tests do not accept them.
 
-Both rebuild scripts now select the new package for tests, formatting and clippy. Full script reruns are in progress at this checkpoint. The crate and ADR0013 remain unaccepted until review findings are resolved. ADR0014 implementation is still sequenced after that acceptance. No GUI, screenshot capture, hook or native input was run.
+Both rebuild scripts now select the new package for tests, formatting and clippy. Full Windows scripts/check-rebuild.ps1 -MacOS -WindowsInjection and native WSL Linux scripts/check-rebuild.sh --macos reruns pass for checkpoint c14314f, including the new coordinator. Apple compilation passes on Windows and is skipped on Linux because no Apple target is installed there. The crate and ADR0013 remain unaccepted until review findings are resolved. ADR0014 implementation is still sequenced after that acceptance. No GUI, screenshot capture, hook or native input was run.
 
 ## Durable keyboard cleanup evidence design, 2026-11-17
 
