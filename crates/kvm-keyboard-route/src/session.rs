@@ -1078,8 +1078,9 @@ impl CloseReport {
         self.cleanup_gate_rejected
     }
 
-    /// The first `Retired(_)` this route entered, if any. Never
-    /// overwritten, and never dropped by a later `teardown`.
+    /// The first retirement recorded before another route opens, including
+    /// retirement after this close settled while `Ready`. Never overwritten
+    /// or dropped by a later `teardown`.
     #[must_use]
     pub const fn retirement(self) -> Option<RetireReason> {
         self.retirement

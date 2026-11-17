@@ -1,6 +1,6 @@
 # ADR 0014: Per-close evidence report for the keyboard session
 
-- **Status:** Proposed implementation contract, coordinator-reviewed,
+- **Status:** Accepted additive software report after independent Opus review,
   2026-11-17. This is a design for an additive amendment to the
   `kvm-keyboard-route` owner surface (ADR 0011 §5, ADR 0012 §4). It answers follow-up
   **K1** of [ADR 0013](0013-agent-keyboard-coordination.md). It does **not** amend ADR 0013.
@@ -93,8 +93,9 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
   `TeardownIncomplete(_)` included. `into_parts` consumes the session, so callers read the
   report first. That is documented on `into_parts`, and `into_parts` itself is unchanged.
 
-A consumer captures `route_id()` right after `activate()` returns, whether it returned `Ok` or
-`Err`. A rollback opens a route, so the consumer can still match the rollback's report. A
+A consumer compares `route_id()` before and after `activate()` returns. A changed id
+identifies a newly opened route, including a rollback. An unchanged id after an error
+belongs to the previous route and cannot certify the attempted activation. A
 spontaneous close (`pump` M2), an observation-loss close and a teardown close all use the route
 the consumer already holds, so no close needs an id the consumer could not have captured.
 
@@ -166,6 +167,13 @@ what the session does.
   This deliberately under-reports a worker that finished cleanly after its bounded wait.
 - Recording happens after the existing transition logic in each branch. Recording never
   changes `self.state`, `self.retire_reason`, `self.last_held` or any command sent.
+- The retirement field also records the first retirement after a close has settled,
+  before another route opens. This includes observation loss while Ready or an activation
+  precondition failure. It is not proof that the retirement happened during that close.
+- Final latch/fault sampling occurs on confirmed cleanup drain. Deadline and forced
+  retirement paths can omit a latch appearing after their last sample. Their drain facts
+  prevent cleanup confirmation, so report consumers must not treat absent fault fields as
+  proof that no safety event occurred.
 - `TeardownFact::Stopped` records confirmed side shutdown, independently of the returned
   `SessionState`. A forced drain timeout can return `Retired(DrainTimeout)` even when all
   stops and joins succeeded. Record `Stopped` in that case, while the failed drain keeps
@@ -243,7 +251,11 @@ software_cleanup_confirmed :=
 
 For the record, a later reviewed ADR 0013 amendment could replace the §4 success rule for
 sessions with a route by `close_report(route).is_some_and(software_cleanup_confirmed)`. The
-`RouteId` would be captured in S2 right after `activate`, whether it returned `Ok` or `Err`.
+The consumer must compare `route_id()` before and after `activate`. Only a newly
+opened route belongs to that activation attempt. An error before gate open leaves
+the previous route id unchanged, so capturing the id after any error alone can
+select a stale clean report. The coordinator's one-session-per-ticket policy
+avoids reactivation, but the adoption contract must still state this requirement.
 That amendment must, at minimum:
 
 1. Permit the coordinator to hold an opaque `RouteId` (ADR 0013 §2 forbids reading epochs).
@@ -276,7 +288,7 @@ Win32, enables `native-injection` or `test-support`, or touches the coordinator 
 | E7 | `begin_close(Fault)` by the owner with two held keys, releases `Ok` | `OwnerFault`. `Clean`. Retirement `FaultedClose`. Confirmed true. |
 | E8 | Latch (`PublishFull`) set, then the cleanup release `NativeRejected` ×3 | `SessionState` `Retired(HookLatched(PublishFull))`, unchanged from today. Report `Incomplete{held: 1}`. Confirmed false (E-1). |
 | E9 | Latch set, cleanup transport `Timeout`, no guard (the existing m1 second case) | State unchanged from today (`HookLatched(PublishFull)`). `Unacknowledged`. `side_lost == false`. Confirmed false (E-2). |
-| E10 | **Late completion:** a wrapper worker whose `send_cleanup` runs the real pass on the inner core and then returns `Err(Timeout)` | Inner core has `held_len() == 0`. Journal shows the release. `worker_held()` still shows the pre-close count. Report `Unacknowledged`. After 64 more pumps, teardown and a second `teardown()` call, the report is byte-identical (`==`) except for the single teardown write, and confirmed is false (E-3, E-4). |
+| E10 | **Late completion:** a wrapper worker whose `send_cleanup` runs the real pass on the inner core and then returns `Err(Timeout)` | Inner core has `held_len() == 0`. Journal shows the release. `worker_held()` still shows the last acknowledged count, which can be zero despite a held key. Report `Unacknowledged`. After 64 more pumps, teardown and a second `teardown()` call, the report is byte-identical (`==`) except for the single teardown write, and confirmed is false (E-3, E-4). |
 | E11 | Cleanup ack failure with a held cleanup guard. Deadline passes, then the guard is released. | `Unacknowledged`. Cleanup drain `DeadlineExpired`. Retirement `CleanupDrainTimeout`. The snapshot is unchanged after the guard drops. |
 | E12 | Cleanup ack `Clean`, but a wrapper holds a cleanup reservation reserved before acking. Deadline passes. | `Clean`. Cleanup drain `DeadlineExpired`. Confirmed false. |
 | E13 | Route reservation held across the drain deadline (the a17 pattern), later dropped | Route `DeadlineExpired`. Cleanup `NotRun`. Cleanup drain `NotStarted`. Zero releases. Dropping the reservation changes nothing. |
@@ -332,8 +344,10 @@ acceptance.
 - K1 becomes answerable. A future coordinator amendment can report a latched close with
   confirmed clean cleanup truthfully. Until then nothing in product behaviour changes.
 - Cost: inline report and route identity storage, recording calls on control-plane paths,
-  and six new public types that the route crate must keep stable. Measure actual type sizes
-  after implementation; no byte-size estimate is accepted here.
+  and six new public types that the route crate must keep stable. GLM's temporary Windows
+  host probe reported RouteId 16 bytes, CloseReport 48 bytes, and their Option fields 24
+  and 48 bytes respectively. This is reported host-layout evidence, not a cross-target
+  execution result or a stable ABI guarantee.
 
 ### Design tradeoffs
 

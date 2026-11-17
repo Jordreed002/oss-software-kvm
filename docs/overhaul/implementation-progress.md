@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Durable keyboard close evidence accepted, 2026-11-17
+
+Independent Opus review found no blockers in checkpoint7f65d92 and accepts ADR0014 as an additive software report. It confirmed unchanged session behavior, independent sticky facts, route freshness, rollback exclusion, final Unacknowledged evidence, actual shutdown facts and the exact confirmation predicate. Its scratch-target tests, formatting and strict clippy pass. Root's previously recorded full Windows/Linux scripts, coordinator regression and Apple cross-clippy provide the platform checks. The progress documentation observed during review was root-owned.
+
+Coordinator clarified documentation for pre-open activation failures: an unchanged route_id still names the previous route and must not certify the failed attempt. Retirement can be recorded after a settled close while Ready. Timeout/forced retirement can miss a final latch observation, but cannot confirm cleanup. The Clean-with-held contradiction and cleanup-gate refusal lack dedicated end-to-end tests; predicate/recorder coverage and source review are the stated bounds. Host type sizes are labelled GLM-reported measurement, not portable ABI facts.
+
+ADR0013 adoption remains pending a separately reviewed contract and implementation. No cleanup rule, native input, agent capability or authority claim changed in this acceptance step.
+
 ## Durable close report delivered under independent review, 2026-11-17
 
 GLM delivered ADR0014 within session.rs, lib.rs re-exports, added sim assertions and a new close_report_tests module. No manifest, lockfile, worker, transport or coordinator changes were delivered. RouteId scopes the latest-route snapshot; independent drain, cleanup, latch, fault, retirement and teardown facts survive retirement and shutdown. New activation invalidates the old report. Unacknowledged cleanup cannot be upgraded by late acknowledgements or counters.
