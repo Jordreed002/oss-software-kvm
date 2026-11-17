@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Committed layout ownership contract reviewed, 2026-11-17
+
+Opus delivered ADR0017 for the in-memory portion of ADR0016 B2. It defines exact-base whole-layout drafts over accepted kvm-layout, checked revisions burned on failed writes, a single pending slot, use leases and terminal unsettled state after indeterminate persistence. Inventory changes during a pending write are recorded without denying an applied result; the committed record retains its older validation generation. This is no claim of observed inventory, durability, readiness or authority.
+
+Coordinator clarified that losing PendingCommit leaves the slot permanently fenced, pending-layout lookup uses the same identity rejection order as finish, and an ordinary indeterminate finish cannot coexist with a lease because prepare/acquire rules exclude that state. The unsettled-release test must identify any forced state explicitly. Public caller-supplied generations permit pure use but are not observed evidence; the running agent has no caller. The proposed contract is ready for scoped GLM implementation, then independent acceptance review. No accepted code, native input, storage or migration changed in this step.
+
 ## Readiness evidence ledger accepted, 2026-11-17
 
 Independent Opus review found no blockers in checkpoint10ca995 and accepts ADR0016 as a standalone software component. It verified both projections over all 78125 vectors, anchor dependencies and ABA invalidation, consumed check identity, rejected-call immutability, cross-fact expiry and monotonic time, exhaustion, redaction and the absence of production confirmation construction. Its scratch probes confirmed opaque PeerLink and absence of public Clone/met paths. Agent behavior remains unchanged.
