@@ -2,6 +2,16 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Windows observation probe source corrected under renewed review, 2026-11-17
+
+Sol delivered the opt-in kvm-windows-observation crate, one additive lock node and no existing-crate edits. The default build has no native entry. Its driver requires native-observation, is excluded from test execution, and emits aggregate/categorical reports. Root added the package to both rebuild scripts and an explicit WindowsObservation lane that runs fake library tests, feature lint and a compile-only binary build. No probe mode was executed.
+
+Independent Sol reviews identified three source blockers: WTS buffer ownership established before query success, worker desktop queries that could hide a freshness lapse when the owner was descheduled, and calls starting after an observed preparation deadline. Root corrected each. WTS ownership now follows success and precedes shape validation. Worker collection checks the previous sample's age before and after queries. Reads recheck their start timestamp/deadline before the platform call. Two deterministic regressions prove worker-only freshness failure and skipped calls at the preparation boundary.
+
+All 25 fake tests pass on Windows and native WSL with native-observation enabled; Windows default tests also pass. Strict host feature lint, Windows compile-only binary build, focused formatting and default/opt-in Apple cross-clippy pass. Full Windows and WSL rebuild scripts passed on the earlier 23-test source after two newer-Linux-Clippy assertion fixes; focused checks cover the subsequent review corrections. The isolated feature graph does not enable native-injection. Newer WSL Cargo reports the route dependency unused in non-test configurations whose core is configured out; strict clippy passes.
+
+A fresh independent Sol recheck is active. The probe is unaccepted pending that result. Remaining matrix gaps include broader failure-output/privacy fixtures, coupled owner/worker interleavings, a timed-out display retry and additional pre-held/missed-chord cases. Physical execution, API availability on a live desktop, hook survival, observed timing and native sharing remain gated. The accepted software tests do not prove those behaviors.
+
 ## Keyboard transport fake-stream contract reviewed, 2026-11-17
 
 Sol's ADR0024 specifies nine bounded frames, exact connection/route negotiation, lease renewal, cancellation and receiver terminal evidence for the Windows keyboard milestone. Root reviewed only the first codec/protocol-owner source slice, driven by private fake streams, clocks, metadata and exporters. Existing worker/held-set amendments and endpoint integration follow a separate review. No TLS, live socket, trust provisioning or readiness evidence is introduced by this first slice.

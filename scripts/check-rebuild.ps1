@@ -4,20 +4,25 @@ param(
     [switch]$Tauri,
     [switch]$MacOS,
     [switch]$WindowsInjection,
+    [switch]$WindowsObservation,
     [switch]$Help
 )
 $ErrorActionPreference = 'Stop'
 if ($Help) {
-    Write-Output 'Usage: check-rebuild.ps1 [-Panel] [-Tauri] [-MacOS] [-WindowsInjection]'
+    Write-Output 'Usage: check-rebuild.ps1 [-Panel] [-Tauri] [-MacOS] [-WindowsInjection] [-WindowsObservation]'
     Write-Output 'Core: focused fmt, locked offline library/integration tests, strict all-target clippy.'
     Write-Output 'Panel: existing npm test/build. Tauri: separately excluded crate checks.'
     Write-Output 'MacOS: strict cross-clippy for installed Apple targets only; never installs.'
     Write-Output 'WindowsInjection: Windows record-construction tests/clippy; never submits native input.'
+    Write-Output 'WindowsObservation: fake library tests and probe build/clippy only; never executes the probe.'
     Write-Output 'Software checks only; no physical/native input certification.'
     exit 0
 }
 if ($WindowsInjection -and $env:OS -ne 'Windows_NT') {
     throw '-WindowsInjection requires a Windows host; use default pure encoding checks on other hosts.'
+}
+if ($WindowsObservation -and $env:OS -ne 'Windows_NT') {
+    throw '-WindowsObservation requires a Windows host; default checks exercise the pure fake core.'
 }
 function Invoke-Check {
     param([string]$Program, [string[]]$Arguments)
@@ -31,7 +36,7 @@ Push-Location -LiteralPath $repo
 try {
     $env:RUSTUP_AUTO_INSTALL = '0'
     Write-Host 'Software checks only; no physical/native input certification.'
-    $packages = @('-p', 'kvm-foundation', '-p', 'kvm-agent-model', '-p', 'kvm-agent-ipc', '-p', 'kvm-agent-api', '-p', 'kvm-agent', '-p', 'kvm-input-engine', '-p', 'kvm-keymap', '-p', 'kvm-layout', '-p', 'kvm-session-gate', '-p', 'kvm-press-ledger', '-p', 'kvm-input-windows', '-p', 'kvm-keyboard-route', '-p', 'kvm-keyboard-coordinator', '-p', 'kvm-agent-readiness', '-p', 'kvm-committed-config', '-p', 'kvm-layout-store', '-p', 'kvm-layout-store-fs')
+    $packages = @('-p', 'kvm-foundation', '-p', 'kvm-agent-model', '-p', 'kvm-agent-ipc', '-p', 'kvm-agent-api', '-p', 'kvm-agent', '-p', 'kvm-input-engine', '-p', 'kvm-keymap', '-p', 'kvm-layout', '-p', 'kvm-session-gate', '-p', 'kvm-press-ledger', '-p', 'kvm-input-windows', '-p', 'kvm-keyboard-route', '-p', 'kvm-keyboard-coordinator', '-p', 'kvm-agent-readiness', '-p', 'kvm-committed-config', '-p', 'kvm-layout-store', '-p', 'kvm-layout-store-fs', '-p', 'kvm-windows-observation')
     Invoke-Check cargo (@('fmt') + $packages + @('--', '--check'))
     Invoke-Check cargo (@('test', '--locked', '--offline') + $packages + @('--lib', '--tests'))
     Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-input-windows', '--doc')
@@ -46,6 +51,11 @@ try {
     if ($WindowsInjection) {
         Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-input-windows', '--features', 'native-injection', '--lib', '--tests')
         Invoke-Check cargo @('clippy', '--locked', '--offline', '-p', 'kvm-input-windows', '--features', 'native-injection', '--all-targets', '--', '-D', 'warnings')
+    }
+    if ($WindowsObservation) {
+        Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-windows-observation', '--features', 'native-observation', '--lib')
+        Invoke-Check cargo @('clippy', '--locked', '--offline', '-p', 'kvm-windows-observation', '--features', 'native-observation', '--all-targets', '--', '-D', 'warnings')
+        Invoke-Check cargo @('build', '--locked', '--offline', '-p', 'kvm-windows-observation', '--features', 'native-observation', '--bin', 'kvm-windows-observe')
     }
     if ($MacOS) {
         $installed = @(& rustup target list --installed)
