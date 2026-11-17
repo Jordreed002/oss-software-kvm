@@ -1064,6 +1064,12 @@ mod inspection {
 
         expect_blocked_open(&dir, BlockReason::Unreadable, Inspection::NonRegularName);
         let staged = fs::read(dir.name(TEMP)).expect("synced staging survives the failed replace");
+        let reservation = reservation_image(None, store_id(), nonzero(2)).unwrap();
+        let expected =
+            content_image(&reservation, None, nonzero(2), &two_host_layout(2400.0)).unwrap();
+        let mut expected_bytes = vec![0; BOUND];
+        let expected_len = encode(&expected, &mut expected_bytes).unwrap();
+        assert_eq!(staged, expected_bytes[..expected_len]);
         fs::remove_dir(dir.name(PRIMARY)).unwrap();
         expect_blocked_open(
             &dir,

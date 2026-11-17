@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Read-only blocked-store diagnostics accepted, 2026-11-17
+
+Independent Sol review found no blockers at fe82f63. Root closed its two minor coverage gaps: malformed future-version headers now have direct rejection checks and the content-Indeterminate fixture is compared with the complete expected R2 encoding. Focused Windows and native WSL suites, strict clippy, formatting, doctests and the process-kill loop pass after those test additions. The full Windows script also passed with the new keyboard harness. The full WSL script reached a separate deprecated-atomic lint in that harness, recorded for correction rather than misreported as a full pass.
+
+ADR0021 Stage A is accepted for diagnostic software behavior. Existing recovery remains authoritative, cached state and content grants are unchanged, and no diagnostic category grants repair. Stage B quarantine/reset remains blocked on the stated decisions and identity sourcing. Configuration work stops here unless the Windows keyboard milestone needs more.
+
 ## Windows observation source contract reviewed, 2026-11-17
 
 Sol's ADR0023 specifies a disabled-by-default development probe with explicit preflight and keyboard-observation modes. The callback always chains and retains only aggregate counters; the probe has no route, sink, suppression, agent registration or readiness completion. Read-only token/session/desktop/display observations have distinct limited meanings, and hook health remains Unknown despite registration or pump progress.

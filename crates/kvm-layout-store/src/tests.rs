@@ -1681,6 +1681,16 @@ fn t6_torn_store_digit_has_no_integrity_and_no_decision_may_use_store_or_reserva
 
 #[test]
 fn t7_future_versions_take_precedence_over_size_and_prefix_classes() {
+    for bytes in [
+        b"software-kvm-committed-layout 2".as_slice(),
+        b"software-kvm-committed-layout 02\n".as_slice(),
+        b"software-kvm-committed-layout 4294967296\n".as_slice(),
+    ] {
+        assert_eq!(
+            checked_assessment(Observation::Absent, present(bytes)),
+            Assessment::Blocked(BlockedClass::StagedUnrecognized)
+        );
+    }
     for version in [2, u32::MAX] {
         let header = format!("software-kvm-committed-layout {version}\n");
         let mut oversized = header.as_bytes().to_vec();

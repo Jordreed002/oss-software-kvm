@@ -1,6 +1,7 @@
 # ADR 0021: Blocked layout store assessment and the path to explicit repair
 
-- **Status:** Proposed, 2026-11-17, from accepted checkpoint `277c25d`. It answers
+- **Status:** Stage A accepted for read-only software diagnostics, 2026-11-17.
+  Stage B remains blocked. From accepted checkpoint `277c25d`, it addresses
   [ADR 0018](0018-configuration-storage-recovery.md) §16 **B-D5** (explicit reset or repair of a
   blocked store) and [ADR 0020](0020-stored-configured-ownership.md) follow-up **R3** (a content
   `Indeterminate` can put a blocked store on the startup path). After root review it would
@@ -16,6 +17,16 @@
 - **Date:** 2026-11-17
 
 ## Context
+
+Stage A acceptance: independent Sol review found no implementation blockers at `fe82f63`.
+Root added direct rejection checks for malformed future-version headers and compared F5's
+staged content with the complete expected R2 encoding. Focused Windows and native WSL tests,
+strict lint, formatting, doctests and the existing kill loop pass. Root's full Windows rebuild
+also passes; the concurrent keyboard harness had a separate newer-Linux-toolchain lint issue.
+The accepted diagnostics preserve existing verdicts, bytes, cached state and content grants.
+They grant no repair or readiness authority. FIFOs, devices and Windows symlinks remain
+untested, and the stable-name and trusted-directory limits remain unchanged. Stage B is not
+authorized and none of U1-U6 is settled by this acceptance.
 
 ADR 0018 §8 recovery never guesses. When the primary file is present but invalid, or absent with
 an ambiguous staging file, the store is `Blocked`. The adapter then refuses every write, and
