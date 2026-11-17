@@ -140,8 +140,7 @@ impl<const DISPLAYS: usize, const LINKS: usize> Layout<DISPLAYS, LINKS> {
     /// * the first exited edge carries no link, even when the segment would
     ///   later meet a linked edge.
     ///
-    /// Exact corner ties — the segment leaves through a corner where both
-    /// boundary crossings share one parameter — resolve in the fixed order
+    /// Ties between rounded floating-point exit parameters resolve in the fixed order
     /// documented on [`Edge`]: the vertical boundary edge (`Left`/`Right`)
     /// is chosen before the horizontal boundary edge (`Top`/`Bottom`).
     ///
@@ -255,7 +254,7 @@ impl<const DISPLAYS: usize, const LINKS: usize> Layout<DISPLAYS, LINKS> {
 
 /// Parameter at which movement from `from` with velocity sign `delta` leaves
 /// the slab `[near, far)`. Returns infinity when `delta` is zero or the
-/// boundary difference overflows, meaning the boundary is never reached.
+/// division overflows, meaning the segment does not reach the boundary.
 fn axis_exit(from: f64, near: f64, far: f64, delta: f64) -> f64 {
     if delta == 0.0 {
         f64::INFINITY
@@ -275,7 +274,9 @@ fn tangent_fraction(tangent: f64, origin: f64, span: f64) -> Result<f64, LayoutE
     if !fraction.is_finite() {
         return Err(LayoutError::NonFiniteDerived);
     }
-    Ok(fraction)
+    // Separately rounded exit parameters can put a reconstructed corner
+    // slightly beyond either tangent endpoint. Preserve destination containment.
+    Ok(fraction.clamp(0.0, 1.0))
 }
 
 /// Maps `fraction` onto `edge` of `destination` and returns an arrival point
@@ -336,10 +337,12 @@ fn horizontal_tangent(destination: Rect, fraction: f64) -> Result<f64, LayoutErr
     ))
 }
 
-/// Clamps `value` into `[near, far)` when rounding placed it at or beyond
-/// `far`, using the next representable interior value.
+/// Clamps both ends into `[near, far)`, using the next representable
+/// interior value at the excluded maximum.
 fn clamp_interior(value: f64, near: f64, far: f64) -> f64 {
-    if value < far {
+    if value < near {
+        near
+    } else if value < far {
         value
     } else {
         let interior = next_interior(far);

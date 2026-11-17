@@ -50,6 +50,58 @@ fn assert_inside_destination(layout: &StandardLayout, handoff: &Handoff) {
 // --- directions -----------------------------------------------------------
 
 #[test]
+fn rounded_top_corner_exit_never_arrives_above_destination() {
+    let (layout, source, _) = paired_layout(false);
+    let handoff = layout
+        .cross(
+            source,
+            point(1_871.615_532_361_453_5, 48.384_467_638_546_55),
+            point(1_966.712_228_259_100_8, -46.712_228_259_100_826),
+        )
+        .unwrap()
+        .unwrap();
+    assert_inside_destination(&layout, &handoff);
+}
+
+#[test]
+fn rounded_corner_sweep_preserves_containment_for_all_edges_and_origins() {
+    let mut random = 123_456_789u32;
+    for origin in [0.0, 100.0, -3000.0] {
+        let mut draft = LayoutDraft::new();
+        let a = key(HOST_A, 1);
+        let b = key(HOST_B, 1);
+        draft
+            .add_display(a, rect(0.0, 0.0, 1920.0, 1080.0))
+            .unwrap();
+        draft
+            .add_display(b, rect(origin, origin, 2560.0, 1440.0))
+            .unwrap();
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            draft.add_link(a, edge, b, edge.opposite()).unwrap();
+        }
+        let layout = draft.build();
+        for (corner_x, corner_y, sx, sy) in [
+            (0.0, 0.0, 1.0, 1.0),
+            (1920.0, 0.0, -1.0, 1.0),
+            (0.0, 1080.0, 1.0, -1.0),
+            (1920.0, 1080.0, -1.0, -1.0),
+        ] {
+            for _ in 0..2000 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let distance = 0.01 + f64::from(random) / f64::from(u32::MAX) * 500.0;
+                let start = point(corner_x + sx * distance, corner_y + sy * distance);
+                let end = point(
+                    corner_x - sx * distance * 1.91,
+                    corner_y - sy * distance * 1.91,
+                );
+                let handoff = layout.cross(a, start, end).unwrap().unwrap();
+                assert_inside_destination(&layout, &handoff);
+            }
+        }
+    }
+}
+
+#[test]
 fn segment_endpoint_obeys_included_and_excluded_boundaries() {
     let mut draft = LayoutDraft::new();
     let a = key(HOST_A, 1);

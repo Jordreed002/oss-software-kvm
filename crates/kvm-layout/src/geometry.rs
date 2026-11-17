@@ -68,10 +68,11 @@ impl Rect {
     ///
     /// Returns an error, in this order, when:
     ///
-    /// * any field or computed extent is NaN or infinite
+    /// * any input field is NaN or infinite
     ///   ([`LayoutError::NonFiniteExtent`]),
     /// * `width` or `height` is not strictly positive
-    ///   ([`LayoutError::NonPositiveExtent`]), or
+    ///   ([`LayoutError::NonPositiveExtent`]),
+    /// * a computed extent is infinite ([`LayoutError::NonFiniteExtent`]), or
     /// * `x + width` or `y + height` rounds back onto the origin coordinate
     ///   so the extent is not strictly increasing
     ///   ([`LayoutError::CollapsedExtent`]).
@@ -164,9 +165,10 @@ impl Rect {
 /// One complete edge of a display rectangle.
 ///
 /// The discriminant order `Left`, `Right`, `Top`, `Bottom` is also the
-/// documented tie-break order for corner exits: a left/right (vertical)
+/// documented tie-break order for equal rounded exit parameters: a left/right (vertical)
 /// boundary edge is chosen before a top/bottom boundary edge when a segment
-/// exits exactly through a corner.
+/// has equal floating-point exit parameters. Near-corner rounding can affect
+/// which edge wins even for a mathematically exact corner exit.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Edge {
     /// Vertical boundary at the rectangle origin (`x`, included).

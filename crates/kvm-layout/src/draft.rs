@@ -118,6 +118,8 @@ impl<const DISPLAYS: usize, const LINKS: usize> LayoutDraft<DISPLAYS, LINKS> {
             if record.key == key {
                 return Err(LayoutError::DuplicateDisplay { existing: key });
             }
+        }
+        for record in self.display_slots.iter().flatten() {
             if record.key.host == key.host && record.rect.overlaps_positive_area(rect) {
                 return Err(LayoutError::SameHostOverlap {
                     a: record.key,
