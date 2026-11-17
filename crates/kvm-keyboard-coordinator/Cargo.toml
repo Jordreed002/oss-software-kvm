@@ -1,0 +1,15 @@
+[package]
+name = "kvm-keyboard-coordinator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Software-only coordination of the agent lifecycle model and one keyboard route session"
+
+[dependencies]
+kvm-agent-model = { path = "../kvm-agent-model" }
+kvm-keyboard-route = { path = "../kvm-keyboard-route" }
+
+[lints]
+workspace = true

@@ -24,7 +24,15 @@ GLM now owns the new crate implementation. A separate Opus design task addresses
 
 The redaction correction passes 15 lifecycle and 14 unchanged agent tests on both Windows and native WSL Linux, strict all-target model clippy on each host and Apple Silicon cross-clippy. Exact output assertions cover ticket, drain ticket, nested effects and lifecycle states. These checks activate no keyboard session or native input.
 
-## Durable keyboard cleanup evidence contract, 2026-11-17
+## Software keyboard coordinator delivered under review, 2026-11-17
+
+GLM delivered kvm-keyboard-coordinator within the new-crate scope and one additive lockfile node. The factory is sealed with only test implementations. Staged assembly/activation, cancelled preparation, exact private completion checks, fresh engine identities, stepwise drain, retired-session refusal and redacted simulation status are implemented. No running agent depends on it and no native binding is present in its normal graph.
+
+Coordinator independently passed all 30 tests on Windows and native WSL Linux, including the 1000-seed sequence test, strict all-target clippy on each host and Apple Silicon cross-clippy. The 14 unchanged agent tests also pass on Linux. Delivery adds a separate preserved session for poisoned invariant states and behaviorally checks otherwise-private lifecycle identities. These deviations remain subjects of the active independent Opus acceptance review; passing tests do not accept them.
+
+Both rebuild scripts now select the new package for tests, formatting and clippy. Full script reruns are in progress at this checkpoint. The crate and ADR0013 remain unaccepted until review findings are resolved. ADR0014 implementation is still sequenced after that acceptance. No GUI, screenshot capture, hook or native input was run.
+
+## Durable keyboard cleanup evidence design, 2026-11-17
 
 Opus delivered proposed ADR0014 for ADR0013 K1. The reviewed contract adds an opaque route identity and latest-route Copy report, preserving independent drain, cleanup, latch, fault, retirement and teardown facts. A new activation invalidates the old report; late cleanup acknowledgements never upgrade Unacknowledged. Confirmation means acknowledged sink acceptance and drained reservations plus confirmed shutdown, never delivery or input authority.
 

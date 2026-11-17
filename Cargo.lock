@@ -816,6 +816,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-keyboard-coordinator"
+version = "0.1.0"
+dependencies = [
+ "kvm-agent-model",
+ "kvm-keyboard-route",
+]
+
+[[package]]
 name = "kvm-keyboard-route"
 version = "0.1.0"
 dependencies = [
