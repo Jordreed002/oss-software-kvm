@@ -31,11 +31,12 @@ Push-Location -LiteralPath $repo
 try {
     $env:RUSTUP_AUTO_INSTALL = '0'
     Write-Host 'Software checks only; no physical/native input certification.'
-    $packages = @('-p', 'kvm-foundation', '-p', 'kvm-agent-model', '-p', 'kvm-agent-ipc', '-p', 'kvm-agent-api', '-p', 'kvm-agent', '-p', 'kvm-input-engine', '-p', 'kvm-keymap', '-p', 'kvm-layout', '-p', 'kvm-session-gate', '-p', 'kvm-press-ledger', '-p', 'kvm-input-windows', '-p', 'kvm-keyboard-route', '-p', 'kvm-keyboard-coordinator')
+    $packages = @('-p', 'kvm-foundation', '-p', 'kvm-agent-model', '-p', 'kvm-agent-ipc', '-p', 'kvm-agent-api', '-p', 'kvm-agent', '-p', 'kvm-input-engine', '-p', 'kvm-keymap', '-p', 'kvm-layout', '-p', 'kvm-session-gate', '-p', 'kvm-press-ledger', '-p', 'kvm-input-windows', '-p', 'kvm-keyboard-route', '-p', 'kvm-keyboard-coordinator', '-p', 'kvm-agent-readiness')
     Invoke-Check cargo (@('fmt') + $packages + @('--', '--check'))
     Invoke-Check cargo (@('test', '--locked', '--offline') + $packages + @('--lib', '--tests'))
     Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-input-windows', '--doc')
     Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-keyboard-route', '--doc')
+    Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-agent-readiness', '--doc')
     Invoke-Check cargo @('test', '--locked', '--offline', '-p', 'kvm-keyboard-route', '--features', 'test-support', '--test', 'warm_path_allocations')
     Invoke-Check cargo @('clippy', '--locked', '--offline', '-p', 'kvm-keyboard-route', '--features', 'test-support', '--all-targets', '--', '-D', 'warnings')
     Invoke-Check cargo (@('clippy', '--locked', '--offline') + $packages + @('--all-targets', '--', '-D', 'warnings'))

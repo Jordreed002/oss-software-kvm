@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Readiness evidence ledger delivered under review, 2026-11-17
+
+GLM delivered kvm-agent-readiness with the seven-fact ledger, anchor/check binding, eager invalidation, required finite expiries, monotonic time high-water mark and conservative projections to the existing model/API types. The only delivered changes are the new crate and one lockfile package node with two path dependencies. No running agent depends on the ledger, and the met-outcome constructor remains unit-test-only. There is no production source of confirmed readiness or input destination.
+
+Root added the package to both rebuild scripts and an explicit readiness doctest run so the public fabrication guard is checked. Independent full Windows and native WSL Linux script runs are in progress; separate Opus review is active. The delivery reports 23 unit tests and three doctests, including exhaustive projection coverage of 78125 state vectors. Root relies on actual platform runs rather than the delivery's inconsistent dependent-crate test counts. Source inspection verifies validation precedes mutations, successful completion expires every entry, and config changes invalidate permission evidence as specified.
+
+This is an unaccepted checkpoint until review resolves invalidation, rejected-call immutability, expiry, redaction and public construction boundaries. No native input, GUI, screenshot capture, command support or authority reporting is enabled.
+
 ## Readiness evidence implementation contract, 2026-11-17
 
 Opus delivered ADR0016 to resolve K6 by mapping seven independently owned facts to the model's four readiness fields and the API's six. Coordinator review added config-dependent permission invalidation, clarified that equivalent readiness values never imply an active lifecycle or open route, and specified one ledger per instance epoch plus atomic rejection/time-sweep behavior. Confirmed outcomes are constructible only by unit-test fixtures; no production source is authorized.

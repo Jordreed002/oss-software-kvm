@@ -1,0 +1,15 @@
+[package]
+name = "kvm-agent-readiness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bounded readiness and authority evidence ledger for the replacement agent"
+
+[lints]
+workspace = true
+
+[dependencies]
+kvm-agent-model = { path = "../kvm-agent-model" }
+kvm-agent-api = { path = "../kvm-agent-api" }

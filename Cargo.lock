@@ -723,6 +723,14 @@ name = "kvm-agent-model"
 version = "0.1.0"
 
 [[package]]
+name = "kvm-agent-readiness"
+version = "0.1.0"
+dependencies = [
+ "kvm-agent-api",
+ "kvm-agent-model",
+]
+
+[[package]]
 name = "kvm-clipboard"
 version = "0.1.0"
 dependencies = [
