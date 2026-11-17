@@ -43,6 +43,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0020](0020-stored-configured-ownership.md) | Stored configuration and session ownership | Accepted software integration in test-owned directories | 2026-11-17 |
 | [0021](0021-blocked-store-repair.md) | Blocked store assessment and explicit repair boundary | Proposed, Stage A contract reviewed; Stage B blocked | 2026-11-17 |
 | [0022](0022-windows-keyboard-milestone.md) | Two-machine Windows keyboard milestone | Proposed direction; synthetic slice reviewed for implementation | 2026-11-17 |
+| [0023](0023-windows-native-observation.md) | Windows native observation development probe | Proposed; source and fake tests reviewed, execution gated | 2026-11-17 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does

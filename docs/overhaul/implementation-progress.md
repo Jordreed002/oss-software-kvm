@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Windows observation source contract reviewed, 2026-11-17
+
+Sol's ADR0023 specifies a disabled-by-default development probe with explicit preflight and keyboard-observation modes. The callback always chains and retains only aggregate counters; the probe has no route, sink, suppression, agent registration or readiness completion. Read-only token/session/desktop/display observations have distinct limited meanings, and hook health remains Unknown despite registration or pump progress.
+
+Root reviewed source work, fake tests and compile-only validation. Neither probe mode may be executed under this review. Root clarified exactly-once chaining across bookkeeping panics, callback state lifetime through uncertain removal and the instantaneous nature of desktop samples. The new crate and additive lock node are the implementation lane. Physical timing, desktop coverage, chord reachability and suppression remain separate gates. The existing two-ended keyboard software harness remains independent work.
+
 ## Read-only blocked-store diagnostics delivered under review, 2026-11-17
 
 Sol delivered ADR0021 Stage A in the two store crates only. Assessment calls existing recovery before classifying blocked observations; adapter inspection checks metadata and performs bounded reads without changing cached state or the content grant. New pure, prefix, mutation and crash-model tests cover the expected modeled rename-rollback branches. There is no repair operation, coordinator integration, manifest change or new dependency.
