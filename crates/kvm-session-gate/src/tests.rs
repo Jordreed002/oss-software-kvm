@@ -115,21 +115,26 @@ fn all_counters_fail_closed_without_wrapping() {
 fn close_cannot_confirm_drain_until_worker_releases_guard() {
     let gate = Gate::new().unwrap();
     let epoch = gate.open().unwrap();
-    let release = Barrier::new(2);
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let worker_gate = Arc::clone(&gate);
     thread::scope(|scope| {
-        scope.spawn(|| {
-            let work = gate.reserve(epoch).unwrap();
+        scope.spawn(move || {
+            let work = worker_gate.reserve(epoch).unwrap();
             ready_tx.send(()).unwrap();
-            release.wait();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
             assert!(!work.is_current());
             drop(work);
         });
-        ready_rx.recv().unwrap();
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
         gate.close(epoch).unwrap();
         assert!(!gate.is_drained(epoch));
         assert_eq!(gate.snapshot().in_flight, 1);
-        release.wait();
+        release_tx.send(()).unwrap();
     });
     assert!(gate.is_drained(epoch));
 }
