@@ -14,7 +14,7 @@ kvm-keymap = { path = "../kvm-keymap" }
 kvm-press-ledger = { path = "../kvm-press-ledger" }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", optional = true, features = ["Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.62.2", optional = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 kvm-session-gate = { path = "../kvm-session-gate", optional = true }
 
 [lints]

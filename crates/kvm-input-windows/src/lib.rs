@@ -1,6 +1,15 @@
 //! Standalone Windows input encoding. No hooks, startup or running-agent integration.
 //! Actual submission requires Windows and the non-default native-injection feature.
 //! No test in this crate submits native input. See ADR 0010 for owner obligations.
+#![cfg_attr(
+    any(not(windows), not(feature = "native-injection")),
+    doc = "
+The default or non-Windows build deliberately has no submission API:
+```compile_fail
+use kvm_input_windows::submit;
+```
+"
+)]
 #![deny(unsafe_code)]
 
 use core::fmt;

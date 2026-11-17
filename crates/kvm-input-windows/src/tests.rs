@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn special_keys_have_literal_scan_and_prefix_encodings() {
+    for (usage, scan, extended) in [
+        (0x46, 0x37, true),
+        (0x55, 0x37, false),
+        (0x53, 0x45, true),
+        (0x54, 0x35, true),
+        (0x38, 0x35, false),
+        (0x58, 0x1C, true),
+        (0x28, 0x1C, false),
+        (0x5F, 0x47, false),
+        (0x4A, 0x47, true),
+        (0xE0, 0x1D, false),
+        (0xE4, 0x1D, true),
+        (0xE1, 0x2A, false),
+        (0xE5, 0x36, false),
+        (0xE2, 0x38, false),
+        (0xE6, 0x38, true),
+        (0xE3, 0x5B, true),
+        (0xE7, 0x5C, true),
+    ] {
+        for transition in [Transition::Down, Transition::Up] {
+            assert_eq!(
+                encode(Event::Key {
+                    key: HidKey::from_usage(usage).unwrap(),
+                    transition
+                })
+                .unwrap(),
+                Descriptor::Keyboard {
+                    scan,
+                    flags: 8
+                        | u32::from(extended)
+                        | if transition == Transition::Up { 2 } else { 0 }
+                }
+            );
+        }
+    }
+    for transition in [Transition::Down, Transition::Up] {
+        assert_eq!(
+            encode(Event::Key {
+                key: HidKey::from_usage(0x48).unwrap(),
+                transition
+            }),
+            Err(InjectionError::UnsupportedKey)
+        );
+    }
+}
+
+#[test]
 fn every_injectable_key_preserves_scan_prefix_and_direction() {
     for usage in 0..=u16::MAX {
         let Some(key) = HidKey::from_usage(usage) else {

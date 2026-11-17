@@ -1,6 +1,7 @@
 # Windows injection boundary before capture integration
 
-Status: Proposed implementation contract, 2026-11-17. Build a standalone library;
+Status: Accepted standalone library after Opus review and coordinator test
+corrections, 2026-11-17. Build a standalone library;
 do not run native injection or connect it to the agent, UI or capture callbacks.
 
 ## Scope
