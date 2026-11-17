@@ -81,14 +81,6 @@ pub enum ReleaseBuildError {
 }
 
 impl Release {
-    /// Builds a release from a held control, converting the loopback key code
-    /// back through `HidKey::from_usage`; failure is a fault per ADR 0011 §1.
-    /// Pointer buttons are out of scope for this increment and return `None`.
-    #[must_use]
-    pub fn from_held(control: HeldControl) -> Option<Self> {
-        Self::try_from_held(control).ok()
-    }
-
     /// Preserves the exact held-set head and validates the loopback convention.
     /// # Errors
     /// Rejects buttons, a foreign device, an invalid usage or a non-injectable key.

@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "Software-only Windows keyboard callback, worker and owner cores before native hooks"
 
+[features]
+default = []
+# Enables the synthetic re-entry setter for external allocation tests only.
+test-support = []
+
 [dependencies]
 kvm-foundation = { path = "../kvm-foundation" }
 kvm-input-engine = { path = "../kvm-input-engine" }

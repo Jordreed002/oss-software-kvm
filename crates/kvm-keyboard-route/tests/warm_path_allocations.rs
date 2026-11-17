@@ -22,10 +22,11 @@ use std::time::Duration;
 
 use kvm_input_windows::INJECTION_TAG;
 use kvm_keyboard_route::{
-    CleanupOutcome, DirectHookSide, DirectWorkerSide, EventSlot, FakeClock, FakeSink, Gate, HidKey,
-    HookCommand, HookCore, HookSignals, KeyboardSession, Published, RawKeyboard, SessionConfig,
-    StdPublisher, Timestamp, Verdict, WinScan, WorkerCommand, WorkerCore, WorkerSignals,
-    LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
+    CleanupOutcome, Clock, DirectHookSide, DirectWorkerSide, EventSlot, FakeClock, FakeSink, Gate,
+    HidKey, HookCommand, HookCore, HookSignals, KeyboardSession, LatchReason, Published,
+    RawKeyboard, SessionConfig, SinkError, StdClock, StdPublisher, Timestamp, Verdict, WinScan,
+    WorkerCommand, WorkerCore, WorkerFault, WorkerRoute, WorkerSignals, LLKHF_EXTENDED,
+    LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLKHF_UP,
 };
 
 thread_local! {
@@ -98,6 +99,10 @@ const MAX_AGE: u64 = 10_000_000;
 const NOW: u64 = 1_000_000_000;
 const CLEANUP_BUDGET: u64 = 100_000_000;
 
+/// Age bound for the `StdClock` worker rig, whose stamping-to-consumption
+/// gap is scheduling-bound rather than microseconds.
+const STD_CLOCK_MAX_AGE: u64 = 60_000_000_000;
+
 const SCAN_Q: u32 = 0x10;
 const SCAN_B: u32 = 0x30;
 const SCAN_LCTRL: u32 = 0x1D;
@@ -109,10 +114,16 @@ const USAGE_Q: u16 = 0x14;
 const USAGE_B: u16 = 0x05;
 
 fn engine() -> kvm_keyboard_route::InputEngine<1> {
+    engine_with_age(MAX_AGE)
+}
+
+/// An engine with an explicit age bound, for the real-clock rig whose
+/// stamping-to-consumption gap is scheduling-bound, not microseconds.
+fn engine_with_age(max_age: u64) -> kvm_keyboard_route::InputEngine<1> {
     kvm_keyboard_route::InputEngine::new(
         kvm_keyboard_route::InstanceId::new(INSTANCE).expect("nonzero instance"),
         kvm_keyboard_route::PeerId::new(PEER).expect("nonzero peer"),
-        kvm_keyboard_route::MaxEventAge::from_nanos(MAX_AGE).expect("nonzero age"),
+        kvm_keyboard_route::MaxEventAge::from_nanos(max_age).expect("nonzero age"),
     )
 }
 
@@ -289,8 +300,14 @@ fn a27_warmed_hook_callback_branches_allocate_zero() {
     assert_eq!(verdict, Verdict::PassLocal);
     assert_eq!(count, 0, "disconnected fault path");
     assert!(gone.route.is_drained(gone_epoch));
+}
 
-    // A4/A5: chord branches, Local and Active.
+/// A4/A5: chord branches, Local and Active, plus the fake-shift exclusion.
+#[test]
+fn a27_warmed_hook_chord_branches_allocate_zero() {
+    positive_control();
+
+    // Chord in Local mode.
     let mut local = hook_rig(8);
     for scan in [SCAN_LCTRL, SCAN_LALT, SCAN_LSHIFT, SCAN_F12] {
         let (verdict, count) = measured(|| local.core.on_keyboard(down(scan)));
@@ -323,6 +340,235 @@ fn a27_warmed_hook_callback_branches_allocate_zero() {
     assert_eq!(count, 0, "fake shift observation");
     let (_verdict, count) = measured(|| fake.core.on_keyboard(down(SCAN_F12)));
     assert_eq!(count, 0, "unarmed F12 first down");
+}
+
+/// A9/A11/A12/A26 extensions: the full-channel and disconnected fault
+/// classes on remote repeats and remote ups, and the re-entrancy fast path.
+#[test]
+fn a27_warmed_hook_fault_classes_on_repeats_ups_reentry_allocate_zero() {
+    positive_control();
+
+    // Full channel on a remote repeat.
+    let mut full_repeat = hook_rig(1);
+    let full_repeat_epoch = activate_hook(&mut full_repeat);
+    assert_eq!(
+        full_repeat.core.on_keyboard(down(SCAN_Q)),
+        Verdict::Suppress
+    );
+    let (verdict, count) = measured(|| full_repeat.core.on_keyboard(down(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress, "repeats stay suppressed");
+    assert_eq!(count, 0, "full-channel repeat fault path");
+    assert!(matches!(
+        full_repeat.core.mode(),
+        kvm_keyboard_route::HookMode::Latched(LatchReason::PublishFull)
+    ));
+    assert_eq!(drain_one(&mut full_repeat), 0);
+    assert!(full_repeat.route.is_drained(full_repeat_epoch));
+
+    // Full channel on a remote up.
+    let mut full_up = hook_rig(1);
+    let full_up_epoch = activate_hook(&mut full_up);
+    assert_eq!(full_up.core.on_keyboard(down(SCAN_Q)), Verdict::Suppress);
+    let (verdict, count) = measured(|| full_up.core.on_keyboard(up(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress, "remote ups stay suppressed");
+    assert_eq!(count, 0, "full-channel remote-up fault path");
+    assert!(matches!(
+        full_up.core.mode(),
+        kvm_keyboard_route::HookMode::Latched(LatchReason::PublishFull)
+    ));
+    assert_eq!(drain_one(&mut full_up), 0);
+    assert!(full_up.route.is_drained(full_up_epoch));
+
+    // Disconnected receiver on a remote repeat.
+    let mut gone_repeat = hook_rig(1);
+    let gone_repeat_epoch = activate_hook(&mut gone_repeat);
+    assert_eq!(
+        gone_repeat.core.on_keyboard(down(SCAN_Q)),
+        Verdict::Suppress
+    );
+    drop(gone_repeat.receiver);
+    let (verdict, count) = measured(|| gone_repeat.core.on_keyboard(down(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress);
+    assert_eq!(count, 0, "disconnected repeat fault path");
+    assert!(matches!(
+        gone_repeat.core.mode(),
+        kvm_keyboard_route::HookMode::Latched(LatchReason::PublishDisconnected)
+    ));
+    assert!(gone_repeat.route.is_drained(gone_repeat_epoch));
+
+    // Disconnected receiver on a remote up.
+    let mut gone_up = hook_rig(1);
+    let gone_up_epoch = activate_hook(&mut gone_up);
+    assert_eq!(gone_up.core.on_keyboard(down(SCAN_Q)), Verdict::Suppress);
+    drop(gone_up.receiver);
+    let (verdict, count) = measured(|| gone_up.core.on_keyboard(up(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress);
+    assert_eq!(count, 0, "disconnected remote-up fault path");
+    assert!(matches!(
+        gone_up.core.mode(),
+        kvm_keyboard_route::HookMode::Latched(LatchReason::PublishDisconnected)
+    ));
+    assert!(gone_up.route.is_drained(gone_up_epoch));
+
+    // External synthetic re-entry coverage requires the opt-in test-support
+    // build. The default production API has no setter for callback state.
+    #[cfg(feature = "test-support")]
+    {
+        // Re-entry on the warmed callback does no work.
+        let mut reentry = hook_rig(8);
+        let _reentry_epoch = activate_hook(&mut reentry);
+        reentry.core.sim_set_in_callback(true);
+        let (verdict, count) = measured(|| reentry.core.on_keyboard(down(SCAN_Q)));
+        assert_eq!(verdict, Verdict::PassLocal);
+        assert_eq!(count, 0, "re-entrancy fast path does no work");
+        assert_eq!(
+            reentry.core.signals_snapshot().latch,
+            Some(LatchReason::Reentered)
+        );
+        reentry.core.sim_set_in_callback(false);
+    }
+}
+
+/// A5/A6/A7 extensions: a local press's up passes locally, and chord
+/// updates fire while a remote key is held.
+#[test]
+fn a27_warmed_hook_local_ups_and_chord_while_remote_allocate_zero() {
+    positive_control();
+
+    // A local press's up passes locally (the Local-owner up branch; the
+    // Dropped-owner up branch ran in the Pause pair of the main test).
+    let mut local_pair = hook_rig(8);
+    let (_verdict, count) = measured(|| local_pair.core.on_keyboard(down(SCAN_Q)));
+    assert_eq!(count, 0, "local first down before activation");
+    let (verdict, count) = measured(|| local_pair.core.on_keyboard(up(SCAN_Q)));
+    assert_eq!(verdict, Verdict::PassLocal);
+    assert_eq!(count, 0, "local-owner up");
+
+    // Chord updates while a remote key is held, the chord firing, and the
+    // latched remote up that publishes nothing.
+    let mut remote_chord = hook_rig(8);
+    let remote_chord_epoch = activate_hook(&mut remote_chord);
+    let (verdict, count) = measured(|| remote_chord.core.on_keyboard(down(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress);
+    assert_eq!(count, 0, "remote first down");
+    assert_eq!(drain_one(&mut remote_chord), 0);
+    for scan in [SCAN_LCTRL, SCAN_LALT, SCAN_LSHIFT] {
+        let (verdict, count) = measured(|| remote_chord.core.on_keyboard(down(scan)));
+        assert_eq!(verdict, Verdict::Suppress);
+        assert_eq!(count, 0, "chord member while a remote key is held");
+        assert_eq!(drain_one(&mut remote_chord), 0);
+    }
+    let (verdict, count) = measured(|| remote_chord.core.on_keyboard(down(SCAN_F12)));
+    assert_eq!(verdict, Verdict::Suppress);
+    assert_eq!(count, 0, "chord fires while a remote key is held");
+    assert!(matches!(
+        remote_chord.core.mode(),
+        kvm_keyboard_route::HookMode::Latched(LatchReason::Emergency)
+    ));
+    let (verdict, count) = measured(|| remote_chord.core.on_keyboard(up(SCAN_Q)));
+    assert_eq!(verdict, Verdict::Suppress);
+    assert_eq!(count, 0, "remote up after the latch does no publish work");
+    assert!(remote_chord.route.is_drained(remote_chord_epoch));
+}
+
+/// The production clock on the same warmed branches: publication stamps,
+/// admission readings and cleanup deadlines all read one `StdClock` domain
+/// without allocating.
+#[test]
+fn a27_std_clock_warmed_branches_allocate_zero() {
+    positive_control();
+
+    // Hook: first down, repeat and up publish under the production clock.
+    let route = Gate::new().expect("gate");
+    let (sender, receiver) = mpsc::sync_channel::<EventSlot>(8);
+    let mut core = HookCore::new(
+        Arc::clone(&route),
+        StdPublisher::new(sender),
+        Arc::new(HookSignals::new()),
+        StdClock::new(),
+    );
+    let ack = core.on_command(HookCommand::Warmup);
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::HookAck::Warmup { ok: true }
+    ));
+    // Consume the warmup marker before measuring: only the warmed branches
+    // are pinned (the warmup publication itself is measured in `hook_rig`).
+    let slot = receiver.recv_timeout(Duration::from_secs(1));
+    assert!(matches!(slot, Ok(EventSlot::Warmup)));
+    let epoch = route.open().expect("open");
+    assert!(matches!(
+        core.on_command(HookCommand::Activate(epoch)),
+        kvm_keyboard_route::HookAck::Activated { applied: true }
+    ));
+    for event in [down(SCAN_Q), down(SCAN_Q), up(SCAN_Q)] {
+        let (verdict, count) = measured(|| core.on_keyboard(event));
+        assert_eq!(verdict, Verdict::Suppress);
+        assert_eq!(count, 0, "std-clock publish path");
+        let (_slot, count) = measured(|| receiver.recv_timeout(Duration::from_secs(1)));
+        assert_eq!(count, 0, "warmed std-clock receive");
+    }
+    route.close(epoch).expect("owner closes");
+    assert!(route.is_drained(epoch));
+
+    // Worker: forward press/release and the cleanup pass under the same
+    // clock domain (one `StdClock`, copied into the core and used for
+    // stamping), with a scheduling-robust age bound.
+    let worker_route = Gate::new().expect("route gate");
+    let cleanup = Gate::new().expect("cleanup gate");
+    let (sink, journal) = FakeSink::with_journal(&[]);
+    // One clock, copied (copies share the origin): the worker core and the
+    // message stamps read the same monotonic domain, as `prepare_threaded`
+    // arranges and `assemble` requires.
+    let stamp_clock = StdClock::new();
+    let worker_clock = stamp_clock;
+    let mut worker = WorkerCore::new(
+        engine_with_age(STD_CLOCK_MAX_AGE),
+        sink,
+        Arc::clone(&worker_route),
+        Arc::clone(&cleanup),
+        Arc::new(WorkerSignals::new()),
+        worker_clock,
+        CLEANUP_BUDGET,
+    );
+    let worker_epoch = worker_route.open().expect("open");
+    assert!(matches!(
+        worker.on_command(WorkerCommand::Activate { gate: worker_epoch }),
+        kvm_keyboard_route::WorkerAck::Activated {
+            applied: true,
+            held: 0
+        }
+    ));
+    for up in [false, true, false] {
+        let message = Published::reserve_on(
+            &worker_route,
+            worker_epoch,
+            WinScan::Plain(0x10),
+            key_of(USAGE_Q),
+            up,
+            stamp_clock.now(),
+        )
+        .expect("reserve");
+        let ((), count) = measured(|| worker.on_message(EventSlot::Published(message)));
+        assert_eq!(count, 0, "std-clock forward path");
+    }
+    // The final down stays held so the cleanup pass releases it under the
+    // same clock domain.
+    assert_eq!(worker.held_len(), 1);
+    let (ack, count) = measured(|| worker.on_command(WorkerCommand::Close(worker_epoch)));
+    assert!(matches!(ack, kvm_keyboard_route::WorkerAck::Closed { .. }));
+    assert_eq!(count, 0, "std-clock close");
+    let cleanup_epoch = cleanup.open().expect("cleanup epoch");
+    let (ack, count) = measured(|| worker.on_cleanup(cleanup_epoch));
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Clean,
+            held: 0
+        }
+    ));
+    assert_eq!(count, 0, "std-clock cleanup pass");
+    assert_eq!(journal.releases(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -359,29 +605,29 @@ fn a28_warmed_worker_forward_stale_drop_cleanup_allocate_zero() {
     ));
     assert_eq!(count, 0, "activation must not allocate");
     for up in [false, true] {
-        let reservation = route.reserve(epoch).expect("reserve");
-        let message = Published::new(
-            reservation,
+        let message = Published::reserve_on(
+            &route,
             epoch,
             WinScan::Plain(0x10),
             key_of(USAGE_Q),
             up,
             Timestamp::from_nanos(NOW),
-        );
+        )
+        .expect("reserve");
         let ((), count) = measured(|| worker.on_message(EventSlot::Published(message)));
         assert_eq!(count, 0, "warmup forward path must not allocate");
     }
 
     // Forward: a fresh press stays held.
-    let reservation = route.reserve(epoch).expect("reserve");
-    let message = Published::new(
-        reservation,
+    let message = Published::reserve_on(
+        &route,
         epoch,
         WinScan::Plain(0x30),
         key_of(USAGE_B),
         false,
         Timestamp::from_nanos(NOW),
-    );
+    )
+    .expect("reserve");
     let ((), count) = measured(|| worker.on_message(EventSlot::Published(message)));
     assert_eq!(count, 0, "forward down");
     assert_eq!(worker.held_len(), 1);
@@ -394,15 +640,15 @@ fn a28_warmed_worker_forward_stale_drop_cleanup_allocate_zero() {
     ));
     let other = Gate::new().expect("other gate");
     let other_epoch = other.open().expect("other epoch");
-    let reservation = other.reserve(other_epoch).expect("reserve");
-    let stale = Published::new(
-        reservation,
+    let stale = Published::reserve_on(
+        &other,
         other_epoch,
         WinScan::Plain(0x10),
         key_of(USAGE_Q),
         false,
         Timestamp::from_nanos(NOW),
-    );
+    )
+    .expect("reserve");
     let ((), count) = measured(|| worker.on_message(EventSlot::Published(stale)));
     assert_eq!(count, 0, "stale drop");
     assert_eq!(worker.held_len(), 1, "the held press survived");
@@ -418,6 +664,199 @@ fn a28_warmed_worker_forward_stale_drop_cleanup_allocate_zero() {
         }
     ));
     assert_eq!(count, 0, "cleanup pass must not allocate");
+}
+
+// ---------------------------------------------------------------------------
+// A28 additions: cleanup retries and failure classes, and engine faults,
+// over the warmed worker.
+// ---------------------------------------------------------------------------
+
+/// A warmed worker over exactly one held key: activate, deliver one down,
+/// close the route. Returns the worker (now in `Closing` with one held
+/// entry), both gates and the shared journal.
+fn held_worker(
+    script: &[Result<(), SinkError>],
+) -> (
+    WorkerCore<FakeSink, FakeClock>,
+    Arc<Gate>,
+    Arc<Gate>,
+    Arc<kvm_keyboard_route::SinkJournal>,
+) {
+    let route = Gate::new().expect("gate");
+    let cleanup = Gate::new().expect("cleanup gate");
+    let (sink, journal) = FakeSink::with_journal(script);
+    let mut worker = WorkerCore::new(
+        engine(),
+        sink,
+        Arc::clone(&route),
+        Arc::clone(&cleanup),
+        Arc::new(WorkerSignals::new()),
+        FakeClock::new(NOW),
+        CLEANUP_BUDGET,
+    );
+    let epoch = route.open().expect("open");
+    assert!(matches!(
+        worker.on_command(WorkerCommand::Activate { gate: epoch }),
+        kvm_keyboard_route::WorkerAck::Activated {
+            applied: true,
+            held: 0
+        }
+    ));
+    let message = Published::reserve_on(
+        &route,
+        epoch,
+        WinScan::Plain(0x10),
+        key_of(USAGE_Q),
+        false,
+        Timestamp::from_nanos(NOW),
+    )
+    .expect("reserve");
+    worker.on_message(EventSlot::Published(message));
+    assert_eq!(worker.held_len(), 1);
+    assert!(matches!(
+        worker.on_command(WorkerCommand::Close(epoch)),
+        kvm_keyboard_route::WorkerAck::Closed { .. }
+    ));
+    (worker, route, cleanup, journal)
+}
+
+#[test]
+fn a28_warmed_worker_cleanup_retry_and_attempt_bound_allocate_zero() {
+    positive_control();
+
+    // The first release attempt is rejected, the second confirms.
+    let (mut worker, _route, cleanup, journal) =
+        held_worker(&[Ok(()), Err(SinkError::NativeRejected), Ok(())]);
+    let cleanup_epoch = cleanup.open().expect("cleanup epoch");
+    let (ack, count) = measured(|| worker.on_cleanup(cleanup_epoch));
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Clean,
+            held: 0
+        }
+    ));
+    assert_eq!(count, 0, "retrying cleanup must not allocate");
+    assert_eq!(journal.errors(), 1);
+    assert_eq!(journal.releases(), 1);
+
+    // Every attempt rejected: the pass stops after exactly three attempts
+    // per control and reports Incomplete with the entry retained.
+    let (mut worker, _route, cleanup, journal) = held_worker(&[
+        Ok(()),
+        Err(SinkError::NativeRejected),
+        Err(SinkError::NativeRejected),
+        Err(SinkError::NativeRejected),
+    ]);
+    let cleanup_epoch = cleanup.open().expect("cleanup epoch");
+    let (ack, count) = measured(|| worker.on_cleanup(cleanup_epoch));
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Incomplete,
+            held: 1
+        }
+    ));
+    assert_eq!(count, 0, "attempt-bounded cleanup must not allocate");
+    assert_eq!(journal.errors(), 3, "exactly three failed attempts");
+    assert_eq!(journal.releases(), 0);
+    assert_eq!(journal.calls(), 4, "one down effect plus three attempts");
+}
+
+#[test]
+fn a28_warmed_worker_cleanup_failure_classes_allocate_zero() {
+    positive_control();
+
+    // StaleReservation stops the pass at once: no retry, entry retained.
+    let (mut worker, _route, cleanup, journal) =
+        held_worker(&[Ok(()), Err(SinkError::StaleReservation)]);
+    let cleanup_epoch = cleanup.open().expect("cleanup epoch");
+    let (ack, count) = measured(|| worker.on_cleanup(cleanup_epoch));
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Incomplete,
+            held: 1
+        }
+    ));
+    assert_eq!(count, 0, "stale-stopped cleanup must not allocate");
+    assert_eq!(
+        journal.calls(),
+        2,
+        "exactly one release attempt: stale authority is never retried"
+    );
+    assert_eq!(journal.releases(), 0);
+
+    // UnsupportedKey on the release path faults the worker and stops the
+    // pass.
+    let (mut worker, _route, cleanup, journal) =
+        held_worker(&[Ok(()), Err(SinkError::UnsupportedKey)]);
+    let cleanup_epoch = cleanup.open().expect("cleanup epoch");
+    let (ack, count) = measured(|| worker.on_cleanup(cleanup_epoch));
+    assert!(matches!(
+        ack,
+        kvm_keyboard_route::WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Incomplete,
+            held: 1
+        }
+    ));
+    assert_eq!(count, 0, "faulted cleanup must not allocate");
+    assert_eq!(journal.releases(), 0);
+    assert_eq!(
+        worker.signals_snapshot().fault,
+        Some(WorkerFault::EffectUnsupported)
+    );
+}
+
+#[test]
+fn a28_warmed_worker_engine_faults_allocate_zero() {
+    positive_control();
+
+    for (at, expected) in [
+        (
+            Timestamp::from_nanos(NOW + 5_000),
+            WorkerFault::Engine(kvm_keyboard_route::FaultReason::FutureTimestamp),
+        ),
+        (
+            Timestamp::from_nanos(NOW - MAX_AGE - 1),
+            WorkerFault::Engine(kvm_keyboard_route::FaultReason::ExcessiveAge),
+        ),
+    ] {
+        let route = Gate::new().expect("gate");
+        let cleanup = Gate::new().expect("cleanup gate");
+        let (sink, journal) = FakeSink::with_journal(&[]);
+        let mut worker = WorkerCore::new(
+            engine(),
+            sink,
+            Arc::clone(&route),
+            Arc::clone(&cleanup),
+            Arc::new(WorkerSignals::new()),
+            FakeClock::new(NOW),
+            CLEANUP_BUDGET,
+        );
+        let epoch = route.open().expect("open");
+        assert!(matches!(
+            worker.on_command(WorkerCommand::Activate { gate: epoch }),
+            kvm_keyboard_route::WorkerAck::Activated {
+                applied: true,
+                held: 0
+            }
+        ));
+        let message = Published::reserve_on(
+            &route,
+            epoch,
+            WinScan::Plain(0x10),
+            key_of(USAGE_Q),
+            false,
+            at,
+        )
+        .expect("reserve");
+        let ((), count) = measured(|| worker.on_message(EventSlot::Published(message)));
+        assert_eq!(count, 0, "admission fault path");
+        assert_eq!(worker.route(), WorkerRoute::Faulted(expected));
+        assert_eq!(journal.calls(), 0, "the event was never submitted");
+        assert_eq!(route.snapshot().mode, kvm_keyboard_route::GateMode::Faulted);
+    }
 }
 
 /// The counting allocator also guards the session-level warmup handshake on

@@ -329,6 +329,15 @@ pub struct HookCore<P: Publisher, C: Clock> {
 
 impl<P: Publisher, C: Clock> HookCore<P, C> {
     /// Builds a local-mode core with a fresh press ledger.
+    ///
+    /// # Clock domain
+    ///
+    /// `clock` must read the same monotonic domain as the worker core's
+    /// clock and the owning session's clock: H's publication stamps, W's
+    /// admission `now` readings and the owner's drain and cleanup deadlines
+    /// all compare readings of one clock.
+    /// [`crate::session::prepare_threaded`] clones one `StdClock` into both
+    /// cores and the owner for exactly this reason.
     #[must_use]
     pub fn new(gate: Arc<Gate>, publisher: P, signals: Arc<HookSignals>, clock: C) -> Self {
         Self::new_with_ledger(
@@ -344,6 +353,11 @@ impl<P: Publisher, C: Clock> HookCore<P, C> {
     /// (ADR 0011 §5 stale-entry policy). The ledger is never reset here;
     /// stale entries keep their consequences for exactly one press cycle per
     /// key.
+    ///
+    /// # Clock domain
+    ///
+    /// Same requirement as [`HookCore::new`]: one monotonic domain shared
+    /// with the worker core and the owner.
     #[must_use]
     pub fn new_with_ledger(
         gate: Arc<Gate>,
@@ -570,14 +584,23 @@ impl<P: Publisher, C: Clock> HookCore<P, C> {
         if matches!(self.mode, HookMode::Latched(_)) {
             return None;
         }
-        let was_active = matches!(self.mode, HookMode::Active { .. });
-        if let HookMode::Active { epoch } = self.mode {
+        let active_epoch = match self.mode {
+            HookMode::Active { epoch } => Some(epoch),
+            HookMode::Local | HookMode::Latched(_) => None,
+        };
+        // L5: record the latch in the shared signals before faulting the
+        // gate. An owner that observes the faulted gate must always find the
+        // latch reason that explains it — the owner's retirement reason
+        // comes from the signals latch, and a fault-first order could be
+        // observed with the gate faulted but no latch recorded yet.
+        self.latch(LatchReason::Emergency);
+        if let Some(epoch) = active_epoch {
             // Best-effort, exactly once. A rejection means the owner's close
             // or fault won the race; the H latch still holds.
             let _ = self.gate.fault(epoch);
         }
-        self.latch(LatchReason::Emergency);
         self.signals.add_emergency();
+        let was_active = active_epoch.is_some();
         let owner = if was_active {
             Owner::Dropped
         } else {
@@ -644,11 +667,15 @@ impl<P: Publisher, C: Clock> HookCore<P, C> {
         self.signals.record_latch(reason);
     }
 
-    /// Simulates the re-entrancy guard state for A26: sets or clears the
+    /// Simulates the re-entrancy guard state for A26/A27: sets or clears the
     /// in-callback flag exactly as a nested `on_keyboard` on the hook thread
-    /// would observe it. Test-only.
-    #[cfg(test)]
-    pub(crate) fn sim_set_in_callback(&mut self, entered: bool) {
+    /// would observe it. Test-only seam — the counting-allocator test binary
+    /// lives outside the crate, so it cannot reach a crate-private seam; the
+    /// flag only forces the re-entry disposition and is never part of the
+    /// native adapter contract.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sim_set_in_callback(&mut self, entered: bool) {
         self.in_callback = entered;
     }
 

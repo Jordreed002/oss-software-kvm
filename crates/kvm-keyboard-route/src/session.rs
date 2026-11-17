@@ -8,6 +8,11 @@
 //! through `Gate::is_drained`, cleanup under a dedicated gate, teardown with
 //! bounded joins and honestly reported gaps).
 //!
+//! The threaded transports correlate every acknowledgement with a checked,
+//! never-reused command id: a late acknowledgement of an earlier, abandoned
+//! command is discarded and can never confirm a later `Stop` or `Close`
+//! ([`await_ack`]).
+//!
 //! The owner's deadlines are [`kvm_foundation::Timestamp`] readings of an
 //! injected [`Clock`], so every deadline path is deterministically testable;
 //! `StdClock` is the production adapter.
@@ -35,6 +40,16 @@ use crate::worker_core::{
 
 /// A readable, injectable monotonic clock. Readings are host-local
 /// nanoseconds; deadlines compare readings of one clock only.
+///
+/// # Same clock domain
+///
+/// One session is one clock domain: H's publication stamps, W's admission
+/// `now` readings and the owner's drain and cleanup deadlines must be
+/// comparable readings of a single clock. [`prepare_threaded`] constructs
+/// one [`StdClock`] and clones it into both cores and the owner; an
+/// assembler of custom sides carries the same obligation. Supplying a
+/// clock whose origin differs from the cores' clocks voids every age
+/// check and deadline comparison built on its readings.
 pub trait Clock: Send {
     /// Returns the current reading.
     fn now(&self) -> Timestamp;
@@ -163,6 +178,19 @@ pub trait WorkerSide: Send {
     /// Returns the transport failure; see [`SideError`].
     fn send(&mut self, command: WorkerCommand) -> Result<WorkerAck, SideError>;
 
+    /// Sends the cleanup command and awaits its acknowledgement under the
+    /// owner's cleanup deadline rather than the side's generic ack timeout:
+    /// the worker's whole synchronous pass is bounded by that deadline, so
+    /// waiting longer than it cannot produce a newer answer. Direct sides
+    /// apply the command in place; the threaded side clamps its wait to
+    /// `min(ack_timeout, cleanup_budget)`.
+    ///
+    /// # Errors
+    /// Returns the transport failure; see [`SideError`].
+    fn send_cleanup(&mut self, cleanup: Epoch) -> Result<WorkerAck, SideError> {
+        self.send(WorkerCommand::Cleanup(cleanup))
+    }
+
     /// A redacted snapshot of the worker signals.
     fn signals(&self) -> WorkerSignalsSnapshot;
 
@@ -175,6 +203,64 @@ pub trait WorkerSide: Send {
 
     /// Bounded join of the side's thread, if it has one.
     fn join(&mut self) -> JoinStatus;
+}
+
+/// Correlation verdict of one received acknowledgement against the awaited
+/// command id. Ids come from a monotonic per-side counter and are never
+/// reused, so a smaller id can only be a late acknowledgement of an earlier,
+/// abandoned command, and a larger id is impossible without a protocol
+/// breach.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AckCorrelation {
+    /// The acknowledgement of the awaited command.
+    Match,
+    /// A late acknowledgement of an abandoned earlier command: discard it.
+    Late,
+    /// An acknowledgement for a command this side never sent: fail closed.
+    Unsolicited,
+}
+
+pub(crate) const fn correlate_ack(awaited: u64, received: u64) -> AckCorrelation {
+    if received == awaited {
+        AckCorrelation::Match
+    } else if received < awaited {
+        AckCorrelation::Late
+    } else {
+        AckCorrelation::Unsolicited
+    }
+}
+
+/// Waits for the acknowledgement of command `id`, discarding late
+/// acknowledgements of earlier abandoned commands (each abandoned send
+/// leaves at most one queued entry, and the acknowledgement channel is
+/// itself bounded, so the stale backlog can never grow without limit) and
+/// failing closed on an unsolicited id. The total wait stays bounded by
+/// `budget` no matter how many stale entries are drained on the way.
+///
+/// # Errors
+/// Returns [`SideError::Timeout`] when `budget` elapses first,
+/// [`SideError::Closed`] when the peer is gone or an unsolicited id
+/// arrives; see [`SideError`].
+pub(crate) fn await_ack<T>(
+    acks: &Receiver<(u64, T)>,
+    id: u64,
+    budget: Duration,
+) -> Result<T, SideError> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match acks.recv_timeout(remaining) {
+            Ok((seen, ack)) => match correlate_ack(id, seen) {
+                AckCorrelation::Match => return Ok(ack),
+                // Discard the late acknowledgement of an abandoned command
+                // and keep waiting within the same total budget.
+                AckCorrelation::Late => {}
+                AckCorrelation::Unsolicited => return Err(SideError::Closed),
+            },
+            Err(RecvTimeoutError::Timeout) => return Err(SideError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => return Err(SideError::Closed),
+        }
+    }
 }
 
 /// A synchronous, in-place hook side: commands apply immediately on the
@@ -304,41 +390,57 @@ impl<S: Sink, C: Clock> fmt::Debug for DirectWorkerSide<S, C> {
 
 /// Threaded hook side: the core runs on its own thread, processing owner
 /// commands and (software-only) fed raw events; 0011b replaces the feed with
-/// the real hook.
+/// the real hook. Commands travel with a never-reused id and acknowledgements
+/// are matched against it, so a late ack of an abandoned command can never
+/// confirm a later one.
 pub struct ThreadedHookSide {
     gate: Arc<Gate>,
     signals: Arc<HookSignals>,
-    commands: SyncSender<HookCommand>,
-    acks: Receiver<HookAck>,
+    commands: SyncSender<(u64, HookCommand)>,
+    acks: Receiver<(u64, HookAck)>,
     ready: Receiver<()>,
     feed: SyncSender<RawKeyboard>,
     done: Receiver<()>,
+    next_command_id: u64,
     ack_timeout: Duration,
     join_timeout: Duration,
+}
+
+impl ThreadedHookSide {
+    /// Allocates the next never-reused command id. A send whose command
+    /// could not be queued burns its id (ids only grow; a burned id is never
+    /// acknowledged), which keeps every live id distinct for the ack match.
+    fn next_id(&mut self) -> Result<u64, SideError> {
+        let id = self
+            .next_command_id
+            .checked_add(1)
+            .ok_or(SideError::Closed)?;
+        self.next_command_id = id;
+        Ok(id)
+    }
 }
 
 impl HookSide for ThreadedHookSide {
     fn send(&mut self, command: HookCommand) -> Result<HookAck, SideError> {
         if matches!(command, HookCommand::Warmup) {
             // H warmed at thread startup and signalled readiness after the
-            // worker acknowledged the event-channel warmup.
+            // worker acknowledged the event-channel warmup. This rendezvous
+            // is one-shot and precedes every command, so no later command
+            // can be confirmed by it.
             return match self.ready.recv_timeout(self.ack_timeout) {
                 Ok(()) => Ok(HookAck::Warmup { ok: true }),
                 Err(RecvTimeoutError::Timeout) => Err(SideError::Timeout),
                 Err(RecvTimeoutError::Disconnected) => Err(SideError::Closed),
             };
         }
+        let id = self.next_id()?;
         self.commands
-            .try_send(command)
+            .try_send((id, command))
             .map_err(|error| match error {
                 TrySendError::Full(_) => SideError::Busy,
                 TrySendError::Disconnected(_) => SideError::Closed,
             })?;
-        match self.acks.recv_timeout(self.ack_timeout) {
-            Ok(ack) => Ok(ack),
-            Err(RecvTimeoutError::Timeout) => Err(SideError::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(SideError::Closed),
-        }
+        await_ack(&self.acks, id, self.ack_timeout)
     }
 
     fn signals(&self) -> HookSignalsSnapshot {
@@ -380,30 +482,57 @@ impl fmt::Debug for ThreadedHookSide {
 
 /// Threaded worker side: the core runs on its own thread with the §4 loop
 /// (`try_recv` control, then `recv_timeout(tick)` on the event channel).
+/// Commands travel with a never-reused id and acknowledgements are matched
+/// against it, so a late ack of an abandoned command (for example a cleanup
+/// whose bounded wait expired) can never confirm a later `Stop` or `Close`.
 pub struct ThreadedWorkerSide {
     route_gate: Arc<Gate>,
     cleanup_gate: Arc<Gate>,
     signals: Arc<WorkerSignals>,
-    commands: SyncSender<WorkerCommand>,
-    acks: Receiver<WorkerAck>,
+    commands: SyncSender<(u64, WorkerCommand)>,
+    acks: Receiver<(u64, WorkerAck)>,
     done: Receiver<()>,
+    next_command_id: u64,
     ack_timeout: Duration,
+    cleanup_ack_timeout: Duration,
     join_timeout: Duration,
 }
 
-impl WorkerSide for ThreadedWorkerSide {
-    fn send(&mut self, command: WorkerCommand) -> Result<WorkerAck, SideError> {
+impl ThreadedWorkerSide {
+    /// Allocates the next never-reused command id; see
+    /// [`ThreadedHookSide::next_id`] for the burned-id rule.
+    fn next_id(&mut self) -> Result<u64, SideError> {
+        let id = self
+            .next_command_id
+            .checked_add(1)
+            .ok_or(SideError::Closed)?;
+        self.next_command_id = id;
+        Ok(id)
+    }
+
+    fn send_bounded(
+        &mut self,
+        command: WorkerCommand,
+        wait: Duration,
+    ) -> Result<WorkerAck, SideError> {
+        let id = self.next_id()?;
         self.commands
-            .try_send(command)
+            .try_send((id, command))
             .map_err(|error| match error {
                 TrySendError::Full(_) => SideError::Busy,
                 TrySendError::Disconnected(_) => SideError::Closed,
             })?;
-        match self.acks.recv_timeout(self.ack_timeout) {
-            Ok(ack) => Ok(ack),
-            Err(RecvTimeoutError::Timeout) => Err(SideError::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(SideError::Closed),
-        }
+        await_ack(&self.acks, id, wait)
+    }
+}
+
+impl WorkerSide for ThreadedWorkerSide {
+    fn send(&mut self, command: WorkerCommand) -> Result<WorkerAck, SideError> {
+        self.send_bounded(command, self.ack_timeout)
+    }
+
+    fn send_cleanup(&mut self, cleanup: Epoch) -> Result<WorkerAck, SideError> {
+        self.send_bounded(WorkerCommand::Cleanup(cleanup), self.cleanup_ack_timeout)
     }
 
     fn signals(&self) -> WorkerSignalsSnapshot {
@@ -453,18 +582,29 @@ where
     let cleanup_gate = worker_core.cleanup_gate();
     let worker_signals = worker_core.signals_handle();
 
-    let (hook_commands_tx, hook_commands_rx) = controlled_channel::<HookCommand>(config);
-    let (hook_acks_tx, hook_acks_rx) = std::sync::mpsc::channel::<HookAck>();
+    let (hook_commands_tx, hook_commands_rx) = controlled_channel::<(u64, HookCommand)>(config);
+    // Bounded acknowledgement queues (the control capacity): an ack
+    // backlog can never grow without limit, and the core threads never
+    // block on a full queue. A dropped ack can only be one whose await
+    // already expired or was abandoned — the owner awaits one command at
+    // a time and drains stale ids on the next await, so losing an entry
+    // just fails that later bounded wait closed.
+    let (hook_acks_tx, hook_acks_rx) = controlled_channel::<(u64, HookAck)>(config);
     let (hook_done_tx, hook_done_rx) = std::sync::mpsc::channel::<()>();
     let (hook_ready_tx, hook_ready_rx) = std::sync::mpsc::channel::<()>();
     let (feed_tx, feed_rx) = std::sync::mpsc::sync_channel::<RawKeyboard>(config.event_capacity);
-    let (worker_commands_tx, worker_commands_rx) = controlled_channel::<WorkerCommand>(config);
-    let (worker_acks_tx, worker_acks_rx) = std::sync::mpsc::channel::<WorkerAck>();
+    let (worker_commands_tx, worker_commands_rx) =
+        controlled_channel::<(u64, WorkerCommand)>(config);
+    let (worker_acks_tx, worker_acks_rx) = controlled_channel::<(u64, WorkerAck)>(config);
     let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel::<()>();
     let (warmup_tx, warmup_rx) = std::sync::mpsc::channel::<()>();
 
     let tick = config.worker_tick;
     let ack_timeout = config.ack_timeout;
+    // The owner's cleanup wait budget: the worker's whole synchronous pass
+    // is bounded by the cleanup deadline, so the ack wait never exceeds it
+    // (and still respects a smaller generic ack timeout).
+    let cleanup_ack_timeout = ack_timeout.min(Duration::from_nanos(config.cleanup_budget_nanos));
 
     // W: startup warmup is a blocking receive on both receivers, then the
     // pass-off loop of §4.
@@ -513,6 +653,7 @@ where
             ready: hook_ready_rx,
             feed: feed_tx,
             done: hook_done_rx,
+            next_command_id: 0,
             ack_timeout,
             join_timeout: config.join_timeout,
         },
@@ -523,7 +664,9 @@ where
             commands: worker_commands_tx,
             acks: worker_acks_rx,
             done: worker_done_rx,
+            next_command_id: 0,
             ack_timeout,
+            cleanup_ack_timeout,
             join_timeout: config.join_timeout,
         },
     )
@@ -532,13 +675,16 @@ where
 /// The W thread's channel ends, moved into the thread.
 struct WorkerChannels {
     events: Receiver<EventSlot>,
-    commands: Receiver<WorkerCommand>,
-    acks: std::sync::mpsc::Sender<WorkerAck>,
+    commands: Receiver<(u64, WorkerCommand)>,
+    acks: SyncSender<(u64, WorkerAck)>,
     done: std::sync::mpsc::Sender<()>,
     warmup: std::sync::mpsc::Sender<()>,
 }
 
-/// The W thread body: warmup handshake, then the §4 loop.
+/// The W thread body: warmup handshake, then the §4 loop. Every
+/// acknowledgement carries the id of the command that produced it, and is
+/// queued non-blocking: a full bounded ack queue drops the entry rather
+/// than stalling this thread against `Stop`.
 fn worker_thread_main<S, C>(
     mut core: WorkerCore<S, C>,
     channels: WorkerChannels,
@@ -556,27 +702,30 @@ fn worker_thread_main<S, C>(
         warmup,
     } = channels;
     let started = match commands.recv_timeout(ack_timeout) {
-        Ok(WorkerCommand::Warmup) => match events.recv_timeout(ack_timeout) {
+        Ok((id, WorkerCommand::Warmup)) => match events.recv_timeout(ack_timeout) {
             Ok(slot) => {
                 core.on_message(slot);
-                warmup.send(()).is_ok()
+                warmup.send(()).is_ok().then_some(id)
             }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => false,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
         },
-        _ => false,
+        Ok((_, _)) | Err(_) => None,
     };
-    if !started {
+    let Some(warmup_id) = started else {
         let _ = done.send(());
         return;
-    }
-    let _ = acks.send(WorkerAck::Warmup {
-        held: core.held_len(),
-    });
+    };
+    let _ = acks.try_send((
+        warmup_id,
+        WorkerAck::Warmup {
+            held: core.held_len(),
+        },
+    ));
     loop {
         match commands.try_recv() {
-            Ok(command) => {
+            Ok((id, command)) => {
                 let ack = core.on_command(command);
-                let _ = acks.send(ack);
+                let _ = acks.try_send((id, ack));
                 if matches!(command, WorkerCommand::Stop) {
                     break;
                 }
@@ -594,8 +743,8 @@ fn worker_thread_main<S, C>(
 
 /// The H thread's channel ends, moved into the thread.
 struct HookChannels {
-    commands: Receiver<HookCommand>,
-    acks: std::sync::mpsc::Sender<HookAck>,
+    commands: Receiver<(u64, HookCommand)>,
+    acks: SyncSender<(u64, HookAck)>,
     done: std::sync::mpsc::Sender<()>,
     ready: std::sync::mpsc::Sender<()>,
     warmup_ack: Receiver<()>,
@@ -603,7 +752,10 @@ struct HookChannels {
 }
 
 /// The H thread body: warmup publication and acknowledgement wait, then the
-/// command loop with the software-only raw event feed.
+/// command loop with the software-only raw event feed. Every acknowledgement
+/// carries the id of the command that produced it, and is queued
+/// non-blocking: a full bounded ack queue drops the entry rather than
+/// stalling this thread against `Stop`.
 fn hook_thread_main<P, C>(
     mut core: HookCore<P, C>,
     channels: HookChannels,
@@ -631,9 +783,9 @@ fn hook_thread_main<P, C>(
     let _ = ready.send(());
     loop {
         match commands.recv_timeout(tick) {
-            Ok(command) => {
+            Ok((id, command)) => {
                 let ack = core.on_command(command);
-                let _ = acks.send(ack);
+                let _ = acks.try_send((id, ack));
                 if matches!(command, HookCommand::Stop) {
                     break;
                 }
@@ -650,6 +802,15 @@ fn hook_thread_main<P, C>(
 
 fn controlled_channel<T>(config: &SessionConfig) -> (SyncSender<T>, Receiver<T>) {
     std::sync::mpsc::sync_channel(config.control_capacity)
+}
+
+/// Stops both sides in reverse spawn order (hook, then worker) with
+/// bounded joins; used by every prepare-failure path.
+fn stop_sides<H: HookSide, W: WorkerSide>(hook: &mut H, worker: &mut W) {
+    let _ = hook.send(HookCommand::Stop);
+    let _ = worker.send(WorkerCommand::Stop);
+    let _ = hook.join();
+    let _ = worker.join();
 }
 
 /// Why a session retired. Terminal: a retired session never reopens; only
@@ -788,6 +949,9 @@ pub enum PrepareError {
     EngineCapacityWrong,
     /// A gate identity could not be allocated.
     GateConstruction,
+    /// The hook and worker sides are not wired over one shared route gate
+    /// with a distinct dedicated cleanup gate (miswired transports).
+    GateMiswired,
     /// The worker side failed warmup.
     WorkerWarmup,
     /// The hook side failed warmup.
@@ -884,21 +1048,41 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     /// `Ready`. On failure the sides are stopped (hook first, then worker —
     /// the reverse of spawn order) and the error is returned.
     ///
+    /// # Same clock domain
+    ///
+    /// `clock` must read the same monotonic domain as the clock injected
+    /// into both cores: H stamps publications, W reads admission `now`, and
+    /// this owner compares every drain and cleanup deadline against
+    /// readings of one clock. Supplying a clock whose origin differs from
+    /// the cores' clocks voids every deadline comparison in this session.
+    /// [`prepare_threaded`] constructs one [`StdClock`] and clones it into
+    /// both cores and the owner for exactly this reason.
+    ///
     /// # Errors
-    /// Returns the first warmup failure; see [`PrepareError`].
+    /// Returns the wiring or first warmup failure; see [`PrepareError`].
     pub fn assemble(
         config: SessionConfig,
         clock: C,
-        hook: H,
-        worker: W,
+        mut hook: H,
+        mut worker: W,
     ) -> Result<Self, PrepareError> {
-        let route_gate = hook.route_gate();
+        let hook_route = hook.route_gate();
+        let worker_route = worker.route_gate();
         let cleanup_gate = worker.cleanup_gate();
+        // M3: both cores must fault and reserve on one shared route gate,
+        // and the cleanup gate must be a distinct gate. A hook on a
+        // different route would publish under epochs the worker never
+        // accepts; a cleanup gate shared with the route would spend route
+        // authority on cleanup releases.
+        if !Arc::ptr_eq(&hook_route, &worker_route) || Arc::ptr_eq(&worker_route, &cleanup_gate) {
+            stop_sides(&mut hook, &mut worker);
+            return Err(PrepareError::GateMiswired);
+        }
         let mut session = Self {
             state: SessionState::Unprepared,
             hook,
             worker,
-            route_gate,
+            route_gate: worker_route,
             cleanup_gate,
             clock,
             config,
@@ -922,10 +1106,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
     }
 
     fn stop_sides_for_prepare_failure(&mut self) {
-        let _ = self.hook.send(HookCommand::Stop);
-        let _ = self.worker.send(WorkerCommand::Stop);
-        let _ = self.hook.join();
-        let _ = self.worker.join();
+        stop_sides(&mut self.hook, &mut self.worker);
     }
 
     /// The current state.
@@ -1117,11 +1298,25 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         Ok(self.state)
     }
 
-    /// Advances the lifecycle one non-blocking step (the threaded cleanup
-    /// acknowledgement is bounded by the side's ack timeout). Returns the
-    /// state after the step.
+    /// Advances the lifecycle one non-blocking step. In `Active` the step
+    /// observes the shared latch/fault signals and begins the fault path
+    /// automatically when either core has latched or faulted; the drain,
+    /// cleanup and retirement then proceed through the normal pump sequence.
+    /// The threaded cleanup acknowledgement is bounded by the owner's
+    /// cleanup deadline, not the side's generic ack timeout.
     pub fn pump(&mut self) -> SessionState {
         match self.state {
+            SessionState::Active { .. } => {
+                // M2: a latched hook or faulted worker observed while
+                // active must not wait for an owner-initiated close: begin
+                // the fault close here, and let the following pumps drain,
+                // clean up and retire.
+                self.observe_latches();
+                if self.retire_reason.is_some() {
+                    let _ = self.begin_close(CloseCause::Fault);
+                }
+                self.state
+            }
             SessionState::Draining { gate, deadline, .. } => {
                 if !self.route_gate.is_drained(gate) {
                     if self.clock.now().as_nanos() >= deadline.as_nanos() {
@@ -1135,8 +1330,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                     self.retire(RetireReason::GateRejected);
                     return self.state;
                 };
-                if let Ok(WorkerAck::Cleanup { outcome, held }) =
-                    self.worker.send(WorkerCommand::Cleanup(cleanup))
+                if let Ok(WorkerAck::Cleanup { outcome, held }) = self.worker.send_cleanup(cleanup)
                 {
                     self.last_held = held;
                     if matches!(outcome, CleanupOutcome::Incomplete) {
@@ -1156,9 +1350,34 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
                         deadline,
                     };
                 } else {
+                    // M1: the cleanup dispatch was not acknowledged
+                    // (transport failure or the bounded cleanup wait
+                    // expiring). The cleanup epoch is open and the worker
+                    // may already hold cleanup reservations: close the
+                    // epoch — which is how the owner stops a worker that
+                    // has not reported — then wait the bounded cleanup
+                    // drain before retiring, so a retirement can never run
+                    // ahead of an in-flight cleanup guard. The drain
+                    // deadline expires into `CleanupDrainTimeout`; a
+                    // confirmed drain retires with the observed reason.
                     self.observe_latches();
-                    let reason = self.retire_reason.unwrap_or(RetireReason::SideClosed);
-                    self.retire(reason);
+                    self.retire_reason.get_or_insert(RetireReason::SideClosed);
+                    if self.cleanup_gate.close(cleanup).is_err() {
+                        // The epoch already left Open (a racing fault or
+                        // editor); fail the gate closed either way.
+                        let _ = self.cleanup_gate.fault(cleanup);
+                    }
+                    let deadline = Timestamp::from_nanos(
+                        self.clock
+                            .now()
+                            .as_nanos()
+                            .saturating_add(self.config.cleanup_drain_budget_nanos),
+                    );
+                    self.state = SessionState::Cleaning {
+                        cleanup,
+                        faulted: true,
+                        deadline,
+                    };
                 }
                 self.state
             }
@@ -1201,8 +1420,11 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
 
     /// Tears the session down: close, drain and cleanup if active; stop the
     /// hook side, then the worker side (reverse of spawn order); bounded
-    /// joins. Missed confirmations are reported as `TeardownIncomplete`,
-    /// never hidden.
+    /// joins. A drain or cleanup that could not settle before the joins
+    /// retires the session with its matching timeout reason (`DrainTimeout`
+    /// or `CleanupDrainTimeout`), reported in the final state rather than
+    /// hidden behind `Stopped`. Missed stop/join confirmations outrank the
+    /// retirement and are reported as `TeardownIncomplete`.
     pub fn teardown(&mut self) -> SessionState {
         match self.state {
             SessionState::Unprepared => {
@@ -1222,11 +1444,19 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
             }
             SessionState::Ready | SessionState::Retired(_) => {}
         }
-        if matches!(
-            self.state,
-            SessionState::Draining { .. } | SessionState::Cleaning { .. }
-        ) {
-            self.retire(RetireReason::DrainTimeout);
+        let mut forced: Option<RetireReason> = None;
+        match self.state {
+            SessionState::Draining { .. } => {
+                self.retire(RetireReason::DrainTimeout);
+                forced = Some(RetireReason::DrainTimeout);
+            }
+            // L4: a cleanup drain that never confirmed is a cleanup
+            // timeout, never a route-drain timeout.
+            SessionState::Cleaning { .. } => {
+                self.retire(RetireReason::CleanupDrainTimeout);
+                forced = Some(RetireReason::CleanupDrainTimeout);
+            }
+            _ => {}
         }
         let hook_stopped = self.hook.send(HookCommand::Stop).is_ok();
         let worker_stopped = self.worker.send(WorkerCommand::Stop).is_ok();
@@ -1245,7 +1475,7 @@ impl<H: HookSide, W: WorkerSide, C: Clock> KeyboardSession<H, W, C> {
         };
         self.state = match gap {
             Some(gap) => SessionState::TeardownIncomplete(gap),
-            None => SessionState::Stopped,
+            None => forced.map_or(SessionState::Stopped, SessionState::Retired),
         };
         self.state
     }
@@ -1288,6 +1518,13 @@ const SETTLE_PUMP_BOUND: usize = 512;
 /// sink: fresh gates, warmed channels, W spawned before H, warmup handshake
 /// completed. This is the closest 0011a gets to a production constructor; a
 /// native sink lands with 0011b.
+///
+/// # Clock domain
+///
+/// Exactly one [`StdClock`] is constructed here and cloned into the hook
+/// core, the worker core and the owner, so H's publication stamps, W's
+/// admission `now` readings and every owner deadline compare readings of
+/// one monotonic domain; see [`KeyboardSession::assemble`].
 ///
 /// # Caller uniqueness obligations
 ///

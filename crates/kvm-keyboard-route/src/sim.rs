@@ -12,7 +12,7 @@ use kvm_foundation::Timestamp;
 use kvm_input_engine::{InstanceId, MaxEventAge, PeerId};
 use kvm_input_windows::INJECTION_TAG;
 use kvm_keymap::{HidKey, WinScan};
-use kvm_session_gate::{Epoch, Gate, Mode as GateMode, Rejected};
+use kvm_session_gate::{Epoch, Gate, Mode as GateMode, Rejected, Reservation};
 
 use crate::hook_core::classify_rejection;
 use crate::hook_core::{
@@ -268,7 +268,9 @@ fn direct_session() -> DirectSession {
     )
 }
 
-fn active_epoch(session: &DirectSession) -> Epoch {
+fn active_epoch<H: crate::session::HookSide, W: WorkerSide, C: crate::session::Clock>(
+    session: &KeyboardSession<H, W, C>,
+) -> Epoch {
     match session.state() {
         SessionState::Active { gate } => gate,
         other => panic!("expected Active, got {other:?}"),
@@ -919,6 +921,18 @@ fn a14_unsupported_first_downs_are_dropped_and_retained() {
         worker_core.on_command(WorkerCommand::Close(epoch)),
         WorkerAck::Closed { .. }
     ));
+    // The worker refuses reactivation from Closing: the disciplined owner
+    // always runs one cleanup pass between cycles, which returns a clean
+    // worker to Idle (nothing was held here).
+    let cleanup_epoch = cleanup.open().expect("cleanup opens");
+    assert!(matches!(
+        worker_core.on_cleanup(cleanup_epoch),
+        WorkerAck::Cleanup {
+            outcome: CleanupOutcome::Clean,
+            held: 0
+        }
+    ));
+    let _ = cleanup.close(cleanup_epoch);
     let g2 = route.open().expect("reopen");
     assert!(matches!(
         worker_core.on_command(WorkerCommand::Activate { gate: g2 }),
@@ -1807,6 +1821,477 @@ fn chord_unit_membership_and_fake_shift_exclusion() {
 }
 
 // ---------------------------------------------------------------------------
+// Integration-finding fixes: M1 (cleanup ack failure closes the epoch and
+// waits a bounded drain, under the owner's cleanup wait budget), M2 (an
+// Active pump observes latch/fault and begins the fault path), M3 (assemble
+// verifies the gate wiring), L3 (correlated threaded acks), L4 (teardown
+// retirement reasons).
+// ---------------------------------------------------------------------------
+
+/// A worker side whose `Cleanup` transport fails on demand, optionally while
+/// holding one real cleanup reservation — the state of a worker that is
+/// mid-pass under the cleanup epoch when its acknowledgement is lost. Every
+/// other command applies to the wrapped direct side.
+struct FailingCleanupWorker {
+    inner: DirectWorkerSide<FakeSink, FakeClock>,
+    cleanup_gate: Arc<Gate>,
+    guard: Arc<Mutex<Option<Reservation>>>,
+    failure: Option<SideError>,
+    hold_guard: bool,
+}
+
+impl FailingCleanupWorker {
+    /// Delivers one event-channel slot to the wrapped core.
+    fn deliver(&mut self, slot: EventSlot) {
+        self.inner.core().on_message(slot);
+    }
+
+    /// Drops the simulated cleanup reservation.
+    fn release_guard(&self) {
+        *self.guard.lock().expect("guard") = None;
+    }
+}
+
+impl crate::session::WorkerSide for FailingCleanupWorker {
+    fn send(&mut self, command: WorkerCommand) -> Result<WorkerAck, SideError> {
+        if let (WorkerCommand::Cleanup(epoch), Some(failure)) = (command, self.failure) {
+            if self.hold_guard {
+                // W reserved cleanup authority, then the transport died
+                // before the acknowledgement returned.
+                *self.guard.lock().expect("guard") = self.cleanup_gate.reserve(epoch).ok();
+            }
+            return Err(failure);
+        }
+        self.inner.send(command)
+    }
+
+    fn signals(&self) -> crate::worker_core::WorkerSignalsSnapshot {
+        self.inner.signals()
+    }
+
+    fn route_gate(&self) -> Arc<Gate> {
+        self.inner.route_gate()
+    }
+
+    fn cleanup_gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.cleanup_gate)
+    }
+
+    fn join(&mut self) -> JoinStatus {
+        JoinStatus::Done
+    }
+}
+
+type FailingCleanupSession =
+    KeyboardSession<DirectHookSide<FakePublisher, FakeClock>, FailingCleanupWorker, FakeClock>;
+
+fn failing_cleanup_session(
+    route: &Arc<Gate>,
+    cleanup_gate: &Arc<Gate>,
+    failure: SideError,
+    hold_guard: bool,
+) -> (
+    FailingCleanupSession,
+    Arc<Mutex<Option<Reservation>>>,
+    FakeClock,
+) {
+    let clock = FakeClock::new(NOW);
+    let guard = Arc::new(Mutex::new(None));
+    let (_unused_sender, receiver) = std::sync::mpsc::sync_channel::<EventSlot>(1);
+    let session = KeyboardSession::assemble(
+        sim_config(),
+        clock.clone(),
+        DirectHookSide::new(fake_hook(route, &[])),
+        FailingCleanupWorker {
+            inner: DirectWorkerSide::new(worker(route, cleanup_gate), receiver),
+            cleanup_gate: Arc::clone(cleanup_gate),
+            guard: Arc::clone(&guard),
+            failure: Some(failure),
+            hold_guard,
+        },
+    )
+    .expect("session assembles");
+    (session, guard, clock)
+}
+
+#[test]
+fn m1_cleanup_ack_failure_closes_epoch_and_waits_bounded_drain() {
+    let (route, cleanup_gate) = gates();
+    let (mut session, guard, clock) =
+        failing_cleanup_session(&route, &cleanup_gate, SideError::Timeout, true);
+    session.activate().expect("activate");
+    let epoch = active_epoch(&session);
+    // One delivered down: a healthy cleanup would have work, but W never
+    // receives the command, so the entry stays held.
+    session.worker_side().deliver(EventSlot::Published(message(
+        &route,
+        epoch,
+        WinScan::Plain(0x10),
+        USAGE_Q,
+        false,
+    )));
+    session.begin_close(CloseCause::Normal).expect("close");
+
+    // Pump 1: cleanup dispatched; the acknowledgement fails while W holds a
+    // cleanup reservation. The epoch is closed, never left open.
+    assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+    assert_eq!(gate_mode(&cleanup_gate), GateMode::Closed);
+    let cleanup = match session.state() {
+        SessionState::Cleaning { cleanup, .. } => cleanup,
+        other => panic!("expected Cleaning, got {other:?}"),
+    };
+    // The owner's close revoked the epoch: the held guard is stale, but it
+    // still fences the drain (its whole point).
+    {
+        let held = guard.lock().expect("guard");
+        let reservation = held.as_ref().expect("cleanup guard is held");
+        assert!(!reservation.is_current(), "epoch revoked");
+    }
+    assert!(!cleanup_gate.is_drained(cleanup));
+    // Not drained: pumping waits, never retires early.
+    assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+    // The bounded cleanup-drain deadline expires: CleanupDrainTimeout.
+    clock.advance(250_000_000 + 1);
+    assert_eq!(
+        session.pump(),
+        SessionState::Retired(RetireReason::CleanupDrainTimeout)
+    );
+    // The held entry is still reported; no reopen from retired.
+    assert_eq!(session.activate(), Err(SessionError::NotReady));
+}
+
+#[test]
+fn m1_cleanup_ack_failure_retires_with_correct_reason_after_drain() {
+    // Guard released mid-wait: the drain confirms and the ack-failure class
+    // (SideClosed) retires the session, fail closed.
+    let (route, cleanup_gate) = gates();
+    let (mut session, _guard, _clock) =
+        failing_cleanup_session(&route, &cleanup_gate, SideError::Closed, true);
+    session.activate().expect("activate");
+    session.begin_close(CloseCause::Normal).expect("close");
+    assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+    session.worker_side().release_guard();
+    assert_eq!(
+        session.pump(),
+        SessionState::Retired(RetireReason::SideClosed),
+        "drain confirmed, then the correct retirement reason"
+    );
+
+    // No guard held and a latched hook observed before the failed dispatch:
+    // the latch reason wins over the transport class.
+    let (route, cleanup_gate) = gates();
+    let (mut session, _guard, _clock) =
+        failing_cleanup_session(&route, &cleanup_gate, SideError::Timeout, false);
+    session.activate().expect("activate");
+    let _ = session
+        .hook_side()
+        .core()
+        .on_command(HookCommand::Latch(LatchReason::PublishFull));
+    session.begin_close(CloseCause::Normal).expect("close");
+    assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+    assert_eq!(
+        session.pump(),
+        SessionState::Retired(RetireReason::HookLatched(LatchReason::PublishFull))
+    );
+}
+
+#[test]
+fn m2_active_pump_begins_fault_close_on_latch_or_fault() {
+    // Worker fault observed while Active: the pump begins the fault path
+    // and the full drain/cleanup/retirement sequence runs automatically.
+    let (route, cleanup) = gates();
+    let (mut session, journal) = direct_session_scripted(&route, &cleanup, &[]);
+    session.activate().expect("activate");
+    let epoch = active_epoch(&session);
+    session
+        .worker_side()
+        .core()
+        .on_message(EventSlot::Published(message(
+            &route,
+            epoch,
+            WinScan::Plain(0x10),
+            USAGE_Q,
+            false,
+        )));
+    assert_eq!(journal.downs(), 1, "the down was delivered and held");
+    // A future-timestamped publication faults the worker's engine.
+    let future = {
+        let reservation = route.reserve(epoch).expect("reserve");
+        Published::new(
+            reservation,
+            epoch,
+            WinScan::Plain(0x30),
+            key_of(USAGE_B),
+            false,
+            Timestamp::from_nanos(NOW + 5_000),
+        )
+    };
+    session
+        .worker_side()
+        .core()
+        .on_message(EventSlot::Published(future));
+    assert!(session.worker_side().signals().fault.is_some());
+    assert!(matches!(
+        session.pump(),
+        SessionState::Draining { faulted: true, .. }
+    ));
+    let settled = session.settle(8);
+    assert_eq!(
+        settled,
+        SessionState::Retired(RetireReason::WorkerFaulted(
+            crate::worker_core::WorkerFault::Engine(kvm_input_engine::FaultReason::FutureTimestamp)
+        ))
+    );
+    assert_eq!(journal.releases(), 1, "cleanup released the held key");
+    assert_eq!(gate_mode(&route), GateMode::Faulted);
+
+    // Hook latch observed while Active: same automatic sequence.
+    let (route, cleanup) = gates();
+    let (mut session, _journal) = direct_session_scripted(&route, &cleanup, &[]);
+    session.activate().expect("activate");
+    let _ = session
+        .hook_side()
+        .core()
+        .on_command(HookCommand::Latch(LatchReason::ObservationLoss));
+    assert!(matches!(
+        session.pump(),
+        SessionState::Draining { faulted: true, .. }
+    ));
+    assert_eq!(
+        session.settle(8),
+        SessionState::Retired(RetireReason::HookLatched(LatchReason::ObservationLoss))
+    );
+
+    // Healthy signals: an Active pump is a no-op.
+    let (route, cleanup) = gates();
+    let (mut session, _journal) = direct_session_scripted(&route, &cleanup, &[]);
+    session.activate().expect("activate");
+    assert!(matches!(session.pump(), SessionState::Active { .. }));
+}
+
+/// A direct session over a scripted sink, plus the shared journal.
+fn direct_session_scripted(
+    route: &Arc<Gate>,
+    cleanup: &Arc<Gate>,
+    script: &[Result<(), SinkError>],
+) -> (DirectSession, TestJournal) {
+    let (worker_core, journal) = worker_scripted(route, cleanup, script);
+    (
+        direct_session_with(route, cleanup, fake_hook(route, &[]), worker_core),
+        journal,
+    )
+}
+
+#[test]
+fn m3_assemble_rejects_miswired_gates() {
+    // Hook and worker over different route gates: refused before any
+    // warmup, sides stopped in reverse order.
+    let rig = Arc::new(JournalRig {
+        worker_route_gate: Some(Gate::new().expect("gate")),
+        ..JournalRig::new()
+    });
+    let result = KeyboardSession::assemble(
+        sim_config(),
+        FakeClock::new(NOW),
+        JournalHook(Arc::clone(&rig)),
+        JournalWorker(Arc::clone(&rig)),
+    );
+    assert!(matches!(result, Err(PrepareError::GateMiswired)));
+    assert_eq!(
+        rig.entries(),
+        vec!["hook:Stop", "worker:Stop"],
+        "no warmup traffic on a miswired rig, reverse-order stop"
+    );
+
+    // Cleanup gate shared with the route gate: refused the same way.
+    let base = JournalRig::new();
+    let shared_route = Arc::clone(&base.gate);
+    let rig = Arc::new(JournalRig {
+        worker_cleanup_gate: Some(shared_route),
+        ..base
+    });
+    let result = KeyboardSession::assemble(
+        sim_config(),
+        FakeClock::new(NOW),
+        JournalHook(Arc::clone(&rig)),
+        JournalWorker(Arc::clone(&rig)),
+    );
+    assert!(matches!(result, Err(PrepareError::GateMiswired)));
+    assert_eq!(rig.entries(), vec!["hook:Stop", "worker:Stop"]);
+
+    // Correct wiring still assembles.
+    let rig = Arc::new(JournalRig::new());
+    let result = KeyboardSession::assemble(
+        sim_config(),
+        FakeClock::new(NOW),
+        JournalHook(Arc::clone(&rig)),
+        JournalWorker(Arc::clone(&rig)),
+    );
+    assert!(result.is_ok());
+
+    // Real cores miswired: the hook's route gate differs from the worker's.
+    let (route_a, _cleanup_a) = gates();
+    let (route_b, cleanup_b) = gates();
+    let (_unused_sender, receiver) = std::sync::mpsc::sync_channel::<EventSlot>(1);
+    let result = KeyboardSession::assemble(
+        sim_config(),
+        FakeClock::new(NOW),
+        DirectHookSide::new(fake_hook(&route_a, &[])),
+        DirectWorkerSide::new(worker(&route_b, &cleanup_b), receiver),
+    );
+    assert!(matches!(result, Err(PrepareError::GateMiswired)));
+}
+
+#[test]
+fn l3_ack_correlation_discards_late_and_fails_closed_on_unsolicited() {
+    use crate::session::await_ack;
+
+    let (acks, receiver) = std::sync::mpsc::channel::<(u64, u8)>();
+    // A late acknowledgement of an abandoned command is discarded and the
+    // matching one returns.
+    acks.send((1, 0xAA)).expect("late ack queued");
+    acks.send((2, 0x55)).expect("matching ack queued");
+    assert_eq!(await_ack(&receiver, 2, Duration::from_millis(60)), Ok(0x55));
+    // A burst of late acks is drained inside one total budget.
+    for id in 0..8u64 {
+        acks.send((id, 0x11)).expect("late ack queued");
+    }
+    acks.send((9, 0x22)).expect("matching ack queued");
+    assert_eq!(await_ack(&receiver, 9, Duration::from_millis(60)), Ok(0x22));
+    // An acknowledgement for a command this side never sent fails closed.
+    acks.send((99, 0x33)).expect("unsolicited ack queued");
+    assert_eq!(
+        await_ack(&receiver, 10, Duration::from_millis(60)),
+        Err(SideError::Closed)
+    );
+    // Silence within the budget: Timeout.
+    assert_eq!(
+        await_ack(&receiver, 11, Duration::from_millis(5)),
+        Err(SideError::Timeout)
+    );
+    // Peer gone: Closed.
+    drop(acks);
+    assert_eq!(
+        await_ack(&receiver, 12, Duration::from_millis(60)),
+        Err(SideError::Closed)
+    );
+}
+
+#[test]
+fn l3_late_cleanup_ack_does_not_confirm_a_later_stop() {
+    // Real threads: W blocks inside its cleanup release, so the owner's
+    // bounded cleanup wait (the owner's cleanup deadline, not the larger
+    // ack timeout) expires; W later completes the pass and emits the late
+    // acknowledgement. The correlated transport must discard it, and the
+    // subsequent Stop must be confirmed by its own acknowledgement.
+    let barrier = Arc::new(Barrier::new(2));
+    let entered = Arc::new(AtomicBool::new(false));
+    let (sink, journal) = FakeSink::with_journal(&[]);
+    // Call 0 is the down effect; call 1 is the cleanup release.
+    let sink = sink.with_block(1, Arc::clone(&barrier), Arc::clone(&entered));
+    let config = SessionConfig {
+        worker_tick: Duration::from_millis(1),
+        cleanup_budget_nanos: 60_000_000,
+        drain_budget_nanos: 5_000_000_000,
+        cleanup_drain_budget_nanos: 5_000_000_000,
+        ack_timeout: Duration::from_secs(10),
+        join_timeout: Duration::from_secs(10),
+        park: Some(Duration::from_millis(1)),
+        ..SessionConfig::default()
+    };
+    let mut session = crate::session::prepare_threaded(engine(), sink, config)
+        .expect("threaded session prepares");
+    session.activate().expect("activate");
+    session
+        .hook_side()
+        .try_feed(down(SCAN_Q))
+        .expect("feed reaches the hook thread");
+    while journal.downs() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    session.begin_close(CloseCause::Normal).expect("close");
+
+    let releaser = {
+        let entered = Arc::clone(&entered);
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            while !entered.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Hold the release well past the owner's 60 ms cleanup wait so
+            // the acknowledgement is genuinely late, then let W finish.
+            std::thread::sleep(Duration::from_millis(150));
+            barrier.wait();
+        })
+    };
+    let settled = session.settle(4096);
+    releaser.join().expect("releaser completes");
+    // The unacknowledged cleanup failed closed after its bounded drain.
+    assert_eq!(settled, SessionState::Retired(RetireReason::SideClosed));
+
+    // The late Cleanup acknowledgement is in flight; Stop must be
+    // acknowledged by its own acknowledgement, never confirmed by the late
+    // one.
+    let (mut hook_side, mut worker_side) = session.into_parts();
+    let stop_ack = crate::session::WorkerSide::send(&mut worker_side, WorkerCommand::Stop);
+    assert_eq!(stop_ack, Ok(WorkerAck::Stopped));
+    let hook_stop = crate::session::HookSide::send(&mut hook_side, HookCommand::Stop);
+    assert!(matches!(hook_stop, Ok(HookAck::Stopped)));
+    assert_eq!(
+        crate::session::HookSide::join(&mut hook_side),
+        JoinStatus::Done
+    );
+    assert_eq!(
+        crate::session::WorkerSide::join(&mut worker_side),
+        JoinStatus::Done
+    );
+    assert_eq!(journal.releases(), 1, "the blocked release completed once");
+}
+
+#[test]
+fn l4_teardown_reports_the_forced_retirement_reason_per_state() {
+    // Stuck Draining (a message parked in the event channel holds its
+    // reservation): teardown retires with DrainTimeout.
+    let (route, cleanup) = gates();
+    let (hook, receiver) = std_hook(&route, 8);
+    let clock = FakeClock::new(NOW);
+    let (_unused_sender, dummy) = std::sync::mpsc::sync_channel::<EventSlot>(1);
+    let mut session = KeyboardSession::assemble(
+        sim_config(),
+        clock,
+        DirectHookSide::new(hook),
+        DirectWorkerSide::new(worker(&route, &cleanup), dummy),
+    )
+    .expect("assembles");
+    session.activate().expect("activate");
+    assert_eq!(
+        session.hook_side().core().on_keyboard(down(SCAN_Q)),
+        Verdict::Suppress
+    );
+    session.begin_close(CloseCause::Normal).expect("close");
+    assert!(matches!(session.state(), SessionState::Draining { .. }));
+    assert_eq!(
+        session.teardown(),
+        SessionState::Retired(RetireReason::DrainTimeout),
+        "the receiver keeps the message and its reservation undelivered"
+    );
+    drop(receiver);
+
+    // Stuck Cleaning (a held cleanup guard fences the cleanup drain):
+    // teardown retires with CleanupDrainTimeout, never DrainTimeout.
+    let (route, cleanup_gate) = gates();
+    let (mut session, _guard, _clock) =
+        failing_cleanup_session(&route, &cleanup_gate, SideError::Timeout, true);
+    session.activate().expect("activate");
+    session.begin_close(CloseCause::Normal).expect("close");
+    assert!(matches!(session.pump(), SessionState::Cleaning { .. }));
+    assert_eq!(
+        session.teardown(),
+        SessionState::Retired(RetireReason::CleanupDrainTimeout)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // A29: Debug output and snapshots of every new type carry categories, counts
 // and modes only — never a scan, usage, epoch, peer or event payload.
 // ---------------------------------------------------------------------------
@@ -1825,7 +2310,7 @@ fn a29_debug_and_snapshots_are_redacted() {
         Timestamp::from_nanos(0xDEAD_BEEF),
     );
     let (std_publisher_sender, _rx) = std::sync::mpsc::sync_channel::<EventSlot>(1);
-    let release = crate::worker_core::Release::from_held(kvm_foundation::HeldControl::Key {
+    let release = crate::worker_core::Release::try_from_held(kvm_foundation::HeldControl::Key {
         device: kvm_foundation::DeviceId::from_raw(1),
         code: kvm_foundation::KeyCode::from_raw(USAGE_Q),
     })
@@ -1922,10 +2407,15 @@ fn a29_debug_and_snapshots_are_redacted() {
 // ---------------------------------------------------------------------------
 
 /// A recording fake side used to observe teardown order and inject warmup
-/// and join failures. Implements both side traits over shared state.
+/// and join failures. Implements both side traits over shared state. The
+/// optional gate overrides let tests miswire the worker side on purpose.
 struct JournalRig {
     gate: Arc<Gate>,
+    /// When set, the worker side reports this as its route gate.
+    worker_route_gate: Option<Arc<Gate>>,
     cleanup_gate: Arc<Gate>,
+    /// When set, the worker side reports this as its cleanup gate.
+    worker_cleanup_gate: Option<Arc<Gate>>,
     hook_signals: Arc<HookSignals>,
     worker_signals: Arc<WorkerSignals>,
     log: Arc<Mutex<Vec<String>>>,
@@ -1939,7 +2429,9 @@ impl JournalRig {
         let (gate, cleanup_gate) = gates();
         Self {
             gate,
+            worker_route_gate: None,
             cleanup_gate,
+            worker_cleanup_gate: None,
             hook_signals: Arc::new(HookSignals::new()),
             worker_signals: Arc::new(WorkerSignals::new()),
             log: Arc::new(Mutex::new(Vec::new())),
@@ -2053,11 +2545,17 @@ impl crate::session::WorkerSide for JournalWorker {
     }
 
     fn route_gate(&self) -> Arc<Gate> {
-        Arc::clone(&self.0.gate)
+        match &self.0.worker_route_gate {
+            Some(gate) => Arc::clone(gate),
+            None => Arc::clone(&self.0.gate),
+        }
     }
 
     fn cleanup_gate(&self) -> Arc<Gate> {
-        Arc::clone(&self.0.cleanup_gate)
+        match &self.0.worker_cleanup_gate {
+            Some(gate) => Arc::clone(gate),
+            None => Arc::clone(&self.0.cleanup_gate),
+        }
     }
 
     fn join(&mut self) -> JoinStatus {

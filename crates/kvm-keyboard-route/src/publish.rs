@@ -19,8 +19,9 @@ use core::fmt;
 
 use kvm_foundation::Timestamp;
 use kvm_keymap::{HidKey, WinScan};
-use kvm_session_gate::{Epoch, Rejected, Reservation};
+use kvm_session_gate::{Epoch, Gate, Rejected, Reservation};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::Arc;
 
 /// One event-channel message: the outcome of one admitted physical key
 /// transition, with the reservation that fences its effect.
@@ -42,10 +43,14 @@ pub struct Published {
 }
 
 impl Published {
-    /// Builds a message from an already-acquired reservation. The caller must
-    /// have reserved under exactly `epoch`.
-    #[must_use]
-    pub const fn new(
+    /// Builds a message from an already-acquired reservation. Crate-private
+    /// on purpose (L1): pairing a guard with an epoch label is only legal at
+    /// the site that minted the guard under that epoch, and a public
+    /// constructor would let any caller forge the pairing — a reservation
+    /// from one gate labelled with another gate's epoch. Callers outside
+    /// the crate use [`Published::reserve_on`], which mints the pairing
+    /// itself.
+    pub(crate) const fn new(
         reservation: Reservation,
         epoch: Epoch,
         scan: WinScan,
@@ -61,6 +66,26 @@ impl Published {
             up,
             at,
         }
+    }
+
+    /// The sanctioned construction path for callers outside the crate:
+    /// reserves `epoch` on `gate` here — the one place a guard and its epoch
+    /// label may meet — and pairs the message with exactly the reservation
+    /// that was minted, so a forged guard/epoch pairing is unrepresentable.
+    ///
+    /// # Errors
+    /// Returns the gate's rejection when admission under `epoch` is refused;
+    /// nothing is reserved in that case.
+    pub fn reserve_on(
+        gate: &Arc<Gate>,
+        epoch: Epoch,
+        scan: WinScan,
+        key: HidKey,
+        up: bool,
+        at: Timestamp,
+    ) -> Result<Self, Rejected> {
+        let reservation = gate.reserve(epoch)?;
+        Ok(Self::new(reservation, epoch, scan, key, up, at))
     }
 
     /// The reservation moved with this message. Recheck with `is_current`

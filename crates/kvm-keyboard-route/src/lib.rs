@@ -31,6 +31,16 @@
 //! * Debug output and errors of every type in this crate carry categories,
 //!   counts and modes only — never a scan, usage, epoch, peer or event
 //!   payload.
+//! * Threaded command transports correlate every acknowledgement with a
+//!   checked, never-reused command id: a late acknowledgement of an
+//!   abandoned command is discarded and can never confirm a later `Stop` or
+//!   `Close` (`session::await_ack`). Acknowledgement queues are bounded by
+//!   the control capacity, and the core threads never block enqueueing an
+//!   acknowledgement.
+//! * One session is one clock domain: H's publication stamps, W's admission
+//!   `now` readings and the owner's deadlines are comparable readings of a
+//!   single clock (`session::Clock`; `prepare_threaded` clones one
+//!   `StdClock` into both cores and the owner).
 //!
 //! # Deviations from the ADR 0011 type sketch, by review necessity
 //!
@@ -46,7 +56,12 @@
 //!   deadlines are deterministically testable.
 //! * The event channel carries [`publish::EventSlot`], a wrapper that is
 //!   either the warmup marker ADR 0011 §5 requires H to publish or one
-//!   [`publish::Published`] message.
+//!   [`publish::Published`] message. `Published::new` is crate-private:
+//!   pairing a reservation guard with an epoch label is only legal at the
+//!   reserve site, so external construction goes through
+//!   [`publish::Published::reserve_on`], which mints the reservation under
+//!   the labelled epoch and makes a forged guard/epoch pairing
+//!   unrepresentable.
 //! * `HookCommand` gains `Warmup` and `Stop` variants, which §5's warmup and
 //!   teardown steps reference.
 //!
@@ -57,6 +72,16 @@
 //! suppression safety. See ADR 0011 §7 for the open decisions that block
 //! 0011b.
 
+#![cfg_attr(
+    not(feature = "test-support"),
+    doc = "
+The synthetic re-entry control is absent from the default API:
+```compile_fail
+use kvm_keyboard_route::{HookCore, FakePublisher, FakeClock};
+let _setter = HookCore::<FakePublisher, FakeClock>::sim_set_in_callback;
+```
+"
+)]
 #![forbid(unsafe_code)]
 
 pub mod chord;

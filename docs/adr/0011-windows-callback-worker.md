@@ -374,6 +374,12 @@ claimed safe until each one marked "blocks 0011b" is closed by evidence and revi
   - Modules: `raw` (`RawKeyboard` and flags), `chord`, `hook_core`, `publish` (`Publisher`, `StdPublisher`, `FakePublisher`), `worker_core` (`Sink`, `Release`, `FakeSink`), `session` (owner state machine driving cores through injected command transports), and a `sim` test module.
   - Panic-free lints on `hook_core`, `chord` and `publish`: `clippy::indexing_slicing`, `unwrap_used`, `expect_used`, `panic`.
 - No edits to accepted crates. Any need for `PressLedger::occupied` (D3) or `submit_release` (D13) becomes a separate reviewed ADR amendment.
+- Test-only allocation instrumentation may use an isolated counting allocator
+  with positive controls. The library remains `forbid(unsafe_code)`.
+- Synthetic re-entry mutation for external allocation tests exists only under
+  the non-default `test-support` feature. A compile-fail doctest checks that the
+  default API lacks the setter. Run full A27 coverage with this feature; it
+  enables no native input or hook.
 - Lockfile: one new package node only, verified by diff according to the rebuild-lane rule.
 - Validation: run formatting, focused tests and strict all-target clippy on Windows and Linux, and Apple cross-clippy. `cargo tree -p kvm-keyboard-route -e normal` must show no `windows*` crate.
 - Independent Opus review is required before acceptance. Coordinator updates the ADR index.
@@ -415,7 +421,7 @@ All of these run in software. No test installs a hook, calls Win32 or submits in
 | A29 | Debug and snapshots of every new type, error and counter | No scan, usage, epoch, peer or event content |
 | A30 | Threaded stress: H and W threads plus the owner looping activate and close 1,000 times with randomized barriers | After every close, drain is confirmed before cleanup. `HeldSet` is empty after every clean cycle. Gate counts end at 0. Every effect attempt has a current-reservation check; closure racing a later effect remains fenced until the guard drops, as A16 requires. |
 | A31 | Prepare failure injected at each step, and teardown at every `SessionState` | Reverse-order teardown. No thread left running in software tests. `TeardownIncomplete` reported when a fake join deadline is missed. |
-| A32 | Static | `cargo tree` shows no `windows*` crate. No `unsafe`. No `extern "system"`. No binary or example target. |
+| A32 | Static | `cargo tree` shows no `windows*` crate. No library `unsafe`; isolated test-only counting allocator is the documented exception. No `extern "system"`. No binary or example target. |
 
 ### What 0011a does not establish
 
