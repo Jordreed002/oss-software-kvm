@@ -430,5 +430,5 @@ acceptance.
 - [ ] **K5:** Decide threaded and native factory placement: a dedicated owner thread
   rather than the agent's async runtime (because `send` blocks up to `ack_timeout`),
   plus the threaded factory's `teardown_confirmed` rules.
-- [ ] **K6:** Map the model's four readiness facts to the API's six, including
+- [x] **K6:** [ADR0016](0016-readiness-and-authority-evidence.md) defines the mapping contract for the model's four readiness facts to the API's six, including
   `input_authority`, before any agent integration (M10).
