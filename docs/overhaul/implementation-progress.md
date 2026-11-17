@@ -16,6 +16,14 @@ Native 0011b remains blocked on the decisions and physical evidence in ADR0011. 
 
 ## Publication benchmark review accepted within scope, 2026-11-17
 
+## Software lifecycle/session coordination contract, 2026-11-17
+
+Opus wrote ADR0013 against the actual accepted Lifecycle and KeyboardSession APIs. Coordinator review approved it as an implementation contract after correcting cross-coordinator engine identity allocation, sealing the factory against externally supplied real sinks under a simulation label, preserving absent-session teardown evidence, and correcting the pre-opened gate test outcome. Observation loss also latches when no session exists. Invariant failure revokes admission but preserves drain fences rather than immediately tearing down an active session.
+
+The new kvm-keyboard-coordinator will depend only on the lifecycle model and keyboard-route crate, with a test-only simulated factory. No running crate will depend on it. Staged preparation, cancellation fencing, private completion checks, retired-session handling and fake-driven cleanup are the implementation scope. The agent remains read-only with unknown authority and unsupported mutations. ADR0013 stays Proposed until implementation and independent review pass. Native integration, recovery policy and truthful per-close cleanup reporting remain separate follow-ups.
+
+## Publication benchmark review evidence, 2026-11-17
+
 Renewed independent Opus review found no blocker in the timing experiment at source blob b4af9b7b6d43240149bb3b6e7d84c5b553156182. Three scratch-target Windows benchmark runs pass all ordered-frame, current-reservation and final-drain assertions. Strict all-target clippy and focused formatting pass. The reviewer verified percentile arithmetic, timed operations, bounded handshakes and recorded source identity. No source logic changed for acceptance.
 
 Coordinator added the review's occupancy and reporting limits to performance-baseline.md. The configured capacity is 128, but the completion handshake limits occupancy to one. The displayed result block is abridged; maxima vary across runs. Receive-ready timing includes wakeup work if the receiver has parked, without proving it has. Acceptance covers only this synthetic benchmark. ADR0011D5 remains open, with no lock-freedom, timing-budget or native acceptance inferred.
