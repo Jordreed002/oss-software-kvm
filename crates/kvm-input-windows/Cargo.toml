@@ -1,0 +1,21 @@
+[package]
+name = "kvm-input-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+native-injection = []
+
+[dependencies]
+kvm-keymap = { path = "../kvm-keymap" }
+kvm-session-gate = { path = "../kvm-session-gate" }
+kvm-press-ledger = { path = "../kvm-press-ledger" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[lints]
+workspace = true

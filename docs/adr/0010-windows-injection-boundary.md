@@ -5,7 +5,8 @@ do not run native injection or connect it to the agent, UI or capture callbacks.
 
 ## Scope
 
-Add fresh `kvm-input-windows` with accepted keymap and session-gate dependencies,
+Add fresh `kvm-input-windows` with accepted keymap, session-gate and press-ledger
+dependencies. Reuse the ledger's five-button type to avoid identity conversion,
 plus target-specific windows 0.62.2 bindings. No legacy orchestration dependency
 or copied native implementation. The pure input encoder compiles on all hosts.
 The actual Windows effect is behind a non-default `native-injection` Cargo

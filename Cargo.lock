@@ -806,6 +806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-input-windows"
+version = "0.1.0"
+dependencies = [
+ "kvm-keymap",
+ "kvm-press-ledger",
+ "kvm-session-gate",
+ "windows",
+]
+
+[[package]]
 name = "kvm-keymap"
 version = "0.1.0"
 
