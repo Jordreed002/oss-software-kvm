@@ -46,6 +46,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0023](0023-windows-native-observation.md) | Windows native observation development probe | Source/fake tests accepted; native execution gated | 2026-11-18 |
 | [0024](0024-keyboard-transport-session.md) | Keyboard transport session and route leases | Fake-stream Step 1 accepted; endpoints and TLS proposed | 2026-11-18 |
 | [0025](0025-keyboard-worker-endpoints.md) | Real route cores behind software transport endpoints | Reviewed implementation contract; implementation pending | 2026-11-18 |
+| [0026](0026-lab-keyboard-tls-adapter.md) | Lab TLS identity inputs and keyboard adapter | Proposed; worker endpoints and material authorization pending | 2026-11-18 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does

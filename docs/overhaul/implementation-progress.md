@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Lab TLS adapter proposal recorded, 2026-11-18
+
+ADR0026 records the selected short-lived lab identity design: per-attempt manual verification of both leaf fingerprints, mutual TLS, fixed roles and connection-bound protocol proofs. Its proposed authenticated Terminal remains a finite receiver snapshot and cannot supply readiness or input authority. It has no file loader, enrollment, listener or dialer.
+
+This is a proposed design, not adapter acceptance. The worker endpoint slice must land and pass independent review first. Before TLS implementation, root must verify the exact dependency APIs, advisory status, feature graph and Rust 1.91 compatibility and define the final patch whitelist against those endpoints. Real in-memory TLS tests also need authorization for a named disposable material source and handoff. No credentials were generated, imported or stored, and no TLS or native execution occurred while recording this proposal.
+
 ## Real keyboard worker endpoint contract reviewed, 2026-11-18
 
 ADR0025 specifies the next software slice: synthetic input through the real hook, accepted codec and bounded memory streams into a separate real worker with FakeSink. Per-event results replace fixture inferences, the receiver checks held ownership on the serialized effect path, and route drain, the ordered barrier and release-only cleanup share one absolute work deadline. Root clarified guard release after nonblocking result publication to avoid a drain/result cycle and required blocked worker service to remain separate from the protocol owner turn.
