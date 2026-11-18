@@ -439,6 +439,30 @@ fn real_unowned_up_rejects_before_any_effect() {
 }
 
 #[test]
+fn real_unowned_up_rejects_a_different_key_while_one_is_held() {
+    let mut pair = Endpoints::new(&[]);
+    pair.open();
+    pair.send_keys(A, 1);
+    pair.pump(3);
+    assert_eq!(pair.held(), 1);
+    let other = HidKey::from_usage(5).expect("fixture key missing");
+    inject(
+        &pair.receiver,
+        FrameV1::Key(pair.receiver.wire().unwrap(), 2, other, Transition::Up),
+    );
+    pair.receiver.turn();
+    pair.service();
+    pair.event_outcome(2, EventOutcome::Rejected(EventRejection::UnownedUp));
+    assert_eq!(pair.journal.calls(), 1);
+    assert_eq!(pair.held(), 1);
+    pair.receiver.turn();
+    assert_eq!(
+        pair.receiver.fault,
+        Some(Fault::RemoteEvent(EventRejection::UnownedUp))
+    );
+}
+
+#[test]
 fn capture_only_usage_is_refused_before_receiver_reservation() {
     let mut pair = Endpoints::new(&[]);
     pair.open();
@@ -818,6 +842,48 @@ fn lost_real_event_result_drops_guard_and_exact_barrier_reports_evidence_gap() {
 }
 
 #[test]
+fn foreign_reply_overflow_cannot_fault_a_current_result() {
+    for variant in 0..4 {
+        let mut pair = Endpoints::new(&[]);
+        pair.open();
+        pair.send_keys(A, 1);
+        pair.receiver.turn();
+        pair.service(); // The real, current event result occupies the slot.
+        let route = pair.receiver.epoch.unwrap();
+        let stale = match variant {
+            0 => WorkerResult::Event(
+                foreign_epoch(),
+                1,
+                EventOutcome::Rejected(EventRejection::ClockRegression),
+            ),
+            1 => WorkerResult::Event(
+                route,
+                2,
+                EventOutcome::Rejected(EventRejection::ClockRegression),
+            ),
+            2 => WorkerResult::Cleanup(route, foreign_epoch(), Err(ClockRegression)),
+            3 => WorkerResult::Barrier(foreign_epoch(), None),
+            _ => unreachable!(),
+        };
+        pair.worker.as_ref().unwrap().publish(stale);
+        pair.receiver.turn();
+        assert_eq!(pair.receiver.fault, None);
+        assert!(pair.receiver.time_trusted, "foreign loss invalidated time");
+        assert!(
+            pair.receiver.gate.is_current(route),
+            "foreign loss revoked route"
+        );
+        assert!(
+            !receiver(&pair.receiver).pending_event,
+            "valid result was lost"
+        );
+        pair.source.stop(false);
+        pair.pump(10);
+        pair.terminal(1, true);
+    }
+}
+
+#[test]
 fn missing_worker_or_barrier_cannot_freeze_a_prefix() {
     for lost_worker in [false, true] {
         let mut pair = Endpoints::new(&[]);
@@ -1173,7 +1239,18 @@ fn real_source_unpolled_discard_and_polled_cancellation_diverge() {
         }
         let escaped = stream(&pair.receiver).incoming_len();
         assert_eq!(pair.source.gate.snapshot().in_flight, 1);
+        let abort_observed = Arc::new(AtomicBool::new(false));
+        if variant != 0 {
+            let observed = Arc::clone(&abort_observed);
+            let gate = Arc::clone(&pair.source.gate);
+            script(&mut pair.source).drop_probe = Some(Box::new(move || {
+                assert_eq!(gate.snapshot().in_flight, 1, "guard dropped before abort");
+                assert!(!gate.is_drained(epoch), "abort began after route drain");
+                observed.store(true, Ordering::SeqCst);
+            }));
+        }
         pair.source.stop(false);
+        assert_eq!(abort_observed.load(Ordering::SeqCst), variant != 0);
         assert!(
             pair.source.gate.is_drained(epoch),
             "abandoned writer retained its reservation"

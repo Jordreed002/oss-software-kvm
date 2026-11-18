@@ -1400,9 +1400,13 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             .writer
             .as_ref()
             .is_some_and(|writer| matches!(writer.frame, FrameV1::Ready(..)))
-            && self.writer.take().is_some_and(|writer| writer.polled)
         {
-            self.drop_stream();
+            if self.writer.as_ref().is_some_and(|writer| writer.polled) {
+                // Abort I/O while the writer still owns its publication guard.
+                self.drop_stream();
+            } else {
+                self.writer = None;
+            }
         }
         if self.stream.is_some() {
             if let Err(fault) = self.queue_stop(notify_receiver_stop, safety) {

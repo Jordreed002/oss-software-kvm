@@ -84,6 +84,36 @@ pub(super) enum WorkerResult {
     Cleanup(Epoch, Epoch, Result<WorkerAck, ClockRegression>),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResultKey {
+    Prepare(Epoch),
+    Event(Epoch, u64),
+    Barrier(Epoch),
+    Cleanup(Epoch, Epoch),
+}
+
+impl WorkerJob {
+    fn result_key(&self) -> ResultKey {
+        match self {
+            Self::Prepare(route) => ResultKey::Prepare(*route),
+            Self::Event { route, event, .. } => ResultKey::Event(*route, event.seq),
+            Self::Barrier { route, .. } => ResultKey::Barrier(*route),
+            Self::Cleanup { route, cleanup, .. } => ResultKey::Cleanup(*route, *cleanup),
+        }
+    }
+}
+
+impl WorkerResult {
+    fn key(self) -> ResultKey {
+        match self {
+            Self::Prepared(route, _) => ResultKey::Prepare(route),
+            Self::Event(route, seq, _) => ResultKey::Event(route, seq),
+            Self::Barrier(route, _) => ResultKey::Barrier(route),
+            Self::Cleanup(route, cleanup, _) => ResultKey::Cleanup(route, cleanup),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ResultLoss {
     Reply = 1,
@@ -128,6 +158,7 @@ pub(super) struct ReceiverEndpoint {
     last_handled: u64,
     last_inserted: u64,
     barrier_passed: bool,
+    last_result_key: Option<ResultKey>,
 }
 
 impl ReceiverEndpoint {
@@ -171,6 +202,7 @@ impl ReceiverEndpoint {
                 last_handled: 0,
                 last_inserted: 0,
                 barrier_passed: false,
+                last_result_key: None,
             },
         ))
     }
@@ -180,6 +212,7 @@ impl ReceiverEndpoint {
         let Ok(job) = self.jobs.try_recv() else {
             return false;
         };
+        self.last_result_key = Some(job.result_key());
         let result = match job {
             WorkerJob::Prepare(route) => {
                 let ack = self
@@ -251,6 +284,12 @@ impl ReceiverEndpoint {
 
     pub(super) fn publish(&self, result: WorkerResult) {
         if let Err(TrySendError::Full(missed)) = self.results.try_send(result) {
+            // Only a result for the job this endpoint actually serviced may
+            // affect its loss signal. A foreign epoch, sequence, operation or
+            // cleanup token cannot fault the current attempt via this channel.
+            if Some(missed.key()) != self.last_result_key {
+                return;
+            }
             // The owner can recover a missing event's watermark via the barrier.
             // A worker-observed clock fault still invalidates the close budget.
             let loss = match missed {

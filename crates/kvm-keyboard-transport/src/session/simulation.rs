@@ -71,6 +71,7 @@ pub(super) struct MemoryStream {
     pub(super) flush: Poll<Result<(), ()>>,
     pub(super) hidden_write: usize,
     pub(super) write_limit: usize,
+    pub(super) drop_probe: Option<Box<dyn FnOnce()>>,
 }
 
 impl MemoryStream {
@@ -92,6 +93,7 @@ impl MemoryStream {
             flush: Poll::Ready(Ok(())),
             hidden_write: 0,
             write_limit: PIPE_CAPACITY,
+            drop_probe: None,
         }
     }
 
@@ -175,6 +177,9 @@ impl ByteStream for MemoryStream {
 
 impl Drop for MemoryStream {
     fn drop(&mut self) {
+        if let Some(probe) = self.drop_probe.take() {
+            probe();
+        }
         self.incoming.borrow_mut().reader_closed = true;
         self.outgoing.borrow_mut().writer_closed = true;
     }

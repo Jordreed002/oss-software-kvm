@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Worker endpoint review corrections, 2026-11-18
+
+Independent Sol review withheld ADR0025 acceptance for two ordering gaps. Revocation destroyed the writer's publication guard before dropping the stream, and a foreign reply overflowing the worker result slot could set an uncorrelated loss flag. Root now aborts I/O while the writer still holds its guard and permits loss signaling only for the exact operation, route, sequence and cleanup token of the job serviced by that endpoint.
+
+The cancellation test now probes the stream destructor before either half closes and requires the exact reservation to remain held. New cases cover foreign-epoch and wrong-sequence clock replies, wrong-operation cleanup loss and a foreign barrier behind a valid result. A separate ownership regression holds one key while rejecting a different key's Up. All 78 transport tests pass on Windows, with strict host and Apple cross-Clippy. Native WSL validation and a fresh independent recheck follow. Acceptance remains withheld; no native effects, TLS or credentials were used.
+
 ## Real keyboard worker endpoints delivered, review pending, 2026-11-18
 
 Sol delivered ADR0025 within its nine-file source whitelist. The real hook and publication channel now feed the accepted protocol and memory stream, with a separately serviced real worker and FakeSink at the receiver. Correlated event outcomes, serialized Up ownership checks, absolute effect cutoffs and the ordered close barrier replace scripted effect inference on this path. The scripted path remains test-only for the 48 prior protocol regressions.
