@@ -1,6 +1,12 @@
 # Rebuild implementation progress
 
-Evidence checkpoint: 2026-11-17. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
+Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
+
+## Windows observer source and fake tests accepted, 2026-11-18
+
+Final independent Sol recheck found no remaining source blockers after the WTS ownership and lifecycle corrections. Peek now refuses a terminal phase observed after its initial check; stop recording samples time after terminal observation, so an old timestamp cannot shorten teardown. One authorizing timestamp sizes pump waits, and an expired preparation skips even zero-time receives. Four additional deterministic cases cover these paths, bringing the fake suite to 31 tests on Windows and native WSL.
+
+Strict host lint, feature compilation and binary build on Windows, Apple cross-clippy and formatting pass. The native binary has never been executed. ADR0023 acceptance is limited to source and fake behavior; physical observation, registration form, desktop notification coverage, pass-through and native timing still need the manual gate. Remaining coverage limits are recorded in the ADR. The transport lane remains separate and under review.
 
 ## Observer preparation and pump guards corrected, 2026-11-17
 

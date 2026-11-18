@@ -1102,6 +1102,103 @@ fn peek_decision_uses_one_timestamp_and_latches_expiry() {
 }
 
 #[test]
+fn peek_refuses_a_stop_observed_after_its_initial_check() {
+    let clock = FakeClock::default();
+    let shared = Shared::default();
+    let _keyboard = collecting(&shared);
+    assert!(shared.control.publish_desktop(0));
+    assert!(!lifecycle::test_interleaved_poll(
+        &shared,
+        &clock,
+        SAMPLE,
+        || {
+            shared.control.stop(StopReason::Cancelled);
+        }
+    ));
+}
+
+#[test]
+fn an_old_clock_sample_cannot_backdate_observed_stop() {
+    struct PausedClock<'a> {
+        clock: &'a FakeClock,
+        control: &'a Control,
+        paused: Cell<bool>,
+    }
+    impl Clock for PausedClock<'_> {
+        fn now(&self) -> u64 {
+            let sampled = self.clock.now();
+            if !self.paused.replace(true) {
+                self.clock.advance(650 * MS);
+                self.control.stop(StopReason::Cancelled);
+            }
+            sampled
+        }
+    }
+    let clock = FakeClock::default();
+    clock.advance(100 * MS);
+    let shared = Shared::default();
+    let _keyboard = collecting(&shared);
+    assert!(shared.control.publish_desktop(clock.now()));
+    let paused = PausedClock {
+        clock: &clock,
+        control: &shared.control,
+        paused: Cell::new(false),
+    };
+    assert!(!lifecycle::poll_before_sample(&shared, &paused, LEASE));
+    clock.advance(1_450 * MS);
+    let report = finished(&shared, &clock, Mode::Observe);
+    assert_eq!(report.stop_observed_ms, Some(750));
+    assert_eq!(report.thread_exit, ThreadExit::Exited);
+}
+
+#[test]
+fn pump_wait_uses_the_authorizing_timestamp_and_skips_due_samples() {
+    let clock = FakeClock::default();
+    clock.advance(LEASE - 1);
+    let shared = Shared::default();
+    let _keyboard = collecting(&shared);
+    assert!(shared.control.publish_desktop(LEASE - MS));
+    assert_eq!(
+        lifecycle::collection_wait_budget(&shared, &clock, LEASE + SAMPLE),
+        Some(1)
+    );
+    assert_eq!(
+        lifecycle::collection_wait_budget(&shared, &clock, LEASE - 1),
+        None
+    );
+    clock.advance(1);
+    assert_eq!(
+        lifecycle::collection_wait_budget(&shared, &clock, LEASE + SAMPLE),
+        None
+    );
+    assert_eq!(shared.control.stopped(), Some(StopReason::LeaseExpired));
+}
+
+#[test]
+fn expired_prepare_does_not_poll_even_a_zero_timeout_reply() {
+    struct CrossingClock(Cell<bool>);
+    impl Clock for CrossingClock {
+        fn now(&self) -> u64 {
+            if self.0.replace(true) {
+                PREPARE
+            } else {
+                0
+            }
+        }
+    }
+    let clock = CrossingClock(Cell::new(false));
+    let platform_clock = FakeClock::default();
+    let shared = Shared::default();
+    let mut wait = FakeOwner::exited(&platform_clock);
+    wait.on_prepare = Box::new(|_| panic!("an expired owner must not receive"));
+    assert_eq!(
+        lifecycle::test_await_preparation(&shared, &clock, &mut wait),
+        None
+    );
+    assert_eq!(shared.control.stopped(), Some(StopReason::PrepareDeadline));
+}
+
+#[test]
 fn callback_passes_exact_arguments_for_every_eligibility_branch() {
     let shared = Shared::default();
     let keyboard = collecting(&shared);

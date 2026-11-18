@@ -1,6 +1,6 @@
 # ADR 0023: Observe Windows keyboard and desktop behavior
 
-- **Status:** Proposed
+- **Status:** Source and fake-test behavior accepted; native execution gated
 - **Date:** 2026-11-17
 
 ## Context
@@ -287,6 +287,27 @@ and in-flight reads remain unknown.
 | Unwind setup and join (D14) | Fail at each setup/close step, including partial listener setup and timeout while a registration call is in flight. Check reverse order, borrowed desktop ownership, proof of actual thread exit and quarantined late completion. Timeout/removal failures stay incomplete and cannot rearm. | Repeat short start/stop runs, including stop from desktop loss. Record unregister and thread-exit evidence. Stop the trial on any incomplete result. Use software fakes for uninterruptible faults. |
 
 ## Consequences and open decisions
+
+### Source acceptance record, 2026-11-18
+
+Independent Sol FFI and lifecycle reviews found ownership and timing bugs, corrected in the
+reviewed source. WTS allocation ownership follows query success. Preparation acquisition is
+rechecked after bookkeeping. Desktop freshness uses the previous sample before publication.
+Pump peek decisions use an explicit terminal-phase check, and stop timestamps are sampled
+after terminal observation. Wait budgets use the authorizing timestamp. Expired preparation
+does not poll even a zero-time reply. The final independent Sol recheck found no source blockers.
+
+Root passes 31 fake tests on Windows and native WSL Linux, strict host lint, Windows feature
+compilation and binary build, Apple cross-clippy and formatting. The native binary was built
+only. Existing full rebuild checks passed before the final focused corrections. The test-only
+allocator is accepted solely for the warmed-core allocation check; production unsafe remains
+confined to the native boundary. Reports and callback forwarding remain independently reviewed.
+
+Coverage limits remain: broad failure-path formatting, direct panic-hook output, additional
+coupled owner/worker notification races, timed-out display retry and pre-held/missed-chord
+fixtures are not exhaustive. Windows registration, pass-through, desktop transition coverage,
+native fault behavior and timing require the separately authorized manual gate. No source or
+fake-test result establishes hook survival, suppression safety or input authority.
 
 - D1's silent removal remains an OS limit. The project owner must accept or
   reject that residual risk for suppression. D2 needs measured coverage and

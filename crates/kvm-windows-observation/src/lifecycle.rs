@@ -886,7 +886,9 @@ fn prepare(shared: &Shared, clock: &impl Clock, os: &mut impl Platform, mode: Mo
 }
 
 fn within_collection(shared: &Shared, clock: &impl Clock) -> bool {
-    within_collection_at(shared, clock.now())
+    let current = within_collection_at(shared, clock.now());
+    let live = shared.live(clock);
+    current && live
 }
 
 fn within_collection_at(shared: &Shared, now: u64) -> bool {
@@ -903,17 +905,67 @@ fn within_collection_at(shared: &Shared, now: u64) -> bool {
         }
         _ => (),
     }
-    if shared.control.is_stopped() {
-        shared.observe_stop(now);
-        false
-    } else {
-        true
-    }
+    !shared.control.is_stopped()
 }
 
 pub(crate) fn poll_before_sample(shared: &Shared, clock: &impl Clock, next_sample: u64) -> bool {
+    poll_with_interleaving(shared, clock, next_sample, || ())
+}
+
+fn poll_with_interleaving(
+    shared: &Shared,
+    clock: &impl Clock,
+    next_sample: u64,
+    before_phase: impl FnOnce(),
+) -> bool {
     let now = clock.now();
-    within_collection_at(shared, now) && (!shared.control.is_collecting() || now < next_sample)
+    if !within_collection_at(shared, now) {
+        let _ = shared.live(clock);
+        return false;
+    }
+    before_phase();
+    match shared.control.phase() {
+        Phase::Collecting => now < next_sample,
+        Phase::AwaitingOwner => true,
+        Phase::Preparing => false,
+        Phase::Stopped(_) => {
+            let _ = shared.live(clock);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_interleaved_poll(
+    shared: &Shared,
+    clock: &impl Clock,
+    next_sample: u64,
+    before_phase: impl FnOnce(),
+) -> bool {
+    poll_with_interleaving(shared, clock, next_sample, before_phase)
+}
+
+pub(crate) fn collection_wait_budget(
+    shared: &Shared,
+    clock: &impl Clock,
+    next_sample: u64,
+) -> Option<u64> {
+    let now = clock.now();
+    if !within_collection_at(shared, now) {
+        let _ = shared.live(clock);
+        return None;
+    }
+    let deadline = match shared.control.phase() {
+        Phase::Collecting => LEASE.min(next_sample),
+        Phase::AwaitingOwner => PREPARE,
+        Phase::Stopped(_) => {
+            let _ = shared.live(clock);
+            return None;
+        }
+        Phase::Preparing => return None,
+    };
+    let remaining = deadline.saturating_sub(now).min(SAMPLE);
+    (remaining > 0).then_some(remaining)
 }
 
 fn pump(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) {
@@ -930,14 +982,8 @@ fn pump(shared: &Shared, clock: &impl Clock, os: &mut impl Platform) {
             // A stalled sample does not schedule a burst of catch-up samples.
             next_sample = clock.now().saturating_add(SAMPLE);
         }
-        let wait_start = clock.now();
-        let limit = if shared.control.is_collecting() {
-            LEASE.min(next_sample)
-        } else {
-            PREPARE
-        };
-        if within_collection(shared, clock) {
-            let outcome = pump_wait(shared, os, limit.saturating_sub(wait_start).min(SAMPLE));
+        if let Some(remaining) = collection_wait_budget(shared, clock, next_sample) {
+            let outcome = pump_wait(shared, os, remaining);
             if outcome == PumpWait::Input {
                 drain(
                     shared,
@@ -1001,7 +1047,16 @@ fn await_preparation(
     wait: &mut impl OwnerWait,
 ) -> Option<u64> {
     while before_prepare(shared, clock) {
-        let remaining = PREPARE.saturating_sub(clock.now()).min(SAMPLE);
+        let now = clock.now();
+        if now >= PREPARE {
+            shared.control.stop(StopReason::PrepareDeadline);
+            let _ = shared.live(clock);
+            return None;
+        }
+        if !shared.live(clock) {
+            return None;
+        }
+        let remaining = (PREPARE - now).min(SAMPLE);
         match wait.prepare(remaining) {
             PrepareReply::Timeout => (),
             PrepareReply::Finished => {
@@ -1028,6 +1083,15 @@ fn await_preparation(
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn test_await_preparation(
+    shared: &Shared,
+    clock: &impl Clock,
+    wait: &mut impl OwnerWait,
+) -> Option<u64> {
+    await_preparation(shared, clock, wait)
 }
 
 fn collect_owner(shared: &Shared, clock: &impl Clock, wait: &mut impl OwnerWait) -> ThreadWait {
