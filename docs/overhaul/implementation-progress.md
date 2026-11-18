@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Real keyboard worker endpoints delivered, review pending, 2026-11-18
+
+Sol delivered ADR0025 within its nine-file source whitelist. The real hook and publication channel now feed the accepted protocol and memory stream, with a separately serviced real worker and FakeSink at the receiver. Correlated event outcomes, serialized Up ownership checks, absolute effect cutoffs and the ordered close barrier replace scripted effect inference on this path. The scripted path remains test-only for the 48 prior protocol regressions.
+
+Delivery reports 24 foundation unit tests and one integration test, 81 route library tests and its compile-fail doctest, ten allocation cases in each feature configuration, and 76 transport cases including 28 new endpoint tests. Focused Windows, native WSL and installed cross-target checks passed in the implementation lane. Root started full Windows and WSL rebuild scripts and an independent Sol review. Acceptance remains withheld until those finish. Root clarified that `EventOutcome::Inserted` means sink submission success, not application delivery. No TLS, native input or credentials were used.
+
 ## Lab TLS adapter proposal recorded, 2026-11-18
 
 ADR0026 records the selected short-lived lab identity design: per-attempt manual verification of both leaf fingerprints, mutual TLS, fixed roles and connection-bound protocol proofs. Its proposed authenticated Terminal remains a finite receiver snapshot and cannot supply readiness or input authority. It has no file loader, enrollment, listener or dialer.

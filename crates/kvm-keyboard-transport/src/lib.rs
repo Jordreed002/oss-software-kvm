@@ -8,12 +8,14 @@
     not(test),
     allow(
         dead_code,
-        reason = "the protocol owner has only private simulation adapters in step 1"
+        reason = "the protocol owner and endpoints are private simulation adapters"
     )
 )]
 
 mod codec;
+#[cfg(test)]
 mod effects;
+mod endpoint;
 mod session;
 
 /// The receiver's report on one simulated connection.

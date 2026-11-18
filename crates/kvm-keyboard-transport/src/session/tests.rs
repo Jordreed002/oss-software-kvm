@@ -7,6 +7,9 @@ use super::*;
 
 type Owner = KeyboardSessionV1<FakeClock, MemoryStream, ScriptedSecrets>;
 
+#[path = "endpoint_tests.rs"]
+mod endpoint_tests;
+
 const SOURCE_FP: LeafFingerprint = [0x13; 32];
 const RECEIVER_FP: LeafFingerprint = [0x27; 32];
 const CONNECTION: u8 = 0x42;
@@ -103,7 +106,7 @@ fn owner(role: Role, stream: MemoryStream, connection: u8, time: u64) -> Owner {
     let (opt_in, metadata) = metadata(role);
     let connection_seed = u128::from(connection ^ CONNECTION) << 32;
     let nonce = connection_seed + if role == Role::Source { 1 } else { 100 };
-    Owner::new(
+    Owner::new_scripted(
         FakeClock::new(time),
         stream,
         ScriptedSecrets::new(connection, nonce),
@@ -196,7 +199,7 @@ fn fixture_metadata_rejects_wrong_full_pins_roles_alpn_and_consent() {
                 _ => unreachable!(),
             }
             let (stream, _peer) = MemoryStream::pair();
-            let result = Owner::new(
+            let result = Owner::new_scripted(
                 FakeClock::new(0),
                 stream,
                 ScriptedSecrets::new(CONNECTION, 1),
@@ -319,7 +322,7 @@ fn admission_expiry_and_stop_cannot_be_reopened_by_late_preparation_or_start_flu
     let (source, _peer) = MemoryStream::pair();
     let (opt_in, metadata) = metadata(Role::Source);
     assert!(matches!(
-        Owner::new(
+        Owner::new_scripted(
             FakeClock::new(ADMISSION_BUDGET),
             source,
             ScriptedSecrets::new(CONNECTION, 1),
@@ -449,10 +452,10 @@ fn down_up_and_repeats_follow_serialized_effect_order_and_keep_reservations() {
     assert!(pair.receiver.dispatch().is_none());
     assert!(!pair.receiver.gate.is_drained(epoch));
     pair.receiver.complete_effect(token, true);
-    assert_eq!(pair.receiver.effects.held_count(), 1);
+    assert_eq!(pair.receiver.scripted().effects.held_count(), 1);
     pair.effect(true);
     assert_eq!(
-        pair.receiver.effects.held_count(),
+        pair.receiver.scripted().effects.held_count(),
         1,
         "repeat must not add another held entry"
     );
@@ -596,7 +599,7 @@ fn source_saturation_discards_queued_publications_and_receiver_counts_refused_wi
     }
     assert!(!pair.publish(false));
     assert_eq!(pair.source.fault, Some(Fault::Queue));
-    assert_eq!(pair.source.publications.len(), 0);
+    assert_eq!(pair.source.scripted().publications.len(), 0);
     assert!(pair.source.gate.is_drained(pair.source.epoch.unwrap()));
 
     let mut pair = Pair::new();
@@ -687,7 +690,7 @@ fn reader_yields_after_eight_coalesced_frames_and_control_slots_keep_stop_priori
         pair.source.writer.as_ref().unwrap().frame,
         FrameV1::Reply(binding, challenge)
     );
-    assert_eq!(pair.source.publications.len(), 1);
+    assert_eq!(pair.source.scripted().publications.len(), 1);
 }
 
 #[test]
@@ -730,7 +733,7 @@ fn stop_drops_both_halves_after_pending_partial_or_unflushed_key_without_retry()
         pair.source.stop(true);
         assert!(pair.source.stream.is_none());
         assert_eq!(pair.source.last_flushed, 0);
-        assert_eq!(pair.source.publications.len(), 0);
+        assert_eq!(pair.source.scripted().publications.len(), 0);
         assert!(pair.source.gate.is_drained(pair.source.epoch.unwrap()));
         assert_eq!(stream(&pair.receiver).incoming_len(), before);
         pair.receiver.turn();
@@ -1087,7 +1090,7 @@ fn effect_entry_at_frozen_cutoff_faults_even_after_lease_renewal() {
     assert!(!pair.receiver.enter_effect(token));
     assert_eq!(pair.receiver.fault, Some(Fault::Effect));
     assert!(pair.barrier());
-    assert_eq!(pair.receiver.effects.terminal(), Some((0, true)));
+    assert_eq!(pair.receiver.scripted().effects.terminal(), Some((0, true)));
 }
 
 #[test]
@@ -1116,11 +1119,14 @@ fn regression_or_overflow_revokes_and_time_cannot_certify_cleanup() {
     pair.open();
     pair.receiver.stop(false);
     assert!(pair.barrier());
-    assert_eq!(pair.receiver.effects.terminal(), Some((0, true)));
+    assert_eq!(pair.receiver.scripted().effects.terminal(), Some((0, true)));
     pair.receiver.clock.set(0);
     pair.receiver.turn();
     assert_eq!(pair.receiver.fault, Some(Fault::Clock));
-    assert_eq!(pair.receiver.effects.terminal(), Some((0, false)));
+    assert_eq!(
+        pair.receiver.scripted().effects.terminal(),
+        Some((0, false))
+    );
     assert!(pair.receiver.stream.is_none());
 
     let mut pair = Pair::new();
@@ -1136,7 +1142,7 @@ fn regression_or_overflow_revokes_and_time_cannot_certify_cleanup() {
     let (mut opt_in, metadata) = metadata(Role::Source);
     opt_in.armed_at = at(u64::MAX - 1);
     assert!(matches!(
-        Owner::new(
+        Owner::new_scripted(
             FakeClock::new(u64::MAX - 1),
             source,
             ScriptedSecrets::new(CONNECTION, 1),
@@ -1281,7 +1287,7 @@ fn blocked_or_lost_worker_at_cleanup_deadline_leaves_no_watermark_or_terminal() 
             pair.receiver.complete_effect(token, true);
             assert!(!pair.barrier());
         }
-        assert!(pair.receiver.effects.terminal().is_none());
+        assert!(pair.receiver.scripted().effects.terminal().is_none());
         pair.pump(4);
         pair.detach();
         assert!(pair.source.simulated_close().unwrap().terminal().is_none());

@@ -1,9 +1,10 @@
-//! Serialized fixture outcomes for the protocol owner. The worker endpoint
-//! and its effect-entry checks are separate work under ADR 0024 step 2.
+//! Scripted outcomes for the protocol regression tests.
 
 use std::sync::Arc;
 
-use kvm_keyboard_route::{Epoch, Gate, HidKey, Published, Reservation, Timestamp, HELD_CAPACITY};
+use kvm_keyboard_route::{Epoch, Gate, HidKey, Reservation, Timestamp, HELD_CAPACITY};
+
+use crate::endpoint::Event;
 
 // Match the accepted worker's attempt budget in the fixture.
 const RELEASE_ATTEMPTS: u8 = 3;
@@ -13,11 +14,6 @@ pub(crate) struct EffectToken(Epoch, u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ReleaseToken(Epoch, u64);
-
-pub(crate) struct Event {
-    pub(crate) seq: u64,
-    pub(crate) published: Published,
-}
 
 struct InFlight {
     event: Event,

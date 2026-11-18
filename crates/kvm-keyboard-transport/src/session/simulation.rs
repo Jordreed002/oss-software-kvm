@@ -4,11 +4,13 @@ use std::rc::Rc;
 use super::*;
 
 const PIPE_CAPACITY: usize = 1024;
+const OBSERVATION_CAPACITY: usize = 8192;
 
 struct Pipe {
     bytes: VecDeque<u8>,
     writer_closed: bool,
     reader_closed: bool,
+    observation: Option<VecDeque<u8>>,
 }
 
 impl Pipe {
@@ -17,7 +19,47 @@ impl Pipe {
             bytes: VecDeque::with_capacity(PIPE_CAPACITY),
             writer_closed: false,
             reader_closed: false,
+            observation: None,
         }))
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.bytes.extend(bytes);
+        if let Some(observed) = &mut self.observation {
+            assert!(
+                observed.len() + bytes.len() <= OBSERVATION_CAPACITY,
+                "wire observation overflowed"
+            );
+            observed.extend(bytes);
+        }
+    }
+}
+
+pub(super) struct WireObservation {
+    pipe: Rc<RefCell<Pipe>>,
+    decoder: FrameDecoder,
+}
+
+impl WireObservation {
+    pub(super) fn frames(&mut self) -> Vec<FrameV1> {
+        let mut pipe = self.pipe.borrow_mut();
+        let bytes = pipe.observation.as_mut().expect("wire observation missing");
+        let mut frames = Vec::new();
+        while !bytes.is_empty() {
+            let spare = self.decoder.spare();
+            let count = spare.len().min(bytes.len());
+            for (slot, byte) in spare.iter_mut().zip(bytes.drain(..count)) {
+                *slot = byte;
+            }
+            let frame = self
+                .decoder
+                .advance(count)
+                .unwrap_or_else(|_| panic!("wire observation failed to decode"));
+            if let Some(frame) = frame {
+                frames.push(frame);
+            }
+        }
+        frames
     }
 }
 
@@ -56,7 +98,20 @@ impl MemoryStream {
     pub(super) fn inject(&self, bytes: &[u8]) {
         let mut input = self.incoming.borrow_mut();
         assert!(input.bytes.len() + bytes.len() <= PIPE_CAPACITY);
-        input.bytes.extend(bytes);
+        input.append(bytes);
+    }
+
+    pub(super) fn observe_incoming(&self, sender: Role) -> WireObservation {
+        let mut pipe = self.incoming.borrow_mut();
+        assert!(
+            pipe.bytes.is_empty() && pipe.observation.is_none(),
+            "wire observation must start on an empty stream"
+        );
+        pipe.observation = Some(VecDeque::with_capacity(OBSERVATION_CAPACITY));
+        WireObservation {
+            pipe: Rc::clone(&self.incoming),
+            decoder: FrameDecoder::new(sender),
+        }
     }
 
     pub(super) fn inject_frame(&self, frame: FrameV1, sender: Role) {
@@ -98,14 +153,14 @@ impl ByteStream for MemoryStream {
             let count = available
                 .min(bytes.len())
                 .min(core::mem::take(&mut self.hidden_write));
-            pipe.bytes.extend(&bytes[..count]);
+            pipe.append(&bytes[..count]);
             return Poll::Pending;
         }
         let count = available.min(bytes.len()).min(self.write_limit);
         if count == 0 {
             return Poll::Pending;
         }
-        pipe.bytes.extend(&bytes[..count]);
+        pipe.append(&bytes[..count]);
         Poll::Ready(Ok(count))
     }
 

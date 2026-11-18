@@ -14,7 +14,7 @@
 use core::fmt;
 
 use kvm_foundation::{
-    DeviceId, EventKind, HeldControl, HeldError, HeldSet, InputEvent, KeyCode,
+    DeviceId, EventKind, HeldControl, HeldError, HeldSet, InputEvent, KeyCode, Timestamp,
     Transition as FoundationTransition,
 };
 use kvm_input_engine::{
@@ -26,7 +26,7 @@ use kvm_session_gate::{Epoch, Gate, Reservation};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
-use crate::session::Clock;
+use crate::{publish::Published, session::Clock};
 
 /// Loopback device identity for this increment's adapter convention
 /// (ADR 0011 §1): `KeyCode::from_raw(hid.usage())` with device 1.
@@ -437,6 +437,37 @@ pub enum WorkerFault {
     ReleaseUnrepresentable,
 }
 
+/// Per-event submission evidence from the serialized remote worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventOutcome {
+    /// The sink returned success for submission. This does not prove delivery
+    /// to an application; a fake sink supplies only scripted acceptance.
+    Inserted,
+    /// The exact attempt lost its route authority.
+    Revoked,
+    /// The event failed with the given category.
+    Rejected(EventRejection),
+}
+
+/// A remote event failure, without event data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EventRejection {
+    /// The absolute effect cutoff was reached.
+    Cutoff,
+    /// A worker clock reading moved backward.
+    ClockRegression,
+    /// The Up had no matching held control in this worker's ledger.
+    UnownedUp,
+    /// The worker engine, ledger or sink rejected the event.
+    Worker(WorkerFault),
+    /// The sink reported a stale reservation that was still current.
+    UnexpectedStale,
+}
+
+/// A worker clock reading fell below an earlier or owner-supplied sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockRegression;
+
 /// Engine-fault codes carry the admission bound: `ENGINE_BASE + index`.
 const ENGINE_BASE: u32 = 100;
 /// Inclusive upper engine-fault code (`ENGINE_BASE + 4`), named so range
@@ -769,7 +800,8 @@ pub enum CleanupStep {
 struct CleanupProgress {
     token: Epoch,
     head_attempts: u32,
-    deadline_nanos: u64,
+    deadline: Timestamp,
+    absolute: bool,
 }
 
 /// The worker core. Exclusively owned by the worker thread; never shared.
@@ -782,6 +814,7 @@ pub struct WorkerCore<S: Sink, C: Clock> {
     cleanup_gate: Arc<Gate>,
     signals: Arc<WorkerSignals>,
     clock: C,
+    remote_high_water: Timestamp,
     cleanup_budget_nanos: u64,
     cleanup: Option<CleanupProgress>,
 }
@@ -817,6 +850,7 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
             cleanup_gate,
             signals,
             clock,
+            remote_high_water: Timestamp::from_nanos(0),
             cleanup_budget_nanos,
             cleanup: None,
         }
@@ -876,75 +910,168 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
     /// its reservation — drops only after the effect and its outcome
     /// handling, so the message is owned, not borrowed.
     #[allow(clippy::needless_pass_by_value)]
-    pub fn on_event(&mut self, message: crate::publish::Published) {
+    pub fn on_event(&mut self, message: Published) {
+        let _ = self.handle_event(&message, None);
+    }
+
+    /// Submits a remote event within its original absolute effect window.
+    /// The caller retains the reservation through its outcome publication.
+    pub fn on_remote_event(
+        &mut self,
+        message: &Published,
+        dispatched_at: Timestamp,
+        effect_cutoff: Timestamp,
+    ) -> EventOutcome {
+        self.handle_event(message, Some((dispatched_at, effect_cutoff)))
+    }
+
+    fn handle_event(
+        &mut self,
+        message: &Published,
+        remote: Option<(Timestamp, Timestamp)>,
+    ) -> EventOutcome {
+        let outcome = self.evaluate_event(message, remote);
+        if let EventOutcome::Rejected(reason) = outcome {
+            let gate = message.epoch();
+            if let EventRejection::Worker(fault) = reason {
+                self.fault(gate, fault);
+            } else {
+                // The outcome carries this failure. Fence the gate and discard the engine queue.
+                let _ = self.route_gate.fault(gate);
+                self.on_close(gate);
+            }
+        }
+        outcome
+    }
+
+    fn evaluate_event(
+        &mut self,
+        message: &Published,
+        remote: Option<(Timestamp, Timestamp)>,
+    ) -> EventOutcome {
         // 1. Stale unless routing exactly under the message's epoch. This
         //    includes Closing: input is never forwarded after close.
-        let WorkerRoute::Active { gate, route } = self.route else {
-            self.signals.add_stale_dropped();
-            return;
+        let route = match self.route {
+            WorkerRoute::Active { gate, route } if gate == message.epoch() => route,
+            _ => {
+                self.signals.add_stale_dropped();
+                return EventOutcome::Revoked;
+            }
         };
-        if gate != message.epoch() {
-            self.signals.add_stale_dropped();
-            return;
-        }
 
         // 2. Engine admission with immediate consumption: the publication
         //    channel is the real bound; the engine contributes exact
         //    generation, age and future-timestamp checks.
-        let now = self.clock.now();
-        let event = loopback_event(&message);
-        if let Err(error) = self.engine.enqueue(route, now, event) {
-            self.fault(gate, admission_fault(error));
-            return;
-        }
-        if let Err(error) = self.engine.consume(route, now) {
-            self.fault(gate, consumption_fault(error));
-            return;
+        let now = match remote {
+            Some((floor, cutoff)) => match self.remote_entry(message, floor, cutoff) {
+                Ok(now) => now,
+                Err(outcome) => return outcome,
+            },
+            None => self.clock.now(),
+        };
+        let admitted = self
+            .engine
+            .enqueue(route, now, loopback_event(message))
+            .map_err(admission_fault)
+            .and_then(|()| self.engine.consume(route, now).map_err(consumption_fault));
+        if let Err(fault) = admitted {
+            return EventOutcome::Rejected(EventRejection::Worker(fault));
         }
 
         // 3. Closure race. A dropped Down never reached the destination; a
         //    dropped Up is released by cleanup.
         if !message.reservation().is_current() {
             self.signals.add_stale_reservation();
-            return;
+            return EventOutcome::Revoked;
         }
 
         // 4./5. The effect, with the reservation held. `message` drops at
         //    the end of this function — after the effect and its outcome.
-        let control = held_control(&message);
+        let control = held_control(message);
+        let up = message.is_up();
         let effect = Event::Key {
             key: message.key(),
-            transition: win_transition(message.is_up()),
+            transition: win_transition(up),
         };
-        if message.is_up() {
-            match self.sink.submit(message.reservation(), effect) {
-                Ok(()) => {
-                    self.signals.add_effect();
-                    if self.held.release(control).unwrap_or(false) {
-                        self.signals.add_release();
-                    }
-                }
-                Err(SinkError::StaleReservation) => {}
-                Err(error) => self.fault(gate, sink_fault(error)),
+        if remote.is_some() {
+            if up && !self.held.contains(control) {
+                return EventOutcome::Rejected(EventRejection::UnownedUp);
             }
-        } else {
-            match self.held.press(control) {
-                Ok(_) => {}
-                Err(HeldError::Full) => {
-                    self.fault(gate, WorkerFault::HeldFull);
-                    return;
-                }
-                Err(_) => {
-                    self.fault(gate, WorkerFault::HeldBusy);
-                    return;
-                }
-            }
-            match self.sink.submit(message.reservation(), effect) {
-                Ok(()) => self.signals.add_effect(),
-                Err(SinkError::StaleReservation) => {}
-                Err(error) => self.fault(gate, sink_fault(error)),
+            if kvm_input_windows::validate(effect).is_err() {
+                return EventOutcome::Rejected(EventRejection::Worker(
+                    WorkerFault::EffectUnsupported,
+                ));
             }
         }
+        let added = if up {
+            false
+        } else {
+            match self.held.press(control) {
+                Ok(added) => added,
+                Err(error) => {
+                    let fault = if error == HeldError::Full {
+                        WorkerFault::HeldFull
+                    } else {
+                        WorkerFault::HeldBusy
+                    };
+                    return EventOutcome::Rejected(EventRejection::Worker(fault));
+                }
+            }
+        };
+        if let Some((floor, cutoff)) = remote {
+            if let Err(outcome) = self.remote_entry(message, floor, cutoff) {
+                if added {
+                    let _ = self.held.release(control);
+                }
+                return outcome;
+            }
+        }
+        match self.sink.submit(message.reservation(), effect) {
+            Ok(()) => {
+                self.signals.add_effect();
+                if up && self.held.release(control).unwrap_or(false) {
+                    self.signals.add_release();
+                }
+                EventOutcome::Inserted
+            }
+            Err(SinkError::StaleReservation) if remote.is_none() => EventOutcome::Revoked,
+            Err(SinkError::StaleReservation) if message.reservation().is_current() => {
+                EventOutcome::Rejected(EventRejection::UnexpectedStale)
+            }
+            Err(SinkError::StaleReservation) => {
+                self.signals.add_stale_reservation();
+                EventOutcome::Revoked
+            }
+            Err(error) => EventOutcome::Rejected(EventRejection::Worker(sink_fault(error))),
+        }
+    }
+
+    fn remote_entry(
+        &mut self,
+        message: &Published,
+        floor: Timestamp,
+        cutoff: Timestamp,
+    ) -> Result<Timestamp, EventOutcome> {
+        let now = self
+            .remote_now(floor)
+            .map_err(|ClockRegression| EventOutcome::Rejected(EventRejection::ClockRegression))?;
+        if !message.reservation().is_current() {
+            self.signals.add_stale_reservation();
+            return Err(EventOutcome::Revoked);
+        }
+        if now >= cutoff {
+            return Err(EventOutcome::Rejected(EventRejection::Cutoff));
+        }
+        Ok(now)
+    }
+
+    fn remote_now(&mut self, floor: Timestamp) -> Result<Timestamp, ClockRegression> {
+        let now = self.clock.now();
+        if now < self.remote_high_water.max(floor) {
+            return Err(ClockRegression);
+        }
+        self.remote_high_water = now;
+        Ok(now)
     }
 
     /// Applies one owner command. `Cleanup` runs the whole pass
@@ -1020,52 +1147,102 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
     /// route is active, while another cleanup owns the set, or from a
     /// stopped core: the owner fails closed.
     pub fn on_cleanup(&mut self, token: Epoch) -> WorkerAck {
-        match self.route {
-            WorkerRoute::Idle | WorkerRoute::Closing { .. } | WorkerRoute::Faulted(_) => {}
-            WorkerRoute::Active { .. } | WorkerRoute::Cleaning { .. } | WorkerRoute::Stopped => {
-                return WorkerAck::Cleanup {
-                    outcome: CleanupOutcome::Incomplete,
-                    held: self.held.len(),
-                };
-            }
+        if !self.begin_cleanup(token) {
+            return self.cleanup_ack(CleanupOutcome::Incomplete);
         }
-        if self.held.begin_cleanup(token).is_err() {
-            return WorkerAck::Cleanup {
-                outcome: CleanupOutcome::Incomplete,
-                held: self.held.len(),
-            };
-        }
-        self.route = WorkerRoute::Cleaning { cleanup: token };
-        self.signals.set_mode(3);
-        self.cleanup = Some(CleanupProgress {
-            token,
-            head_attempts: 0,
-            deadline_nanos: self
-                .clock
+        let deadline = Timestamp::from_nanos(
+            self.clock
                 .now()
                 .as_nanos()
                 .saturating_add(self.cleanup_budget_nanos),
-        });
+        );
+        self.start_cleanup(token, deadline, false);
         let outcome = self.run_cleanup_to_completion();
+        self.cleanup_ack(outcome)
+    }
+
+    /// Releases controls under the exact cleanup epoch and absolute owner deadline.
+    ///
+    /// # Errors
+    /// Returns [`ClockRegression`] if the worker clock falls below the owner
+    /// sample or an earlier worker reading.
+    pub fn cleanup_until(
+        &mut self,
+        token: Epoch,
+        issued_at: Timestamp,
+        deadline: Timestamp,
+    ) -> Result<WorkerAck, ClockRegression> {
+        if self.remote_now(issued_at)? >= deadline
+            || !self.cleanup_gate.is_current(token)
+            || !self.begin_cleanup(token)
+        {
+            return Ok(self.cleanup_ack(CleanupOutcome::Incomplete));
+        }
+        self.start_cleanup(token, deadline, true);
+        let outcome = self.cleanup_to_completion()?;
+        Ok(self.cleanup_ack(outcome))
+    }
+
+    const fn cleanup_ack(&self, outcome: CleanupOutcome) -> WorkerAck {
         WorkerAck::Cleanup {
             outcome,
             held: self.held.len(),
         }
     }
 
+    fn begin_cleanup(&mut self, token: Epoch) -> bool {
+        match self.route {
+            WorkerRoute::Idle | WorkerRoute::Closing { .. } | WorkerRoute::Faulted(_) => {}
+            WorkerRoute::Active { .. } | WorkerRoute::Cleaning { .. } | WorkerRoute::Stopped => {
+                return false;
+            }
+        }
+        if self.held.begin_cleanup(token).is_err() {
+            return false;
+        }
+        self.route = WorkerRoute::Cleaning { cleanup: token };
+        self.signals.set_mode(3);
+        true
+    }
+
+    fn start_cleanup(&mut self, token: Epoch, deadline: Timestamp, absolute: bool) {
+        self.cleanup = Some(CleanupProgress {
+            token,
+            head_attempts: 0,
+            deadline,
+            absolute,
+        });
+    }
+
     /// Performs at most one cleanup attempt (ADR 0011 §5 step 3): reserve on
     /// the cleanup gate, peek, build the release, submit it with the
     /// reservation held through the outcome, confirm on success.
     pub fn cleanup_step(&mut self) -> CleanupStep {
-        let token = match self.cleanup {
-            Some(progress) => progress.token,
-            None => return CleanupStep::Done(CleanupOutcome::Incomplete),
+        self.try_cleanup_step()
+            .unwrap_or(CleanupStep::Done(CleanupOutcome::Incomplete))
+    }
+
+    fn try_cleanup_step(&mut self) -> Result<CleanupStep, ClockRegression> {
+        let incomplete = CleanupStep::Done(CleanupOutcome::Incomplete);
+        let Some(progress) = self.cleanup else {
+            return Ok(incomplete);
         };
+        let CleanupProgress {
+            token,
+            head_attempts,
+            deadline,
+            absolute,
+        } = progress;
         if !matches!(self.route, WorkerRoute::Cleaning { cleanup } if cleanup == token) {
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+            return Ok(incomplete);
         }
         let Some(head) = self.held.peek_release() else {
-            return match self.held.finish_cleanup(token) {
+            if absolute
+                && (!self.cleanup_in_time(deadline)? || !self.cleanup_gate.is_current(token))
+            {
+                return Ok(incomplete);
+            }
+            return Ok(match self.held.finish_cleanup(token) {
                 Ok(()) => {
                     if let Some(fault) = self.signals.faulted() {
                         self.route = WorkerRoute::Faulted(fault);
@@ -1078,33 +1255,37 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
                     CleanupStep::Done(CleanupOutcome::Clean)
                 }
                 Err(_) => CleanupStep::Done(CleanupOutcome::Incomplete),
-            };
-        };
-        let (head_attempts, deadline_nanos) = match self.cleanup {
-            Some(progress) => (progress.head_attempts, progress.deadline_nanos),
-            None => return CleanupStep::Done(CleanupOutcome::Incomplete),
+            });
         };
         if head_attempts >= MAX_CLEANUP_ATTEMPTS {
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+            return Ok(incomplete);
         }
-        if self.clock.now().as_nanos() >= deadline_nanos {
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        let in_time = if absolute {
+            self.cleanup_in_time(deadline)?
+        } else {
+            self.clock.now() < deadline
+        };
+        if !in_time {
+            return Ok(incomplete);
         }
         let Ok(release) = Release::try_from_held(head) else {
             self.signals
                 .record_fault(WorkerFault::ReleaseUnrepresentable);
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+            return Ok(incomplete);
         };
         // A stale or refused cleanup token fails the pass closed: the pass
         // never invents authority (A20).
         let Ok(reservation) = self.cleanup_gate.reserve(token) else {
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+            return Ok(incomplete);
         };
-        if !reservation.is_current() {
-            return CleanupStep::Done(CleanupOutcome::Incomplete);
+        if (absolute && !self.cleanup_in_time(deadline)?) || !reservation.is_current() {
+            return Ok(incomplete);
         }
         let outcome = self.sink.submit_release(&reservation, release);
-        if let Ok(()) = outcome {
+        if absolute && (!self.cleanup_in_time(deadline)? || !reservation.is_current()) {
+            return Ok(incomplete);
+        }
+        Ok(if let Ok(()) = outcome {
             self.signals.add_cleanup_release();
             match self.held.confirm_release(token, release.control()) {
                 Ok(()) => {
@@ -1119,11 +1300,11 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
             self.signals.add_cleanup_failure();
             match outcome {
                 Err(SinkError::StaleReservation) => {
-                    return CleanupStep::Done(CleanupOutcome::Incomplete);
+                    return Ok(incomplete);
                 }
                 Err(SinkError::UnsupportedKey) => {
                     self.signals.record_fault(WorkerFault::EffectUnsupported);
-                    return CleanupStep::Done(CleanupOutcome::Incomplete);
+                    return Ok(incomplete);
                 }
                 Err(SinkError::NativeRejected) | Ok(()) => {}
             }
@@ -1131,23 +1312,32 @@ impl<S: Sink, C: Clock> WorkerCore<S, C> {
                 progress.head_attempts = progress.head_attempts.saturating_add(1);
             }
             CleanupStep::Continue
-        }
+        })
+    }
+
+    fn cleanup_in_time(&mut self, deadline: Timestamp) -> Result<bool, ClockRegression> {
+        Ok(self.remote_now(self.remote_high_water)? < deadline)
     }
 
     /// Runs [`WorkerCore::cleanup_step`] until the pass ends, under a hard
     /// step bound.
     #[must_use]
     pub fn run_cleanup_to_completion(&mut self) -> CleanupOutcome {
+        self.cleanup_to_completion()
+            .unwrap_or(CleanupOutcome::Incomplete)
+    }
+
+    fn cleanup_to_completion(&mut self) -> Result<CleanupOutcome, ClockRegression> {
         let mut steps = 0;
         loop {
-            match self.cleanup_step() {
+            match self.try_cleanup_step()? {
                 CleanupStep::Continue => {
                     steps += 1;
                     if steps > CLEANUP_STEP_BOUND {
-                        return CleanupOutcome::Incomplete;
+                        return Ok(CleanupOutcome::Incomplete);
                     }
                 }
-                CleanupStep::Done(outcome) => return outcome,
+                CleanupStep::Done(outcome) => return Ok(outcome),
             }
         }
     }
@@ -1232,5 +1422,132 @@ const fn sink_fault(error: SinkError) -> WorkerFault {
         // ever does, so the route still fails closed.
         SinkError::NativeRejected | SinkError::StaleReservation => WorkerFault::EffectRejected,
         SinkError::UnsupportedKey => WorkerFault::EffectUnsupported,
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::{windows_from_hid, InstanceId, MaxEventAge, PeerId};
+
+    struct Readings {
+        samples: &'static [u64],
+        index: Cell<usize>,
+    }
+
+    impl Clock for Readings {
+        fn now(&self) -> Timestamp {
+            let index = self.index.get();
+            self.index.set(index + 1);
+            Timestamp::from_nanos(*self.samples.get(index).expect("extra clock read"))
+        }
+    }
+
+    fn worker(
+        samples: &'static [u64],
+    ) -> (WorkerCore<FakeSink, Readings>, Arc<SinkJournal>, Epoch) {
+        let route = Gate::new().unwrap();
+        let token = route.open().unwrap();
+        let (sink, journal) = FakeSink::with_journal(&[]);
+        let engine = InputEngine::new(
+            InstanceId::new(1).unwrap(),
+            PeerId::new(1).unwrap(),
+            MaxEventAge::from_nanos(250).unwrap(),
+        );
+        let mut worker = WorkerCore::new(
+            engine,
+            sink,
+            route,
+            Gate::new().unwrap(),
+            Arc::new(WorkerSignals::new()),
+            Readings {
+                samples,
+                index: Cell::new(0),
+            },
+            250,
+        );
+        assert_eq!(
+            worker.on_command(WorkerCommand::Activate { gate: token }),
+            WorkerAck::Activated {
+                applied: true,
+                held: 0
+            }
+        );
+        (worker, journal, token)
+    }
+
+    #[test]
+    fn second_entry_check_undoes_only_new_down_at_cutoff() {
+        for retained in [false, true] {
+            let (mut worker, journal, token) = worker(&[10, 20]);
+            let key = HidKey::from_usage(4).unwrap();
+            let event = Published::reserve_on(
+                &worker.route_gate,
+                token,
+                windows_from_hid(key).unwrap(),
+                key,
+                false,
+                Timestamp::from_nanos(1),
+            )
+            .unwrap();
+            if retained {
+                assert_eq!(worker.held.press(held_control(&event)), Ok(true));
+            }
+            let outcome = worker.on_remote_event(
+                &event,
+                Timestamp::from_nanos(10),
+                Timestamp::from_nanos(20),
+            );
+            assert_eq!(outcome, EventOutcome::Rejected(EventRejection::Cutoff));
+            assert_eq!(worker.held_len(), usize::from(retained));
+            assert_eq!(journal.calls(), 0);
+            assert!(
+                !worker.route_gate.is_current(token),
+                "rejected event left the route current"
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_cleanup_checks_empty_completion_at_equality() {
+        let (mut worker, journal, route) = worker(&[10, 20]);
+        worker.route_gate.close(route).unwrap();
+        worker.on_command(WorkerCommand::Close(route));
+        let token = worker.cleanup_gate.open().unwrap();
+        assert_eq!(
+            worker.cleanup_until(token, Timestamp::from_nanos(10), Timestamp::from_nanos(20)),
+            Ok(WorkerAck::Cleanup {
+                outcome: CleanupOutcome::Incomplete,
+                held: 0
+            })
+        );
+        assert_eq!(journal.calls(), 0);
+    }
+
+    #[test]
+    fn absolute_cleanup_retains_an_unrepresentable_head() {
+        let (mut worker, journal, route) = worker(&[10, 10]);
+        let foreign = HeldControl::Key {
+            device: DeviceId::from_raw(2),
+            code: KeyCode::from_raw(4),
+        };
+        assert_eq!(worker.held.press(foreign), Ok(true));
+        worker.route_gate.close(route).unwrap();
+        worker.on_command(WorkerCommand::Close(route));
+        let token = worker.cleanup_gate.open().unwrap();
+        assert_eq!(
+            worker.cleanup_until(token, Timestamp::from_nanos(10), Timestamp::from_nanos(20)),
+            Ok(WorkerAck::Cleanup {
+                outcome: CleanupOutcome::Incomplete,
+                held: 1
+            })
+        );
+        assert!(
+            worker.held.contains(foreign),
+            "unrepresentable head was discarded"
+        );
+        assert_eq!(journal.calls(), 0);
     }
 }

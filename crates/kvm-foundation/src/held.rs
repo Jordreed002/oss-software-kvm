@@ -88,6 +88,11 @@ impl<T: Copy + Eq, const N: usize> HeldSet<T, N> {
         self.len == 0
     }
 
+    /// Whether this exact control is held, including during cleanup.
+    pub fn contains(&self, control: HeldControl) -> bool {
+        self.slots[..self.len].contains(&Some(control))
+    }
+
     /// Records a press. Returns whether a new slot was consumed.
     ///
     /// # Errors
@@ -96,7 +101,7 @@ impl<T: Copy + Eq, const N: usize> HeldSet<T, N> {
         if self.cleanup.is_some() {
             return Err(HeldError::Busy);
         }
-        if self.slots[..self.len].contains(&Some(control)) {
+        if self.contains(control) {
             return Ok(false);
         }
         if self.len == N {
@@ -234,6 +239,24 @@ mod tests {
             assert_eq!(set.press(control), Ok(true));
         }
         assert_eq!(set.len(), 4);
+    }
+
+    #[test]
+    fn membership_tracks_exact_controls_through_cleanup() {
+        let mut set = HeldSet::<u8, 2>::new();
+        let first = key(1, 1);
+        let second = key(2, 1);
+        assert!(!HeldSet::<u8, 0>::new().contains(first));
+        assert_eq!(set.press(first), Ok(true));
+        assert_eq!(set.press(first), Ok(false));
+        assert!(set.contains(first) && !set.contains(second));
+        assert_eq!(set.press(second), Ok(true));
+        assert_eq!(set.release(first), Ok(true));
+        assert!(!set.contains(first) && set.contains(second));
+        set.begin_cleanup(1).unwrap();
+        assert!(set.contains(second));
+        set.confirm_release(1, second).unwrap();
+        assert!(!set.contains(second));
     }
 
     #[test]

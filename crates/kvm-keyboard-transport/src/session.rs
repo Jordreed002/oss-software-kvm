@@ -3,14 +3,21 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::Poll;
 
+use kvm_keyboard_route::worker_core::{ClockRegression, EventOutcome, EventRejection};
 use kvm_keyboard_route::{
-    windows_from_hid, Clock, Epoch, Gate, HidKey, Published, Timestamp, Transition,
+    windows_from_hid, CleanupOutcome, Clock, Epoch, FakeClock, FakeSink, Gate, HidKey, HookAck,
+    HookCommand, HookMode, LatchReason, Published, Timestamp, Transition, WorkerAck,
 };
 
 use crate::codec::{
     Binding, FrameDecoder, FrameV1, LeafFingerprint, Nonce, Offer, Proof, Role, VERSION,
 };
-use crate::effects::{EffectToken, Effects, Event, ReleaseToken};
+#[cfg(test)]
+use crate::effects::{EffectToken, Effects, ReleaseToken};
+use crate::endpoint::{
+    Event, ReceiverEndpoint, ReceiverHandoff, ResultLoss, SourceEndpoint, WorkerJob, WorkerResult,
+    KEY_SLOTS,
+};
 use crate::{SimulatedClose, SimulatedTerminal};
 
 mod io;
@@ -30,7 +37,6 @@ const ACTIVE_CAP: u64 = 900 * LEASE;
 const ADMISSION_BUDGET: u64 = 3 * LEASE;
 const CLOSE_BUDGET: u64 = LEASE;
 const CLEANUP_BUDGET: u64 = 250 * NS_PER_MS;
-const KEY_SLOTS: usize = 64;
 const FRAMES_PER_TURN: usize = 8;
 
 const LINK_LABEL: &[u8] = b"EXPORTER-software-kvm-keyboard-v1-link";
@@ -188,6 +194,7 @@ enum Fault {
     Phase,
     Queue,
     Reply,
+    RemoteEvent(EventRejection),
     Sequence,
     Terminal,
     WriteDeadline,
@@ -197,7 +204,12 @@ impl Fault {
     const fn aborts_stream(self) -> bool {
         !matches!(
             self,
-            Self::Effect | Self::Ineligible | Self::KeyAge | Self::Lease | Self::Queue
+            Self::Effect
+                | Self::Ineligible
+                | Self::KeyAge
+                | Self::Lease
+                | Self::Queue
+                | Self::RemoteEvent(_)
         )
     }
 }
@@ -221,6 +233,58 @@ fn age_end(now: Timestamp, at: Timestamp) -> Result<Timestamp, Fault> {
     Ok(end)
 }
 
+enum Endpoint {
+    Source(SourceEndpoint),
+    Receiver(ReceiverOwner),
+    #[cfg(test)]
+    Scripted(Scripted),
+}
+
+#[cfg(test)]
+struct Scripted {
+    publications: VecDeque<Published>,
+    effects: Effects,
+}
+
+struct ReceiverOwner {
+    handoff: ReceiverHandoff,
+    last_dispatched: u64,
+    pending_event: bool,
+    evidence_gap: bool,
+    retired_cleanup: Option<Epoch>,
+    close: ReceiverWork,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiverWork {
+    Drain,
+    Barrier,
+    Cleanup { token: Epoch, last: u64 },
+    Settled { last: u64, confirmed: bool },
+    Failed,
+}
+
+impl ReceiverOwner {
+    fn expire(&mut self, distrust_time: bool) -> bool {
+        self.close = match self.close {
+            ReceiverWork::Cleanup { token, last } => {
+                let _ = self.handoff.cleanup_gate.fault(token);
+                self.retired_cleanup = Some(token);
+                ReceiverWork::Settled {
+                    last,
+                    confirmed: false,
+                }
+            }
+            ReceiverWork::Settled { last, confirmed } => ReceiverWork::Settled {
+                last,
+                confirmed: confirmed && !distrust_time,
+            },
+            _ => ReceiverWork::Failed,
+        };
+        matches!(self.close, ReceiverWork::Settled { .. })
+    }
+}
+
 /// Owns one simulated connection, its local gate and its absolute deadlines.
 struct KeyboardSessionV1<C, S, F> {
     clock: C,
@@ -241,11 +305,75 @@ struct KeyboardSessionV1<C, S, F> {
     partial_end: Option<Timestamp>,
     controls: Controls,
     writer: Option<Write>,
-    publications: VecDeque<Published>,
     input: VecDeque<Event>,
     last_wire: u64,
     last_flushed: u64,
-    effects: Effects,
+    endpoint: Endpoint,
+}
+
+impl<S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<FakeClock, S, F> {
+    fn new_source(
+        clock: FakeClock,
+        stream: S,
+        secrets: F,
+        opt_in: OptIn,
+        metadata: &FixtureMetadata,
+    ) -> Result<Self, Fault> {
+        if opt_in.role != Role::Source {
+            return Err(Fault::Admission);
+        }
+        let gate = Gate::new().map_err(|_| Fault::Admission)?;
+        let source = SourceEndpoint::new(Arc::clone(&gate), clock.clone());
+        Self::new(
+            clock,
+            stream,
+            secrets,
+            opt_in,
+            metadata,
+            gate,
+            Endpoint::Source(source),
+        )
+    }
+
+    fn new_receiver(
+        clock: FakeClock,
+        stream: S,
+        secrets: F,
+        opt_in: OptIn,
+        metadata: &FixtureMetadata,
+        sink: FakeSink,
+    ) -> Result<(Self, ReceiverEndpoint), Fault> {
+        if opt_in.role != Role::Receiver {
+            return Err(Fault::Admission);
+        }
+        let gate = Gate::new().map_err(|_| Fault::Admission)?;
+        let (handoff, worker) = ReceiverEndpoint::new(
+            Arc::clone(&gate),
+            clock.clone(),
+            KEY_AGE,
+            CLEANUP_BUDGET,
+            sink,
+        )
+        .map_err(|()| Fault::Admission)?;
+        let receiver = ReceiverOwner {
+            handoff,
+            last_dispatched: 0,
+            pending_event: false,
+            evidence_gap: false,
+            retired_cleanup: None,
+            close: ReceiverWork::Drain,
+        };
+        let owner = Self::new(
+            clock,
+            stream,
+            secrets,
+            opt_in,
+            metadata,
+            gate,
+            Endpoint::Receiver(receiver),
+        )?;
+        Ok((owner, worker))
+    }
 }
 
 impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
@@ -255,6 +383,8 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         mut secrets: F,
         opt_in: OptIn,
         metadata: &FixtureMetadata,
+        gate: Arc<Gate>,
+        endpoint: Endpoint,
     ) -> Result<Self, Fault> {
         let now = clock.now();
         let admission_end = deadline(opt_in.armed_at, ADMISSION_BUDGET)?;
@@ -291,22 +421,27 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             binding: None,
             offer_started: false,
             ready_started: false,
-            gate: Gate::new().map_err(|_| Fault::Admission)?,
+            gate,
             epoch: None,
             reader: FrameDecoder::new(role.peer()),
             partial_end: None,
             controls,
             writer: None,
-            publications: VecDeque::with_capacity(if role == Role::Source { KEY_SLOTS } else { 0 }),
             input: VecDeque::with_capacity(if role == Role::Receiver { KEY_SLOTS } else { 0 }),
             last_wire: 0,
             last_flushed: 0,
-            effects: Effects::new(role == Role::Receiver),
+            endpoint,
         })
     }
 
     fn turn(&mut self) {
+        if self.check() {
+            self.poll_worker();
+        }
         self.read_turn();
+        if self.check() {
+            self.progress_worker();
+        }
         if self.check() && self.stream.is_some() {
             if let Err(fault) = self.schedule() {
                 self.fail(fault);
@@ -337,6 +472,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             Phase::Closing(close) if !close.expired && now >= close.deadline => self.expire_close(),
             _ => {}
         }
+        self.observe_source();
         if let Phase::Closing(Closing {
             side: ClosingSide::Receiver {
                 cleanup_deadline, ..
@@ -346,7 +482,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         {
             if cleanup_deadline.is_some_and(|end| now >= end) {
                 *cleanup_deadline = None;
-                if !self.effects.expire_cleanup() {
+                if !self.expire_receiver_work(false) {
                     self.drop_stream();
                 }
             }
@@ -366,6 +502,48 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         self.time_trusted
     }
 
+    fn observe_source(&mut self) {
+        let Endpoint::Source(source) = &self.endpoint else {
+            return;
+        };
+        let fault = match (&self.phase, source.hook.mode()) {
+            (
+                Phase::Active(_) | Phase::Admitting(_),
+                HookMode::Latched(LatchReason::PublishFull),
+            ) => Some(Fault::Queue),
+            (Phase::Active(_), HookMode::Active { epoch })
+                if Some(epoch) == self.epoch && self.gate.is_current(epoch) =>
+            {
+                None
+            }
+            (Phase::Active(_), _) | (Phase::Admitting(_), HookMode::Latched(_)) => {
+                Some(Fault::Effect)
+            }
+            (Phase::Closing(close), mode) => {
+                source.discard();
+                (!close.safety && matches!(mode, HookMode::Latched(_))).then_some(Fault::Effect)
+            }
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            self.fail(fault);
+        }
+    }
+
+    fn expire_receiver_work(&mut self, distrust_time: bool) -> bool {
+        match &mut self.endpoint {
+            Endpoint::Receiver(receiver) => receiver.expire(distrust_time),
+            Endpoint::Source(_) => false,
+            #[cfg(test)]
+            Endpoint::Scripted(script) if distrust_time => {
+                script.effects.distrust_time();
+                false
+            }
+            #[cfg(test)]
+            Endpoint::Scripted(script) => script.effects.expire_cleanup(),
+        }
+    }
+
     fn phase_end(&self) -> Timestamp {
         match &self.phase {
             Phase::Admitting(_) => self.admission_end,
@@ -375,13 +553,50 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
-    fn activate(&mut self) -> Result<(), Fault> {
-        let renewal = Renewal::new(self.now)?;
-        self.epoch = Some(self.gate.open().map_err(|_| Fault::Admission)?);
-        self.phase = Phase::Active(renewal);
+    fn open_route(&mut self) -> Result<Epoch, Fault> {
+        let epoch = self.gate.open().map_err(|_| Fault::Admission)?;
+        self.epoch = Some(epoch);
+        Ok(epoch)
+    }
+
+    fn enable_ingress(&mut self) -> Result<(), Fault> {
+        if !self.epoch.is_some_and(|epoch| self.gate.is_current(epoch)) {
+            return Err(Fault::Admission);
+        }
+        self.phase = Phase::Active(Renewal::new(self.now)?);
         Ok(())
     }
 
+    fn activate_source(&mut self) -> Result<(), Fault> {
+        let epoch = self.open_route()?;
+        let applied = match &mut self.endpoint {
+            Endpoint::Source(source) => {
+                source.hook.on_command(HookCommand::Activate(epoch))
+                    == (HookAck::Activated { applied: true })
+            }
+            Endpoint::Receiver(_) => false,
+            #[cfg(test)]
+            Endpoint::Scripted(_) => true,
+        };
+        if !applied {
+            return Err(Fault::Admission);
+        }
+        if self.check() && matches!(self.phase, Phase::Admitting(Admission::StartFlush)) {
+            self.enable_ingress()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_worker(&mut self) -> Result<(), Fault> {
+        if matches!(self.endpoint, Endpoint::Receiver(_)) {
+            let epoch = self.open_route()?;
+            self.submit_worker(WorkerJob::Prepare(epoch))
+                .map_err(|()| Fault::Admission)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     /// Fixture acknowledgement for the prepared receiver and independent owner.
     fn prepared(&mut self, empty_ledger: bool, expiry_owner_running: bool) {
         if !self.check() {
@@ -423,6 +638,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
                     return Err(Fault::Binding);
                 }
                 self.phase = Phase::Admitting(Admission::Prepare(offer));
+                self.prepare_worker()?;
             }
             (Admission::Ready(offer), FrameV1::Ready(route, nonce, proof))
                 if self.offer_started =>
@@ -446,7 +662,11 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
                 if binding != self.wire()? || proof != expected {
                     return Err(Fault::Binding);
                 }
-                self.activate()?;
+                #[cfg(test)]
+                if matches!(self.endpoint, Endpoint::Scripted(_)) {
+                    self.open_route()?;
+                }
+                self.enable_ingress()?;
             }
             _ => return Err(Fault::Phase),
         }
@@ -495,6 +715,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
     }
 
     fn wire_key(&mut self, seq: u64, key: HidKey, transition: Transition) -> Result<(), Fault> {
+        let scan = windows_from_hid(key).ok_or(Fault::Decode)?;
         if seq != next(self.last_wire)? {
             return Err(Fault::Sequence);
         }
@@ -506,7 +727,6 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         if self.input.len() == KEY_SLOTS {
             return Err(Fault::Queue);
         }
-        let scan = windows_from_hid(key).ok_or(Fault::Decode)?;
         let epoch = self.epoch.ok_or(Fault::Effect)?;
         let published = Published::reserve_on(
             &self.gate,
@@ -521,6 +741,43 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn new_scripted(
+        clock: C,
+        stream: S,
+        secrets: F,
+        opt_in: OptIn,
+        metadata: &FixtureMetadata,
+    ) -> Result<Self, Fault> {
+        let gate = Gate::new().map_err(|_| Fault::Admission)?;
+        let endpoint = Endpoint::Scripted(Scripted {
+            publications: VecDeque::with_capacity(if opt_in.role == Role::Source {
+                KEY_SLOTS
+            } else {
+                0
+            }),
+            effects: Effects::new(opt_in.role == Role::Receiver),
+        });
+        Self::new(clock, stream, secrets, opt_in, metadata, gate, endpoint)
+    }
+
+    #[cfg(test)]
+    fn scripted(&self) -> &Scripted {
+        match &self.endpoint {
+            Endpoint::Scripted(script) => script,
+            _ => panic!("expected scripted endpoint"),
+        }
+    }
+
+    #[cfg(test)]
+    fn scripted_mut(&mut self) -> &mut Scripted {
+        match &mut self.endpoint {
+            Endpoint::Scripted(script) => script,
+            _ => panic!("expected scripted endpoint"),
+        }
+    }
+
+    #[cfg(test)]
     fn publish(&mut self, published: Published) -> bool {
         if !self.check()
             || !matches!(self.phase, Phase::Active(_))
@@ -535,16 +792,17 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             self.fail(Fault::Effect);
             return false;
         }
-        if self.publications.len() == KEY_SLOTS {
+        if self.scripted().publications.len() == KEY_SLOTS {
             self.fail(Fault::Queue);
             return false;
         }
-        self.publications.push_back(published);
+        self.scripted_mut().publications.push_back(published);
         true
     }
 
+    #[cfg(test)]
     fn dispatch(&mut self) -> Option<EffectToken> {
-        if !self.check() || self.effects.busy() {
+        if !self.check() || self.scripted().effects.busy() {
             return None;
         }
         let Phase::Active(renewal) = &self.phase else {
@@ -552,7 +810,10 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         };
         let event = self.input.pop_front()?;
         match age_end(self.now, event.published.at()) {
-            Ok(end) => Some(self.effects.dispatch(event, renewal.cutoff().min(end))),
+            Ok(end) => {
+                let cutoff = renewal.cutoff().min(end);
+                Some(self.scripted_mut().effects.dispatch(event, cutoff))
+            }
             Err(fault) => {
                 self.fail(fault);
                 None
@@ -560,11 +821,13 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
+    #[cfg(test)]
     fn enter_effect(&mut self, token: EffectToken) -> bool {
         if !self.check() || !matches!(self.phase, Phase::Active(_)) {
             return false;
         }
-        if let Ok(entered) = self.effects.enter(token, self.now) {
+        let now = self.now;
+        if let Ok(entered) = self.scripted_mut().effects.enter(token, now) {
             entered
         } else {
             self.fail(Fault::Effect);
@@ -572,12 +835,281 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
+    #[cfg(test)]
     fn complete_effect(&mut self, token: EffectToken, inserted: bool) {
         self.check();
-        if self.effects.complete(token, inserted) == Some(false)
+        if self.scripted_mut().effects.complete(token, inserted) == Some(false)
             && matches!(self.phase, Phase::Active(_))
         {
             self.fail(Fault::Effect);
+        }
+    }
+
+    fn submit_worker(&self, job: WorkerJob) -> Result<(), ()> {
+        let Endpoint::Receiver(receiver) = &self.endpoint else {
+            return Err(());
+        };
+        receiver.handoff.submit(job)
+    }
+
+    fn poll_worker(&mut self) {
+        let Endpoint::Receiver(receiver) = &self.endpoint else {
+            return;
+        };
+        if matches!(self.phase, Phase::Ended) {
+            return;
+        }
+        let result = receiver.handoff.poll();
+        let lost = receiver.handoff.take_result_loss();
+        if !self.check() {
+            return;
+        }
+        if matches!(lost, Some(ResultLoss::ClockFault)) {
+            self.fail(Fault::Clock);
+            return;
+        }
+        if lost.is_some() || result.is_err() {
+            self.worker_result_missing(result.is_err());
+        }
+        if let Ok(Some(result)) = result {
+            self.worker_result(result);
+        }
+    }
+
+    fn worker_result_missing(&mut self, disconnected: bool) {
+        let Endpoint::Receiver(receiver) = &mut self.endpoint else {
+            return;
+        };
+        if matches!(
+            receiver.close,
+            ReceiverWork::Settled { .. } | ReceiverWork::Failed
+        ) {
+            return;
+        }
+        receiver.evidence_gap = true;
+        if disconnected {
+            receiver.expire(false);
+        }
+        self.fail(Fault::Effect);
+    }
+
+    fn worker_result(&mut self, result: WorkerResult) {
+        match result {
+            WorkerResult::Prepared(route, ack) if self.epoch == Some(route) => {
+                if let Phase::Admitting(Admission::Prepare(offer)) = self.phase {
+                    if ack
+                        == (WorkerAck::Activated {
+                            applied: true,
+                            held: 0,
+                        })
+                        && self.gate.is_current(route)
+                    {
+                        if let Err(fault) = self.prepare_ready(offer) {
+                            self.fail(fault);
+                        }
+                    } else {
+                        self.fail(Fault::Admission);
+                    }
+                }
+            }
+            WorkerResult::Event(route, seq, outcome) if self.epoch == Some(route) => {
+                let Endpoint::Receiver(receiver) = &mut self.endpoint else {
+                    return;
+                };
+                if !receiver.pending_event || receiver.last_dispatched != seq {
+                    return;
+                }
+                receiver.pending_event = false;
+                match outcome {
+                    EventOutcome::Rejected(EventRejection::ClockRegression) => {
+                        self.fail(Fault::Clock);
+                    }
+                    EventOutcome::Rejected(reason) => self.fail(Fault::RemoteEvent(reason)),
+                    EventOutcome::Revoked if matches!(self.phase, Phase::Active(_)) => {
+                        self.fail(Fault::Effect);
+                    }
+                    EventOutcome::Inserted | EventOutcome::Revoked => {}
+                }
+            }
+            WorkerResult::Barrier(route, last) if self.epoch == Some(route) => {
+                self.worker_barrier(route, last);
+            }
+            WorkerResult::Cleanup(route, token, outcome) if self.epoch == Some(route) => {
+                self.worker_cleanup(route, token, outcome);
+            }
+            _ => {}
+        }
+    }
+
+    fn progress_worker(&mut self) {
+        self.poll_worker();
+        let Endpoint::Receiver(receiver) = &self.endpoint else {
+            return;
+        };
+        let Some(route) = self.epoch else { return };
+        if let Phase::Active(renewal) = &self.phase {
+            if receiver.pending_event {
+                return;
+            }
+            let Some(event) = self.input.pop_front() else {
+                return;
+            };
+            let cutoff = match age_end(self.now, event.published.at()) {
+                Ok(end) => renewal.cutoff().min(end),
+                Err(fault) => {
+                    self.fail(fault);
+                    return;
+                }
+            };
+            let seq = event.seq;
+            if self
+                .submit_worker(WorkerJob::Event {
+                    route,
+                    event,
+                    dispatched_at: self.now,
+                    cutoff,
+                })
+                .is_err()
+            {
+                self.fail(Fault::Effect);
+            } else if let Endpoint::Receiver(receiver) = &mut self.endpoint {
+                receiver.last_dispatched = seq;
+                receiver.pending_event = true;
+            }
+        } else if self.receiver_work_deadline().is_some() && self.gate.is_drained(route) {
+            // Result publication precedes guard drop. Poll again after observing
+            // exact drain before declaring a missing event result.
+            self.poll_worker();
+            if self.receiver_work_deadline().is_none() {
+                return;
+            }
+            let Endpoint::Receiver(receiver) = &mut self.endpoint else {
+                return;
+            };
+            if !matches!(receiver.close, ReceiverWork::Drain) {
+                return;
+            }
+            let last_dispatched = receiver.last_dispatched;
+            if receiver.pending_event {
+                receiver.evidence_gap = true;
+                self.fail(Fault::Effect);
+            }
+            if self
+                .submit_worker(WorkerJob::Barrier {
+                    route,
+                    last_dispatched,
+                })
+                .is_err()
+            {
+                self.worker_result_missing(true);
+            } else if let Endpoint::Receiver(receiver) = &mut self.endpoint {
+                receiver.close = ReceiverWork::Barrier;
+            }
+        }
+    }
+
+    fn receiver_work_deadline(&self) -> Option<Timestamp> {
+        match &self.phase {
+            Phase::Closing(Closing {
+                expired: false,
+                side:
+                    ClosingSide::Receiver {
+                        cleanup_deadline, ..
+                    },
+                ..
+            }) => *cleanup_deadline,
+            _ => None,
+        }
+    }
+
+    fn worker_barrier(&mut self, route: Epoch, last: Option<u64>) {
+        let Some(deadline) = self.receiver_work_deadline() else {
+            return;
+        };
+        let Endpoint::Receiver(receiver) = &mut self.endpoint else {
+            return;
+        };
+        if !matches!(receiver.close, ReceiverWork::Barrier) {
+            return;
+        }
+        let Some(last) =
+            last.filter(|last| *last <= receiver.last_dispatched && self.gate.is_drained(route))
+        else {
+            receiver.close = ReceiverWork::Failed;
+            self.fail(Fault::Effect);
+            self.drop_stream();
+            return;
+        };
+        if let Ok(token) = receiver.handoff.cleanup_gate.open() {
+            receiver.close = ReceiverWork::Cleanup { token, last };
+            if self
+                .submit_worker(WorkerJob::Cleanup {
+                    route,
+                    cleanup: token,
+                    issued_at: self.now,
+                    deadline,
+                })
+                .is_err()
+            {
+                self.worker_result_missing(true);
+            }
+        } else {
+            receiver.close = ReceiverWork::Settled {
+                last,
+                confirmed: false,
+            };
+            self.fail(Fault::Effect);
+        }
+    }
+
+    fn worker_cleanup(
+        &mut self,
+        route: Epoch,
+        epoch: Epoch,
+        outcome: Result<WorkerAck, ClockRegression>,
+    ) {
+        let Endpoint::Receiver(receiver) = &mut self.endpoint else {
+            return;
+        };
+        if receiver
+            .retired_cleanup
+            .take_if(|token| *token == epoch)
+            .is_some()
+        {
+            if outcome.is_err() {
+                self.fail(Fault::Clock);
+            }
+            return;
+        }
+        let ReceiverWork::Cleanup { token, last } = receiver.close else {
+            return;
+        };
+        if epoch != token {
+            return;
+        }
+        let Ok(ack) = outcome else {
+            self.fail(Fault::Clock);
+            return;
+        };
+        let gate = &receiver.handoff.cleanup_gate;
+        let closed =
+            ack == (WorkerAck::Cleanup {
+                outcome: CleanupOutcome::Clean,
+                held: 0,
+            }) && self.gate.is_drained(route)
+                && gate.is_current(token)
+                && gate.close(token).is_ok()
+                && gate.is_drained(token);
+        if !closed {
+            let _ = gate.fault(token);
+        }
+        if self.check() && self.receiver_work_deadline().is_some() {
+            if let Endpoint::Receiver(receiver) = &mut self.endpoint {
+                receiver.close = ReceiverWork::Settled {
+                    last,
+                    confirmed: closed && !receiver.evidence_gap,
+                };
+            }
         }
     }
 
@@ -663,7 +1195,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
     fn select_write(&mut self) -> Result<(), Fault> {
         let (frame, publication) = if let Some(frame) = self.controls.pop() {
             (frame, None)
-        } else if let Some(publication) = self.publications.pop_front() {
+        } else if let Some(publication) = self.take_publication() {
             let seq = next(self.last_flushed)?;
             let transition = if publication.is_up() {
                 Transition::Up
@@ -687,6 +1219,17 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         Ok(())
     }
 
+    fn take_publication(&mut self) -> Option<Published> {
+        match &mut self.endpoint {
+            Endpoint::Source(source) if matches!(self.phase, Phase::Active(_)) => {
+                source.publication()
+            }
+            #[cfg(test)]
+            Endpoint::Scripted(script) => script.publications.pop_front(),
+            _ => None,
+        }
+    }
+
     fn poll_write(&mut self) {
         if !self.check() {
             return;
@@ -700,7 +1243,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
                 self.fail(fault);
                 return;
             }
-            if !publication.reservation().is_current() {
+            if self.epoch != Some(publication.epoch()) || !publication.reservation().is_current() {
                 self.fail(Fault::Effect);
                 return;
             }
@@ -740,7 +1283,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
     fn flushed(&mut self, frame: FrameV1) -> Result<(), Fault> {
         match frame {
             FrameV1::Start(..) if matches!(self.phase, Phase::Admitting(Admission::StartFlush)) => {
-                self.activate()?;
+                self.activate_source()?;
             }
             FrameV1::Key(_, seq, ..) => self.last_flushed = seq,
             FrameV1::Challenge(_, challenge) => {
@@ -798,21 +1341,29 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             }
             Phase::Ended => return,
             Phase::Admitting(_) => {
+                self.fence_route(safety);
+                self.discard_publications();
+                self.detach_hook();
                 self.drop_stream();
                 return;
             }
             Phase::Active(renewal) => renewal,
         };
-        if let Some(epoch) = self.epoch {
-            let _ = if safety {
-                self.gate.fault(epoch)
+        if self.time_trusted && matches!(self.endpoint, Endpoint::Receiver(_)) {
+            let now = self.clock.now();
+            if now < self.now {
+                self.time_trusted = false;
             } else {
-                self.gate.close(epoch)
-            };
+                self.now = now;
+            }
         }
-        self.publications.clear();
+        self.fence_route(safety || !self.time_trusted);
+        self.discard_publications();
         self.input.clear();
-        self.effects.discard_unentered();
+        #[cfg(test)]
+        if let Endpoint::Scripted(script) = &mut self.endpoint {
+            script.effects.discard_unentered();
+        }
         self.controls.clear();
 
         let close_end = deadline(self.now, CLOSE_BUDGET);
@@ -840,6 +1391,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
             },
         });
         if !time_trusted {
+            self.detach_hook();
             self.invalidate_time();
             return;
         }
@@ -855,6 +1407,37 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         if self.stream.is_some() {
             if let Err(fault) = self.queue_stop(notify_receiver_stop, safety) {
                 self.fail(fault);
+            }
+        }
+        self.detach_hook();
+    }
+
+    fn fence_route(&self, safety: bool) {
+        if let Some(epoch) = self.epoch {
+            let _ = if safety {
+                self.gate.fault(epoch)
+            } else {
+                self.gate.close(epoch)
+            };
+        }
+    }
+
+    fn discard_publications(&mut self) {
+        match &mut self.endpoint {
+            Endpoint::Source(source) => source.discard(),
+            Endpoint::Receiver(_) => {}
+            #[cfg(test)]
+            Endpoint::Scripted(script) => script.publications.clear(),
+        }
+    }
+
+    fn detach_hook(&mut self) {
+        if let (Endpoint::Source(source), Some(epoch)) = (&mut self.endpoint, self.epoch) {
+            let detached = source.hook.on_command(HookCommand::Deactivate(epoch))
+                == (HookAck::Deactivated { applied: true });
+            source.discard();
+            if detached {
+                self.detached(epoch);
             }
         }
     }
@@ -932,7 +1515,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
                 } => *cleanup_deadline = None,
             }
         }
-        self.effects.distrust_time();
+        self.expire_receiver_work(true);
         self.drop_stream();
     }
 
@@ -977,25 +1560,18 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
+    #[cfg(test)]
     fn receiver_cleanup_open(&mut self) -> bool {
-        self.check()
-            && matches!(
-                &self.phase,
-                Phase::Closing(Closing {
-                    side: ClosingSide::Receiver {
-                        cleanup_deadline: Some(_),
-                        ..
-                    },
-                    ..
-                })
-            )
+        self.check() && self.receiver_work_deadline().is_some()
     }
 
+    #[cfg(test)]
     fn close_barrier(&mut self, epoch: Epoch) -> bool {
         if !self.receiver_cleanup_open() || Some(epoch) != self.epoch {
             return false;
         }
-        if let Ok(frozen) = self.effects.barrier(&self.gate, epoch) {
+        let gate = Arc::clone(&self.gate);
+        if let Ok(frozen) = self.scripted_mut().effects.barrier(&gate, epoch) {
             frozen
         } else {
             self.fail(Fault::Effect);
@@ -1003,11 +1579,12 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
+    #[cfg(test)]
     fn begin_release(&mut self) -> Option<ReleaseToken> {
         if !self.receiver_cleanup_open() {
             return None;
         }
-        if let Ok(token) = self.effects.begin_release() {
+        if let Ok(token) = self.scripted_mut().effects.begin_release() {
             token
         } else {
             self.fail(Fault::Effect);
@@ -1015,16 +1592,29 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
         }
     }
 
+    #[cfg(test)]
     fn complete_release(&mut self, token: ReleaseToken, released: bool) -> bool {
         self.check();
-        self.effects.complete_release(token, released)
+        self.scripted_mut()
+            .effects
+            .complete_release(token, released)
     }
 
     fn maybe_terminal(&mut self) -> Result<(), Fault> {
         let wire = self.binding.map(|binding| binding.wire);
+        let cleanup = match &self.endpoint {
+            Endpoint::Receiver(ReceiverOwner {
+                close: ReceiverWork::Settled { last, confirmed },
+                ..
+            }) => Some((*last, *confirmed)),
+            #[cfg(test)]
+            Endpoint::Scripted(script) => script.effects.terminal(),
+            _ => None,
+        };
         if let (
             Phase::Closing(Closing {
                 peer_stop: true,
+                expired: false,
                 safety,
                 side:
                     ClosingSide::Receiver {
@@ -1033,7 +1623,7 @@ impl<C: Clock, S: ByteStream, F: FixtureSecrets> KeyboardSessionV1<C, S, F> {
                 ..
             }),
             Some((last, confirmed)),
-        ) = (&mut self.phase, self.effects.terminal())
+        ) = (&mut self.phase, cleanup)
         {
             if !*terminal_queued {
                 let wire = wire.ok_or(Fault::Binding)?;
