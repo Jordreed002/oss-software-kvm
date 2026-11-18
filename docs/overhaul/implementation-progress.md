@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## User correction: minimal core tests, 2026-11-18
+
+The user clarified that the project should keep minimal core tests rather than pursue high coverage. Root recorded this in AGENTS.md. Earlier exhaustive acceptance matrices are no longer a requirement to preserve overlapping tests. Future work should keep essential integration behavior, main failure paths and concrete bug regressions, with small fixtures and no coverage target. Supporting configuration and recovery work should expand only when the first usable Windows keyboard milestone requires it.
+
+A physical-line audit of the 19 rebuild crates counted 62,638 Rust lines, including 34,562 lines in identifiable tests and test fixtures, about 55 percent. These figures include comments and blank lines and exclude some embedded test helpers. They measure size, not redundancy. The coordinator accounts for 7,975 test lines out of 10,955 total, and is a priority for removing repeated wrapper tests and fixture setup. The current endpoint recheck remains limited to the two concrete review blockers; no further coverage expansion is planned.
+
 ## Worker endpoint review corrections, 2026-11-18
 
 Independent Sol review withheld ADR0025 acceptance for two ordering gaps. Revocation destroyed the writer's publication guard before dropping the stream, and a foreign reply overflowing the worker result slot could set an uncorrelated loss flag. Root now aborts I/O while the writer still holds its guard and permits loss signaling only for the exact operation, route, sequence and cleanup token of the job serviced by that endpoint.
