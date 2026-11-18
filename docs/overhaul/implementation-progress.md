@@ -2,6 +2,10 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Real worker software endpoints accepted, 2026-11-18
+
+The final independent Sol recheck found no blockers in source abort ordering, correlated worker result loss or exact held-key ownership. Its independent Windows run passed all 78 transport tests and strict all-target lint. Root's focused Windows and native WSL runs and Apple cross-Clippy passed on the corrections, after full Windows/WSL rebuild checks passed on the implementation. ADR0025 is accepted for synthetic input, bounded memory streams and FakeSink only. TLS and native execution remain outside acceptance. No further test expansion is required; the user's minimal-core-test instruction governs subsequent pruning and development.
+
 ## User correction: minimal core tests, 2026-11-18
 
 The user clarified that the project should keep minimal core tests rather than pursue high coverage. Root recorded this in AGENTS.md. Earlier exhaustive acceptance matrices are no longer a requirement to preserve overlapping tests. Future work should keep essential integration behavior, main failure paths and concrete bug regressions, with small fixtures and no coverage target. Supporting configuration and recovery work should expand only when the first usable Windows keyboard milestone requires it.

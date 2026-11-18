@@ -1,6 +1,6 @@
 # ADR 0025: Drive the keyboard transport with the route cores
 
-- **Status:** Reviewed implementation contract; software endpoint implementation pending
+- **Status:** Accepted software endpoints with synthetic input and FakeSink; no TLS or native execution
 - **Date:** 2026-11-18
 
 ## Decision
@@ -113,6 +113,10 @@ Feed synthetic raw keys to the real hook and assert wire frames by decoding actu
 Preserve the 71 accepted route library cases plus the seven two-ended cases, the ten allocation integration cases and the default compile-fail doctest. Preserve all 48 accepted transport cases alongside the new integration cases. Run focused locked, offline tests on Windows and native WSL for `kvm-foundation`, `kvm-keyboard-route` and `kvm-keyboard-transport`, including the route doctest and `test-support` warm-path allocation run. Run focused formatting and strict all-target clippy, including the route `test-support` configuration and Apple cross-clippy where installed. Record case counts and any unavailable check. These runs establish software behavior and finite simulated evidence for this slice.
 
 ## Root review constraints
+
+Root acceptance, 2026-11-18: the independent Sol recheck at `b383a5d` found no blockers after source abort ordering and worker loss correlation were corrected. Root passed the full Windows and native WSL rebuild checks on the delivered implementation, and focused Windows/WSL tests and strict lint on the corrections, with installed Apple cross-Clippy. The final transport suite has 78 cases. This accepts software ordering and finite simulated evidence only. It establishes no authentication, native insertion, physical delivery, readiness or authority.
+
+The user's later minimal-core-test instruction supersedes the matrix's preservation requirement for future cleanup. The matrix records acceptance evidence, not a coverage target or a prohibition on removing redundant cases and fixtures.
 
 The receiver reservation stays with the worker through the ledger change, prefix update and nonblocking result-publication attempt. The result slot carries categories, correlation and the frozen prefix, not the `Published` guard. Drop the guard after that publication attempt even if the result is deliberately lost. Otherwise waiting for route drain before consuming the result could deadlock the close barrier. A lost result remains an evidence gap.
 
