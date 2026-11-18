@@ -42,6 +42,11 @@ Use two named Windows machines on an agreed test LAN. Each run has one source ke
 
 ### Trust choices for user review
 
+User selection, 2026-11-18: use short-lived lab identities with manual fingerprint verification
+for the first two-machine trial. This is design selection only. It authorizes no credential
+generation, import or storage, enrollment, native input or probe execution. Provisioning and
+private-material handling still need their reviewed implementation and explicit execution scope.
+
 Recommend short-lived, independently provisioned lab certificate/key pairs kept in memory, with both operators verifying the peer's certificate fingerprint out of band and approving the exact role. Pin the full leaf fingerprint on both sides and bind roles and route to the TLS session. Review `kvm-network::{RustlsTcpConnector, RustlsTcpAcceptor, GenerationBoundPeerSession}` and `kvm-security::PairedSessionAdmission` for TLS verification, generation fencing and exporter/allowlist patterns. Review the narrow reuse under ADR 0003 before adopting any code. The legacy peer protocol carries wider traffic and reconnect features. Legacy `kvm-runtime` preparation loads configured identity files, and `WindowsCredentialStore` can persist secrets. Neither is needed for the trial.
 
 The user chooses lab identities and manual verification or an existing managed PKI with exact peer pinning. Review how private material enters memory before the trial. Durable pairing with per-user key storage needs a separate design. [ADR 0005](0005-native-identity-storage.md) stays cancelled. The user also approves the host pair and network, the loss-of-worker recovery limit, and the physical test window.

@@ -882,9 +882,16 @@ fn safety_upgrade_reencodes_unpolled_terminal_and_aborts_polled_terminal() {
             pair.receiver.writer.as_ref().unwrap().frame,
             FrameV1::Terminal(..)
         ));
+        let selected_deadline = pair.receiver.writer.as_ref().unwrap().deadline;
+        pair.receiver.clock.advance(1);
         pair.receiver.stop(true);
         if progress.is_some() {
             assert!(pair.receiver.stream.is_none());
+        } else {
+            assert_eq!(
+                pair.receiver.writer.as_ref().unwrap().deadline,
+                selected_deadline
+            );
         }
         pair.detach();
         pair.pump(6);

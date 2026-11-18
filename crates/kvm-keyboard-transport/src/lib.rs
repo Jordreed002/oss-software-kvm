@@ -35,7 +35,8 @@ impl SimulatedTerminal {
         self.cleanup_confirmed
     }
 
-    /// Whether the simulated receiver reported a safety latch.
+    /// Whether the simulated receiver reported a safety latch through its
+    /// Terminal's first-write cutoff. Later receiver reasons are not visible.
     pub const fn safety_latched(self) -> bool {
         self.safety_latched
     }
@@ -65,7 +66,8 @@ impl SimulatedClose {
         self.local_settled && matches!(self.terminal, Some(terminal) if terminal.cleanup_confirmed)
     }
 
-    /// Whether a safety reason was observed during the simulated session.
+    /// The source owner's sticky local latch, including received peer snapshot
+    /// bits. It cannot describe remote reasons after their wire cutoff.
     pub const fn safety_latched(self) -> bool {
         self.safety_latched
     }

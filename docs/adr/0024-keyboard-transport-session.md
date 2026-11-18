@@ -1,6 +1,6 @@
 # ADR 0024: Bind a keyboard route to one transport session
 
-- **Status:** Proposed
+- **Status:** Step 1 fake-stream codec and owner accepted; endpoints and TLS proposed
 - **Date:** 2026-11-17
 
 ## Context and reuse review
@@ -71,7 +71,7 @@ Begin the 3 s absolute admission deadline on the source before dial and on the r
 
 Each frame has `body_len:u16 | version:u8 | kind:u8 | role:u8 | reserved:u8 | body[body_len]`. Integers are unsigned big-endian. `version=1`, `role=1` for source and `2` for receiver, `reserved=0`. `body_len` counts only the body and is at most 1024 bytes. Require the exact size for the kind. The decoder keeps a six-byte header and one fixed body buffer, validates the header before reading its body, and handles fragmented and coalesced input. A malformed header, size, enum, role or truncated EOF faults the connection with no resynchronization. A partial frame has 250 ms from its first plaintext byte to completion, subject to any earlier owner deadline.
 
-In this table `binding` is `route[16] | link[32]`. `safety` is `0` for ordinary close, `1` for a safety latch. `cleanup` is `0` for confirmed releases, `1` for unconfirmed cleanup. Values in brackets are byte counts. Key usages are from the implicit HID Keyboard/Keypad page `0x07`.
+In this table `binding` is `route[16] | link[32]`. `safety` is `0` for no reason observed through the frame's first-write cutoff, `1` for a safety latch observed through that cutoff. `cleanup` is `0` for confirmed releases, `1` for unconfirmed cleanup. Values in brackets are byte counts. Key usages are from the implicit HID Keyboard/Keypad page `0x07`.
 
 | Kind | Sender | Body in byte order | Body bytes |
 | --- | --- | --- | ---: |
@@ -137,7 +137,7 @@ Keep `last_inserted` at the receiver effect owner. It is the highest contiguous 
 
 The receiver has 250 ms total from revocation for route drain, worker Close, release-only cleanup and cleanup-gate drain. Await the exact route drain before opening a separate cleanup gate, then use the same absolute deadline for `WorkerCore` cleanup, bounded release retries, correlating the worker result and final cleanup drain. Keep potentially inserted downs until their release is confirmed. Only the restricted `submit_release` path runs on that gate. When native effects are reviewed, require the original eligible desktop for cleanup. On timeout fence the cleanup gate, keep any still-live effect state reachable, and report uncertainty. A late drain or result never upgrades the report.
 
-Receiver sends one `Terminal` only after observing matching `SourceStop`, freezing the insertion watermark and determining cleanup. `cleanup=0` requires both drains, an in-budget matching `Clean` with no held entries and no evidence gap. `cleanup=1` records uncertainty when the watermark is still known. If the worker is lost or never reaches the close barrier, the receiver cannot supply the watermark and closes without Terminal. The `safety` bit stays sticky independently of cleanup and includes any observed peer or local safety reason.
+Receiver sends one `Terminal` only after observing matching `SourceStop`, freezing the insertion watermark and determining cleanup. `cleanup=0` requires both drains, an in-budget matching `Clean` with no held entries and no evidence gap. `cleanup=1` records uncertainty when the watermark is still known. If the worker is lost or never reaches the close barrier, the receiver cannot supply the watermark and closes without Terminal. The `safety` bit stays sticky independently of cleanup and includes peer snapshot bits and local safety reasons observed through the first-write cutoff. Later reasons remain sticky locally and cannot alter emitted bytes.
 
 Source accepts Terminal only on the exact closing connection and binding, after its own Stop was flushed, before its close deadline and with `last_inserted <= last_flushed`. If the result arrives while that flush is pending, stage at most one complete frame and discard it on any flush failure or deadline. Retain a validated Terminal across EOF while the local drain and detachment settle within budget. A valid `cleanup=1`, a missing or mismatched Terminal, or an unconfirmed local close leaves cleanup unconfirmed. A duplicate cannot replace accepted evidence, and a late result cannot settle another attempt. A smaller watermark than `last_flushed` is valid and describes an incomplete insertion prefix even when cleanup is confirmed.
 
@@ -163,6 +163,32 @@ The next source change ends after steps 1 and 2. A later ADR 0015 amendment must
 | Terminal | Verify an exact smaller insertion prefix can accompany clean release, failed insertion cannot advance it, and uncertain cleanup and the safety bit survive transport. Wrong binding, out-of-range watermark, duplicate, missing or late result cannot satisfy close. A valid Terminal plus failed local drain/detachment still leaves close unconfirmed. |
 
 ## Decisions before live use
+
+User selection, 2026-11-18: short-lived lab identities and manual fingerprint verification.
+This replaces the open lab-versus-managed-PKI choice for the first trial. It does not authorize
+generating, importing or storing credentials, using private test material or running native input.
+The trust-input owner, provisioning procedure and physical test window remain separate gates.
+
+### Step 1 acceptance record, 2026-11-18
+
+Independent Sol reviews and the final recheck found no blocking code counterexample in
+`efdff7d` under the explicitly amended first-write safety cutoff. Root clarified the wire table,
+Terminal wording and public simulated-evidence getters to name that cutoff and distinguish the
+source owner's sticky local latch from remote future state. A selected-frame deadline assertion
+also pins that incorporating an unpolled safety reason cannot extend its write budget.
+
+All 48 tests pass on Windows and native WSL with focused strict lint, formatting and Apple
+cross-clippy. Full rebuild scripts passed at the preceding 45-test source; subsequent focused
+checks cover the added crossing and snapshot regressions. Source scope is the new crate, its
+one path-dependency lock node and root-owned scripts/docs. No existing worker, coordinator,
+foundation or native behavior changed. Step 2 still needs its own reviewed API contract.
+
+The fake transport can conservatively reject legitimate replies under hidden write progress
+or an unflushed previous reply. It does not guarantee lossless delivery under arbitrary
+buffering. Shared safety-refresh logic covers all Stop/Terminal kinds, but each partial-write
+safety upgrade kind is not tested separately. Controller loss has no distinct process fixture,
+and post-poll clock changes and receiver Stop during blocked renewal writes are not exhaustive.
+No accepted evidence is authenticated or ongoing readiness, permission or input authority.
 
 The next change needs approval of this protocol and its narrow worker API amendments. It can use fixture identities immediately after that review. The authenticated adapter additionally needs dependency and boundary review and an approved source of test material before any TLS tests with private material. Host names, addresses, certificate source and operator procedures do not block the fake-stream implementation.
 

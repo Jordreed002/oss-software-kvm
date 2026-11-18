@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Keyboard protocol fake-stream Step 1 accepted, 2026-11-18
+
+Final independent Sol review found no blocking code counterexample at efdff7d under the explicit first-write safety snapshot amendment. Root aligned the wire table, Terminal description and simulated getters with that cutoff and added a deadline-preservation assertion. All 48 tests pass on Windows and native WSL, with strict host lint, formatting and prior Apple cross-clippy. Existing production worker/coordinator APIs remain unchanged. Scope is simulated protocol behavior only, not authenticated evidence or ongoing remote readiness.
+
+The user selected short-lived lab identities with manual fingerprint verification for the first Windows trial. This is design selection only and grants no credential generation/import/storage or native execution authorization. Those gates remain closed. The next source dependency is the reviewed integration with real hook/worker cores and FakeSink, preserving loopback behavior and replacing fixture effect inferences with explicit per-event results.
+
 ## Keyboard fake-stream transport corrected under renewed review, 2026-11-18
 
 Sol delivered the nine-frame codec and private protocol owner in kvm-keyboard-transport, using bounded fake streams, clocks, exporters and effect outcomes. Public evidence is explicitly Simulated. Root added it to rebuild scripts. Initial independent reviews found raw fixture-output assertions, early renewal of an unsent challenge and stale safety serialization. Root redacted assertion failures, pinned repeat held-count behavior and aligned fake cleanup with oldest-held-first order. Renewal now distinguishes queued, counted-written and flushed challenges; a crossing reply is staged until successful flush.
