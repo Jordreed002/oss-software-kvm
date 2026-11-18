@@ -2,6 +2,12 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Real keyboard worker endpoint contract reviewed, 2026-11-18
+
+ADR0025 specifies the next software slice: synthetic input through the real hook, accepted codec and bounded memory streams into a separate real worker with FakeSink. Per-event results replace fixture inferences, the receiver checks held ownership on the serialized effect path, and route drain, the ordered barrier and release-only cleanup share one absolute work deadline. Root clarified guard release after nonblocking result publication to avoid a drain/result cycle and required blocked worker service to remain separate from the protocol owner turn.
+
+Implementation and independent acceptance are pending. The existing loopback path and 48 protocol regressions must remain intact. No TLS, credentials, native input, readiness or agent wiring is authorized by this source contract. The parallel lab TLS adapter design remains a separate proposal.
+
 ## Keyboard protocol fake-stream Step 1 accepted, 2026-11-18
 
 Final independent Sol review found no blocking code counterexample at efdff7d under the explicit first-write safety snapshot amendment. Root aligned the wire table, Terminal description and simulated getters with that cutoff and added a deadline-preservation assertion. All 48 tests pass on Windows and native WSL, with strict host lint, formatting and prior Apple cross-clippy. Existing production worker/coordinator APIs remain unchanged. Scope is simulated protocol behavior only, not authenticated evidence or ongoing remote readiness.

@@ -45,6 +45,7 @@ ADRs summarize and link to the detailed documents; they do not duplicate them.
 | [0022](0022-windows-keyboard-milestone.md) | Two-machine Windows keyboard milestone | Synthetic slice accepted; native milestone proposed | 2026-11-17 |
 | [0023](0023-windows-native-observation.md) | Windows native observation development probe | Source/fake tests accepted; native execution gated | 2026-11-18 |
 | [0024](0024-keyboard-transport-session.md) | Keyboard transport session and route leases | Fake-stream Step 1 accepted; endpoints and TLS proposed | 2026-11-18 |
+| [0025](0025-keyboard-worker-endpoints.md) | Real route cores behind software transport endpoints | Reviewed implementation contract; implementation pending | 2026-11-18 |
 
 Standalone component acceptance covers only the reviewed pure behavior recorded
 in [implementation progress](../overhaul/implementation-progress.md). It does
