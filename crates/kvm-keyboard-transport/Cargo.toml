@@ -1,0 +1,14 @@
+[package]
+name = "kvm-keyboard-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Keyboard transport v1 codec and simulated session owner"
+
+[dependencies]
+kvm-keyboard-route = { path = "../kvm-keyboard-route" }
+
+[lints]
+workspace = true

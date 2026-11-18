@@ -2,6 +2,14 @@
 
 Evidence checkpoint: 2026-11-18. This ledger records delivered work and acceptance evidence. It does not estimate completion percentages or close physical gates from software checks.
 
+## Keyboard fake-stream transport corrected under renewed review, 2026-11-18
+
+Sol delivered the nine-frame codec and private protocol owner in kvm-keyboard-transport, using bounded fake streams, clocks, exporters and effect outcomes. Public evidence is explicitly Simulated. Root added it to rebuild scripts. Initial independent reviews found raw fixture-output assertions, early renewal of an unsent challenge and stale safety serialization. Root redacted assertion failures, pinned repeat held-count behavior and aligned fake cleanup with oldest-held-first order. Renewal now distinguishes queued, counted-written and flushed challenges; a crossing reply is staged until successful flush.
+
+Further review demonstrated that abort cannot retract a complete Terminal already visible remotely. ADR0024 now explicitly freezes each Stop/Terminal safety snapshot at its first write poll. Later reasons stay sticky locally and the snapshot grants no future permission. Fully written SourceStop flushes may finish so a crossing safety-bearing Terminal can settle; incomplete uncertain writes abort rather than re-encode. Tests cover complete hidden-progress Terminal bytes, counted-full pending flush, crossing safety, unsent challenge replies and deferred renewal.
+
+All 48 transport tests pass on Windows and native WSL Linux, with strict host clippy, formatting and Apple cross-clippy. Full Windows and WSL rebuild scripts passed at the earlier 45-test source, including the accepted 31-test observer; focused checks cover the latest amendments. A fresh independent Sol recheck is active, so transport acceptance is withheld. Conservative hidden-progress renewal rejection and unflushed-reply crossing limits are documented. Real worker endpoints, TLS, trust provisioning, readiness and native operation remain separate work.
+
 ## Windows observer source and fake tests accepted, 2026-11-18
 
 Final independent Sol recheck found no remaining source blockers after the WTS ownership and lifecycle corrections. Peek now refuses a terminal phase observed after its initial check; stop recording samples time after terminal observation, so an old timestamp cannot shorten teardown. One authorizing timestamp sizes pump waits, and an expired preparation skips even zero-time receives. Four additional deterministic cases cover these paths, bringing the fake suite to 31 tests on Windows and native WSL.

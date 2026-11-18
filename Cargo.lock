@@ -855,6 +855,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvm-keyboard-transport"
+version = "0.1.0"
+dependencies = [
+ "kvm-keyboard-route",
+]
+
+[[package]]
 name = "kvm-keymap"
 version = "0.1.0"
 

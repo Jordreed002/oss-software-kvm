@@ -97,6 +97,38 @@ Kind values are hexadecimal. `Key.transition` is `0` Down, including repeats, or
 
 ## Revocation, terminal result and receiver ownership
 
+### Safety snapshot cutoff amendment, 2026-11-18
+
+Source review demonstrated that a peer can receive a complete frame before the sender's local
+flush completes, including when a lower layer reports Pending. An abort cannot retract those
+bytes. Each SourceStop, ReceiverStop and Terminal therefore freezes its wire safety bit at its
+first write poll. A clear bit means no safety reason observed through that cutoff, not a claim
+about the peer's later state. Later reasons remain sticky in the local owner and local evidence.
+This snapshot must never be used as ongoing permission or readiness for another route.
+
+Before the first poll, queued or selected frames may incorporate a newer local safety reason
+without renewing their deadlines. After the cutoff, bytes are immutable. Finish an already
+fully written SourceStop's bounded flush so a crossing Terminal can settle against it. Abort
+an incomplete write with uncertain progress rather than re-encode or resume it after a safety
+upgrade. A fully emitted old Terminal may remain valid across that abort and describes the
+cutoff snapshot only. Future consumers requiring stronger remote-state knowledge need a
+separately reviewed confirmation contract. This amendment authorizes only the fake-stream model.
+
+Renewal progress is also explicit in this model. A merely queued challenge cannot accept a
+reply. After the entire challenge has been counted as written, a valid reply crossing local
+flush is staged and cannot extend the lease until that flush succeeds in budget. A lower layer
+that emits the full challenge while reporting only Pending can cause a legitimate reply to be
+rejected conservatively. A new peer challenge before the previous reply flush also faults under
+the one-outstanding-reply rule. These are deliberate fail-closed liveness limits, not lossless
+transport guarantees. The future TLS adapter must review its actual write/flush contract.
+
+Renewal similarly distinguishes queued, completely written and flushed challenges. A reply to
+an unwritten challenge faults. A matching reply that crosses the challenge's local flush is
+staged and cannot extend the lease until that flush succeeds in budget. Hidden complete progress
+reported as Pending may be rejected conservatively because complete local write is unproven.
+A next peer challenge arriving before the previous reply's flush may also fault; neither case
+extends the lease. They are fail-closed limitations for later adapter review.
+
 The first Stop or fault wins revocation and freezes deadlines. Each owner closes or faults its local route gate and discards pending input. The source asks its hook to detach the exact route. The hook keeps its press ledger and prior release disposition. New presses pass locally after revocation. Before activation, Stop or fault aborts preparation and closes the stream. On an intact active stream, a source with no uncertain partial write sends one `SourceStop(last_flushed, safety)` after discarding queued keys. A receiver that initiates revocation sends one `ReceiverStop(safety)` immediately when the stream is usable. Seeing `ReceiverStop` starts source revocation and its `SourceStop`. Simultaneous stops converge on the same exchange. Source and receiver each bound the exchange to 1 s from their own revocation, independent of the cleanup deadline.
 
 During closing, a receiver awaiting `SourceStop` validates the binding, sequence and usage of crossed keys in wire order and discards them without taking new reservations. `SourceStop.last_flushed` must equal the receiver's last validated wire key number, including keys discarded or refused by a full local queue after wire validation. Already-sent valid renewal traffic may cross Stop before the peer's Stop arrives. Discard it without renewal or reply once locally closing. After `SourceStop`, the source sends nothing further. After `ReceiverStop`, the receiver sends at most Terminal. Framing, binding, sequence, clock or I/O failure aborts the stream. Local cleanup proceeds independently wherever the owner can still enforce its deadlines.
