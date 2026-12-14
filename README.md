@@ -1,163 +1,115 @@
-# OSS Software KVM
+# Switchboard
 
-[![CI](https://github.com/Jordreed002/oss-software-kvm/actions/workflows/ci.yml/badge.svg)](https://github.com/Jordreed002/oss-software-kvm/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust: stable](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Platform: macOS · Windows](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-lightgrey.svg)](#initial-scope)
+Share a mouse and keyboard between Windows, macOS and Linux computers on a
+private LAN. Every computer runs the same app. Either computer can send input
+over the same connection, and either can edit the display arrangement.
+Install the same version on both. Older builds cannot connect to this version;
+pair again after updating.
 
-OSS Software KVM is a planned open-source, bidirectional software KVM for Windows 11 and macOS. Its
-goal is to make computers and their displays feel like one logical workspace: move the pointer across
-a configured display boundary and keyboard focus follows automatically.
+## Choose what to share
 
-## Intended experience
+Choose the input under **Send** on the computer whose hardware you want to use.
 
-- Control either host with keyboards, mice, and trackpads attached to either machine.
-- Treat Windows monitors and a MacBook display as one configurable workspace.
-- Route input according to pointer position without manual hardware switching.
-- Preserve safe local control through disconnects, crashes, and an emergency shortcut.
-- Keep the native Rust daemon running independently from the control-panel UI.
+| Selection | How to use it |
+| --- | --- |
+| Keyboard + mouse | Move the pointer through an orange edge. Typing follows the pointer. |
+| Keyboard only | Select **Share input** or press F8. The other computer's own mouse still controls its desktop. |
+| Mouse only | Cross an orange edge with the mouse or trackpad. Type on the destination computer's own keyboard. |
 
-## Architecture
+Press **Esc** on the sending computer to return. Either computer can start
+the next handoff. Only one direction can be active at a time; if both
+computers start at the same moment, both cancel and you try again.
 
-The core is a Rust Cargo workspace with platform-neutral domain, protocol, routing, topology,
-networking, security, configuration, clipboard, and daemon crates. Native Windows and macOS crates
-currently provide device and display discovery, input injection, capability reporting, and safe
-unsupported-platform stubs.
+**Pointer speed** scales the motion a computer sends. It defaults to 1.5× on a
+Mac (trackpad gestures are short) and 1× elsewhere, and remembers the last
+setting.
 
-A separate Tauri, React, and TypeScript control panel configures and monitors the two-host runtime.
-It provides native identity creation, public pairing-card exchange, visual display placement, secure
-profile validation, and gate-first start/stop controls. Peer communication is authenticated and
-encrypted over the local network.
+## Arrange the displays
 
-### Repository layout
+Both computers show the same map: this computer's displays as its OS arranges
+them, and the other computer's displays as one group. Drag the other computer
+to any free edge of any of your displays. Scroll over it to change its size
+relative to yours. Every place where a display of one computer touches a
+display of the other becomes an orange edge that works in both directions.
+When a single contact covers part of a free edge, the whole free edge hands
+over.
 
-```text
-.
-├── crates/                 # Rust workspace members (platform-neutral + native backends)
-│   ├── kvm-input/          #   Platform-neutral input model and state tracking
-│   ├── kvm-protocol/       #   Versioned wire protocol and framing
-│   ├── kvm-router/         #   Deterministic per-device input routing
-│   ├── kvm-topology/       #   Logical display workspace topology
-│   ├── kvm-network/        #   Authenticated-stream transport primitives
-│   ├── kvm-security/       #   Pairing, peer identity, authorization, credentials
-│   ├── kvm-config/         #   Versioned persistent configuration
-│   ├── kvm-clipboard/      #   Bounded plain-text clipboard synchronization
-│   ├── kvm-daemon/         #   Production daemon lifecycle and safety coordinator
-│   ├── kvm-runtime/        #   Fail-closed runtime composition boundary
-│   ├── kvm-discovery/      #   Bounded untrusted LAN reachability discovery
-│   ├── kvm-diagnostics/    #   Read-only physical-host validation runner
-│   ├── kvm-types/          #   Platform-neutral domain types
-│   ├── kvm-macos/          #   macOS native backend (input, display, permissions)
-│   └── kvm-windows/        #   Windows native backend (input, injection, display)
-├── apps/control-panel/     # Tauri + React + TypeScript Link Console UI
-├── docs/                   # Evolving engineering decisions
-└── .spec/                  # Product, technical, and milestone specifications
-```
+Changes made on either computer apply to both and are saved per user for that
+pair of computers. **Arrange displays** opens the OS display settings to
+rearrange a computer's own monitors; Switchboard follows the new layout.
 
-## Status
+## Connect
 
-The initial engineering foundation is implemented and covered by automated tests. It includes the
-shared input path, protocol, routing, topology, configuration, persistent admitted peer sessions,
-pairing and authorization state, bounded LAN discovery/peer scheduling, daemon safety state,
-logical-workspace pointer handoff, authenticated Follow Active Host keyboard routing, clipboard
-synchronization, and native enumeration, observation, and injection surfaces.
+1. On either computer choose its local Wi-Fi or Ethernet address and select
+   **Listen**.
+2. On the other computer, wait for the address to appear and select
+   **Connect**, or type the address.
+3. On first use compare the six digits shown on both screens. Select **Match**
+   on both only if they agree. A computer remembers one peer.
+4. **Disconnect** ends the session. **Forget** clears the saved pairing.
 
-An explicit aggregate whole-host alpha capture path now exists for Windows and macOS, together with
-exact-session routing, native lifecycle gating, and a fail-closed two-host runtime preparation
-boundary. The foreground runtime now composes secure listener/dialer ownership, exact session
-pumps, native inventory, synchronous capture/suppression, configured edge handoff, and gate-first
-shutdown. It is runnable as a manually provisioned two-host engineering alpha, but physical
-bidirectional acceptance on Windows 11 and macOS is still required before it can be called a usable
-release. Per-device suppression remains deferred until the aggregate alpha is proven on hardware.
+The tray (menu bar on macOS) icon shows the state: two separate screens when
+not connected, joined screens when connected, an arrow towards the computer
+being controlled while input is shared, and **!** when something needs
+attention. Its menu has Show Switchboard, Share input, Disconnect and Quit.
+Closing the window quits the app.
 
-The detailed product and engineering requirements live in:
+Discovery uses UDP port 42682 while a computer listens. If broadcasts are
+blocked, type the other computer's private IPv4 address. Both computers need
+to reach each other over TCP port 42681. Use Switchboard only on trusted
+networks. Pairing credentials, settings and layouts are stored in the
+per-user Switchboard folder (`%APPDATA%\Switchboard`,
+`~/Library/Application Support/Switchboard`, or `~/.config/Switchboard`).
+Input events are never saved.
 
-- [Product and technical specification](.spec/spec.md)
-- [Implementation specification](.spec/implementation.md)
-- [Milestone 02: observable native capture](.spec/milestone-02-capture-transport.md)
-- [Milestone 03: secure session composition](.spec/milestone-03-secure-session-composition.md)
-- [Milestone 04: bidirectional peer establishment](.spec/milestone-04-bidirectional-peer-establishment.md)
-- [Milestone 05: LAN discovery and peer scheduling](.spec/milestone-05-lan-discovery-peer-scheduling.md)
-- [Milestone 06: logical workspace and pointer handoff](.spec/milestone-06-logical-workspace-pointer-handoff.md)
-- [Milestone 07: Follow Active Host keyboard routing](.spec/milestone-07-follow-active-host-keyboard-routing.md)
-- [Milestone 08: authenticated device inventory and routing](.spec/milestone-08-authenticated-device-routing.md)
-- [Milestone 09: exact-generation multi-peer device routing](.spec/milestone-09-multi-peer-routing.md)
-- [Milestone 10: two-host native runtime alpha](.spec/milestone-10-two-host-native-alpha.md)
+## Permissions
 
-To try the current Mac/Windows source alpha, follow the
-[Link Console setup guide](apps/control-panel/README.md). It replaces the earlier hand-written
-profile workflow, while keeping the daemon independent from the UI.
+- **Windows**: while sending, Switchboard shows a small window that holds the
+  focus and the pointer. Windows may block input into elevated windows; run
+  Switchboard elevated only if you need to control elevated apps.
+- **macOS**: allow Switchboard in **System Settings → Privacy & Security →
+  Accessibility** (needed to capture and inject input), and allow local
+  network access if asked. The signed build keeps the same identity, so the
+  permission survives updates.
+- **Linux**: Switchboard reads `/dev/input` and writes `/dev/uinput`. See
+  [linux/README.md](linux/README.md) for the one-time udev rule and `input`
+  group setup, and for X11 versus Wayland behaviour.
 
-The evolving engineering decisions live in:
+System shortcuts may stay local. Between a Mac and a PC, Cmd and Ctrl are
+swapped so shortcuts follow the keyboard you type on.
 
-- [Architecture](docs/architecture.md)
-- [Protocol](docs/protocol.md)
-- [Security](docs/security.md)
-- [Platform notes](docs/platform-notes.md)
-- [Windows Codex worktree and hardware-validation handoff](docs/windows-codex-worktree.md)
+## Build
 
-## Initial scope
+Use the release scripts for every update. They stage builds in
+`target/release/signed/` (Windows, macOS) or `target/linux/` (Linux). Quit
+Switchboard before replacing the installed copy in `target/release/`. A direct
+Cargo build into `target/release` can overwrite the installed copy with an
+unsigned binary, so the scripts use their own target directories.
 
-The first release targets Windows 11 and macOS. It focuses on reliable low-latency keyboard and
-pointer routing, display-boundary transitions, reconnection, failsafe behavior, per-device routing,
-and plain-text clipboard synchronization.
+- **Windows** (Rust + MSVC): `.\build.ps1`. Store the code signing certificate
+  thumbprint from `Cert:\CurrentUser\My` in `%LOCALAPPDATA%\Switchboard\signing.sha1`
+  as ASCII. A local self-signed certificate identifies a development build
+  without establishing public trust.
+- **macOS 13+** (Rust + Xcode command line tools): `bash macos/build.sh`.
+  Save the uppercase fingerprint of your Apple signing identity from
+  `security find-identity -v -p codesigning` in
+  `~/Library/Application Support/Switchboard/signing.sha1`. The first signed
+  build records its designated requirement beside it in `signing.requirement`.
+  Later builds stop if that requirement changes, which keeps the Accessibility
+  approval valid across updates.
+- **Linux** (Rust, plus the X11/Wayland development packages listed in
+  `linux/README.md`): `bash linux/build.sh`.
 
-Linux support, display streaming, WAN remote control, advanced trackpad gestures, and audio
-forwarding are outside the initial release scope.
+Keep the private keys in the local certificate store or Keychain. If a
+certificate expires, review its replacement before updating the fingerprint.
+Neither signing script switches signers automatically.
 
-## Getting started (development)
+## Layout of the source
 
-Install the current stable Rust toolchain with the `rustfmt` and `clippy` components, then build the
-workspace:
-
-```sh
-cargo build --locked --workspace
-```
-
-To run the Link Console alpha end-to-end (including the `kvm-runtime` sidecar), see the
-[Link Console setup guide](apps/control-panel/README.md). macOS requires Accessibility and Input
-Monitoring permissions for the runtime; Windows requires the C++ build tools and allows the runtime
-on Private networks (TCP port 24800). Mutually negotiated protocol-v3 sessions
-also use exporter-authenticated UDP port 24802 for replaceable pointer movement;
-stateful input also takes an ordered, acknowledged UDP shadow while TLS remains
-the safety fallback. The paced, QoS-marked path and gap/jitter telemetry are
-documented in [transport latency hardening](docs/transport-v4-latency-hardening.md).
-
-The emergency escape is **Ctrl + Alt + Shift + Backspace**. Routing is fail-open: if a callback,
-session, or native capture path cannot prove that an event was queued safely, that event stays on the
-local computer.
-
-## Contributing
-
-Contributions are welcome! Please read the [contributing guide](CONTRIBUTING.md) before opening a
-pull request, and note that this project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
-
-The standard checks are:
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
-```
-
-The same checks run on Linux, Windows, and macOS in CI. Native KVM behavior must additionally be
-tested on physical Windows and macOS systems; platform-neutral CI cannot validate input suppression,
-injection, permissions, or end-to-end latency.
-
-## Security
-
-Software KVM captures and injects keyboard and pointer input and authenticates peers over your local
-network. Please review [docs/security.md](docs/security.md) for the threat model and trust boundary.
-Report security-sensitive vulnerabilities privately rather than in a public issue — see
-[Reporting a vulnerability](https://github.com/Jordreed002/oss-software-kvm/security/advisories/new).
-
-## License
-
-Licensed under either of
-
-- [Apache License, Version 2.0](LICENSE-APACHE)
-- [MIT License](LICENSE-MIT)
-
-at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for
-inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as
-above, without any additional terms or conditions.
+- `src/core/` — protocol, pairing (SPAKE2 + compared code), discovery,
+  session, the shared arrangement model and the handoff engine. No OS code.
+- `src/platform/` — one module per OS for display enumeration, input capture
+  and injection.
+- `src/ui/` — the egui window and tray icon, the same on every OS.
+- `assets/tray/` — tray icon artwork (SVG masters and PNG exports).
+- `legacy/` — the previous Win32 widget and Swift app, kept for reference.

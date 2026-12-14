@@ -1,0 +1,291 @@
+//! Tray / menu bar icon. Shows the connection state at a glance and offers the
+//! main actions. Icons come from assets/tray (see its README).
+
+use crate::core::engine::{Phase, Snapshot, Tone};
+use eframe::egui;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tray_icon::{
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Idle,
+    Connected,
+    Sending,
+    Receiving,
+    Attention,
+}
+
+impl State {
+    fn of(s: &Snapshot) -> State {
+        if !s.permitted || s.tone == Tone::Danger {
+            return State::Attention;
+        }
+        match s.phase {
+            Phase::Sending(_) => State::Sending,
+            Phase::Receiving(_) => State::Receiving,
+            Phase::Ready => State::Connected,
+            Phase::Confirm(_) | Phase::Approved => State::Attention,
+            Phase::Idle | Phase::Listening | Phase::Connecting => State::Idle,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One PNG per state, in `State` order.
+macro_rules! set {
+    ($dir:literal, $suffix:literal) => {
+        [
+            include_bytes!(concat!("../../assets/tray/", $dir, "idle", $suffix, ".png")) as &[u8],
+            include_bytes!(concat!("../../assets/tray/", $dir, "connected", $suffix, ".png")),
+            include_bytes!(concat!("../../assets/tray/", $dir, "sending", $suffix, ".png")),
+            include_bytes!(concat!("../../assets/tray/", $dir, "receiving", $suffix, ".png")),
+            include_bytes!(concat!("../../assets/tray/", $dir, "attention", $suffix, ".png")),
+        ]
+    };
+}
+
+/// Icon bytes and the pixels-per-point they are drawn at.
+#[cfg(windows)]
+fn icon_png(state: State, light_taskbar: bool, scale: f32) -> (&'static [u8], f64) {
+    // Windows draws tray icons at 16 px per 100% scaling.
+    const DARK: [[&[u8]; 5]; 4] = [
+        set!("windows/dark/", "-16"),
+        set!("windows/dark/", "-20"),
+        set!("windows/dark/", "-24"),
+        set!("windows/dark/", "-32"),
+    ];
+    const LIGHT: [[&[u8]; 5]; 4] = [
+        set!("windows/light/", "-16"),
+        set!("windows/light/", "-20"),
+        set!("windows/light/", "-24"),
+        set!("windows/light/", "-32"),
+    ];
+    let px = 16.0 * scale;
+    let size = [16.0, 20.0, 24.0, 32.0].iter().position(|&s| s >= px - 0.5).unwrap_or(3);
+    let table = if light_taskbar { &LIGHT } else { &DARK };
+    (table[size][state.index()], 1.0)
+}
+
+#[cfg(target_os = "macos")]
+fn icon_png(state: State, _light: bool, _scale: f32) -> (&'static [u8], f64) {
+    // Template images: macOS tints them for the menu bar. 44 px drawn at 22 pt.
+    const SET: [&[u8]; 5] = set!("macos/", "Template@2x");
+    (SET[state.index()], 2.0)
+}
+
+#[cfg(target_os = "linux")]
+fn icon_png(state: State, _light: bool, _scale: f32) -> (&'static [u8], f64) {
+    // Panel theme is unknown over StatusNotifierItem; most panels are dark.
+    const SET: [&[u8]; 5] = set!("linux/dark/", "-24");
+    (SET[state.index()], 1.0)
+}
+
+fn decode(bytes: &[u8], scale: f64) -> Option<Icon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Icon::from_rgba_with_scale(buf, info.width, info.height, scale).ok()
+}
+
+/// Whether the Windows taskbar uses the light theme (separate from the app theme).
+#[cfg(windows)]
+fn light_taskbar() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("SystemUsesLightTheme");
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: valid NUL-terminated strings and a u32-sized output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && value != 0
+}
+
+#[cfg(not(windows))]
+fn light_taskbar() -> bool {
+    false
+}
+
+/// What the user chose from the tray.
+pub enum Action {
+    Show,
+    Toggle,
+    Disconnect,
+    Quit,
+}
+
+enum Event {
+    Menu(MenuId),
+    Click,
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    show: MenuItem,
+    share: MenuItem,
+    disconnect: MenuItem,
+    quit: MenuItem,
+    events: mpsc::Receiver<Event>,
+    shown: Option<(State, bool, f32)>,
+    menu_state: Option<(&'static str, bool, bool)>,
+    tooltip: String,
+    light: bool,
+    light_at: Instant,
+}
+
+impl Tray {
+    /// `restore` brings the window forward straight from the tray event, so it
+    /// works even while the window is minimised and not repainting.
+    pub fn new(ctx: &egui::Context, restore: impl Fn() + Send + Sync + 'static) -> Option<Tray> {
+        let show = MenuItem::new("Show Switchboard", true, None);
+        let share = MenuItem::new("Share input", false, None);
+        let disconnect = MenuItem::new("Disconnect", false, None);
+        let quit = MenuItem::new("Quit", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[
+            &show,
+            &PredefinedMenuItem::separator(),
+            &share,
+            &disconnect,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])
+        .ok()?;
+
+        let light = light_taskbar();
+        let (bytes, scale) = icon_png(State::Idle, light, ctx.pixels_per_point());
+        let builder = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
+            .with_tooltip("Switchboard");
+        let first = decode(bytes, scale)?;
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(first);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(first);
+        let icon = builder.build().ok()?;
+
+        let (tx, events) = mpsc::channel();
+        let restore = std::sync::Arc::new(restore);
+        {
+            let (tx, ctx, restore, show_id) = (tx.clone(), ctx.clone(), restore.clone(), show.id().clone());
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+                if e.id == show_id {
+                    restore();
+                }
+                let _ = tx.send(Event::Menu(e.id));
+                ctx.request_repaint();
+            })));
+        }
+        {
+            let ctx = ctx.clone();
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = e
+                {
+                    restore();
+                    let _ = tx.send(Event::Click);
+                    ctx.request_repaint();
+                }
+            }));
+        }
+
+        Some(Tray {
+            icon,
+            show,
+            share,
+            disconnect,
+            quit,
+            events,
+            shown: None,
+            menu_state: None,
+            tooltip: String::new(),
+            light,
+            light_at: Instant::now(),
+        })
+    }
+
+    /// Mirror the engine state: icon, tooltip and which menu items apply.
+    pub fn update(&mut self, s: &Snapshot, scale: f32) {
+        if self.light_at.elapsed() > Duration::from_secs(3) {
+            self.light = light_taskbar();
+            self.light_at = Instant::now();
+        }
+        let state = State::of(s);
+        let key = (state, self.light, scale);
+        if self.shown != Some(key) {
+            let (bytes, px_scale) = icon_png(state, self.light, scale);
+            if let Some(icon) = decode(bytes, px_scale) {
+                #[cfg(target_os = "macos")]
+                let _ = self.icon.set_icon_templated(Some(icon));
+                #[cfg(not(target_os = "macos"))]
+                let _ = self.icon.set_icon(Some(icon));
+            }
+            self.shown = Some(key);
+        }
+
+        let tooltip = format!("Switchboard · {}", s.status);
+        if tooltip != self.tooltip {
+            let _ = self.icon.set_tooltip(Some(&tooltip));
+            self.tooltip = tooltip;
+        }
+
+        let handoff = matches!(s.phase, Phase::Sending(_) | Phase::Receiving(_));
+        let menu = (
+            match s.phase {
+                Phase::Sending(_) => "Return here",
+                Phase::Receiving(_) => "Stop receiving",
+                _ => "Share input",
+            },
+            handoff || s.phase == Phase::Ready,
+            s.phase != Phase::Idle && !handoff,
+        );
+        if self.menu_state != Some(menu) {
+            self.share.set_text(menu.0);
+            self.share.set_enabled(menu.1);
+            self.disconnect.set_enabled(menu.2);
+            self.menu_state = Some(menu);
+        }
+    }
+
+    pub fn poll(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            out.push(match e {
+                Event::Click => Action::Show,
+                Event::Menu(id) if id == *self.show.id() => Action::Show,
+                Event::Menu(id) if id == *self.share.id() => Action::Toggle,
+                Event::Menu(id) if id == *self.disconnect.id() => Action::Disconnect,
+                Event::Menu(id) if id == *self.quit.id() => Action::Quit,
+                Event::Menu(_) => continue,
+            });
+        }
+        out
+    }
+}

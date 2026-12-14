@@ -1,0 +1,3 @@
+# Switchboard: let members of the "input" group create virtual input devices.
+# /dev/input/event* nodes are already group "input" on most distributions.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"

@@ -1,21 +1,53 @@
-[workspace]
-resolver = "2"
-members = ["crates/*"]
-exclude = ["apps/control-panel"]
-
-[workspace.package]
-version = "0.1.0"
+[package]
+name = "switchboard"
+version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/Jordreed002/oss-software-kvm"
+description = "Share a keyboard and mouse between Windows, macOS and Linux computers on a private LAN"
 
-[workspace.lints.rust]
-unsafe_code = "deny"
-missing_debug_implementations = "warn"
-unreachable_pub = "warn"
+[[bin]]
+name = "switchboard"
+path = "src/main.rs"
 
-[workspace.lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
+[dependencies]
+spake2 = "0.4"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+if-addrs = "0.13"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+png = "0.18"
+tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+core-foundation = "0.10"
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+x11rb = { version = "0.14", features = ["randr"] }
+libc = "0.2"
+# The KSNI (StatusNotifierItem over D-Bus) backend needs no GTK.
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

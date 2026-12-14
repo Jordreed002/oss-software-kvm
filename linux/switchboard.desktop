@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Switchboard
+GenericName=Keyboard and mouse sharing
+Comment=Share a keyboard and mouse with other computers on your network
+Exec=switchboard
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;Network;
+Keywords=kvm;keyboard;mouse;share;
+StartupNotify=false
