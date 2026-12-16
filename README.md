@@ -22,7 +22,9 @@ computers start at the same moment, both cancel and you try again.
 
 **Pointer speed** scales the motion a computer sends. It defaults to 1.5× on a
 Mac (trackpad gestures are short) and 1× elsewhere, and remembers the last
-setting.
+setting. A Windows PC also applies its own pointer speed and **Enhance pointer
+precision** setting to the motion it sends, so its mouse feels the same on the
+other computer.
 
 ## Arrange the displays
 

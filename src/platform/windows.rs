@@ -65,6 +65,109 @@ pub fn open_permission_settings() -> bool {
     false
 }
 
+/// Raw mouse counts bypass the user's Windows pointer settings. This applies
+/// them again, so the shared pointer moves like the local one.
+struct Ballistics {
+    /// "Enhance pointer precision" curve: counts per report to pixels.
+    curve: Option<[(f64, f64); 5]>,
+    /// Pointer speed slider.
+    gain: f64,
+    /// Sub-pixel motion owed.
+    owed: (f64, f64),
+}
+
+impl Ballistics {
+    /// Windows scales the registry curve by these before using it.
+    const COUNTS: f64 = 3.5;
+    const CURVE_DPI: f64 = 150.0;
+    const X: [f64; 5] = [0.0, 0.43, 1.25, 3.86, 40.0];
+    const Y: [f64; 5] = [0.0, 1.07027, 4.14063, 18.98438, 443.75];
+
+    const FLAT: Ballistics = Ballistics {
+        curve: None,
+        gain: 1.0,
+        owed: (0.0, 0.0),
+    };
+
+    /// The user's current settings.
+    fn load() -> Ballistics {
+        let mut mouse = [0i32; 3];
+        let mut slider = 10i32;
+        // SAFETY: SPI_GETMOUSE writes three ints and SPI_GETMOUSESPEED one.
+        let dpi = unsafe {
+            if SystemParametersInfoW(SPI_GETMOUSE, 0, mouse.as_mut_ptr().cast(), 0) == 0 {
+                return Self::FLAT;
+            }
+            SystemParametersInfoW(SPI_GETMOUSESPEED, 0, (&mut slider as *mut i32).cast(), 0);
+            f64::from(windows_sys::Win32::UI::HiDpi::GetDpiForSystem().max(96))
+        };
+        let slider = slider.clamp(1, 20);
+        if mouse[2] == 0 {
+            // Without acceleration the slider is a plain multiplier.
+            let n = f64::from(slider);
+            let gain = match slider {
+                1 | 2 => n / 32.0,
+                3..=10 => (n - 2.0) / 8.0,
+                _ => 1.0 + (n - 10.0) / 4.0,
+            };
+            return Ballistics { gain, ..Self::FLAT };
+        }
+        let x = mouse_curve("SmoothMouseXCurve").unwrap_or(Self::X);
+        let y = mouse_curve("SmoothMouseYCurve").unwrap_or(Self::Y);
+        // Interpolation needs strictly rising inputs.
+        let (x, y) = if x.windows(2).all(|w| w[1] > w[0]) { (x, y) } else { (Self::X, Self::Y) };
+        Ballistics {
+            curve: Some(std::array::from_fn(|i| {
+                (x[i] * Self::COUNTS, y[i] * dpi / Self::CURVE_DPI)
+            })),
+            gain: f64::from(slider) / 10.0,
+            owed: (0.0, 0.0),
+        }
+    }
+
+    /// Whole pixels for one mouse report.
+    fn apply(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let (fx, fy) = (f64::from(dx), f64::from(dy));
+        let mut gain = self.gain;
+        let counts = fx.hypot(fy);
+        if let Some(curve) = self.curve.filter(|_| counts > 0.0) {
+            // Past the last point, continue along the last segment.
+            let i = (1..4).find(|&i| counts <= curve[i].0).unwrap_or(4);
+            let ((x0, y0), (x1, y1)) = (curve[i - 1], curve[i]);
+            gain *= (y0 + (counts - x0) * (y1 - y0) / (x1 - x0)) / counts;
+        }
+        let (x, y) = (self.owed.0 + fx * gain, self.owed.1 + fy * gain);
+        self.owed = (x.fract(), y.fract());
+        (x.trunc() as i32, y.trunc() as i32)
+    }
+}
+
+/// A pointer curve from the registry: five little-endian 16.16 values, each
+/// padded to eight bytes.
+fn mouse_curve(name: &str) -> Option<[f64; 5]> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    let mut data = [0u8; 40];
+    let mut len = data.len() as u32;
+    // SAFETY: valid null-terminated strings; `len` is the size of `data`.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide("Control Panel\\Mouse").as_ptr(),
+            wide(name).as_ptr(),
+            RRF_RT_REG_BINARY,
+            null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (result == ERROR_SUCCESS && len as usize == data.len()).then(|| {
+        std::array::from_fn(|i| {
+            let b = &data[i * 8..i * 8 + 4];
+            f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])) / 65536.0
+        })
+    })
+}
+
 enum Request {
     Capture(Inputs, Sender<Result<(), CaptureError>>),
     Release(Option<(i32, i32)>, Sender<()>),
@@ -343,6 +446,7 @@ struct Capture {
     inputs: Option<Inputs>,
     mouse: bool,
     raw: bool,
+    ballistics: Ballistics,
     hidden: bool,
     center: (i32, i32),
     previous: HWND,
@@ -485,6 +589,7 @@ fn capture_thread(sink: Sink, inbox: Receiver<Request>, ready: Sender<usize>) {
             inputs: None,
             mouse: false,
             raw: false,
+            ballistics: Ballistics::FLAT,
             hidden: false,
             center: (0, 0),
             previous: null_mut(),
@@ -606,6 +711,7 @@ impl Capture {
             self.hidden = true;
         }
         self.center = (cx, cy);
+        self.ballistics = Ballistics::load();
         self.raw = relative_mouse(self.hwnd);
         Ok(())
     }
@@ -684,10 +790,10 @@ impl Capture {
                         self.raw = false;
                         SetCursorPos(self.center.0, self.center.1);
                     } else if mouse.lLastX != 0 || mouse.lLastY != 0 {
-                        send(Captured::Move {
-                            dx: mouse.lLastX,
-                            dy: mouse.lLastY,
-                        });
+                        let (dx, dy) = self.ballistics.apply(mouse.lLastX, mouse.lLastY);
+                        if dx != 0 || dy != 0 {
+                            (self.sink)(Captured::Move { dx, dy });
+                        }
                     }
                 }
                 // DefWindowProc releases the foreground raw input packet.
