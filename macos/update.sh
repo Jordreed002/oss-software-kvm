@@ -77,7 +77,7 @@ launch() {
 install_build() {
     local commit short pid
     commit=$(get staged)
-    [[ -n "$commit" && -d "$staged" ]] || return
+    [[ -n "$commit" && -d "$staged" ]] || return 0
     short=${commit:0:7}
     for pid in $(pids); do
         if [[ -z "$now" ]] && lsof -a -nP -p "$pid" -iTCP -sTCP:ESTABLISHED >/dev/null 2>&1; then
