@@ -11,11 +11,12 @@ use super::{
     discovery::Discovery,
     proto::{Display, Doc, Inputs, Message, Placement},
     session::{self, NetEvent, Session},
-    settings::Settings,
+    settings::{Link, Settings},
+    trust,
 };
 use crate::platform::{self, Captured, Platform};
 use std::{
-    io,
+    fs, io,
     net::Ipv4Addr,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -35,6 +36,9 @@ const RETURN_ARM: i32 = 24;
 const ENTRY_GRACE: Duration = Duration::from_millis(160);
 const EDGE_POLL: Duration = Duration::from_millis(4);
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
+/// Pause between attempts to get a lost connection back.
+const RETRY: Duration = Duration::from_secs(2);
+const INCOMPATIBLE: &str = "The other computer runs an incompatible version. Update both.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -115,6 +119,26 @@ impl Handle {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
+}
+
+/// Tells the updater whether input is being shared, as `idle <pid>` or
+/// `sharing <pid>` in the Switchboard folder. Written on its own thread so a
+/// crossing never waits for the disk.
+fn activity_writer() -> Sender<bool> {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new().name("activity".into()).spawn(move || {
+        let Ok(path) = trust::dir().map(|d| d.join("activity")) else {
+            return;
+        };
+        while let Ok(mut sharing) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                sharing = newer;
+            }
+            let word = if sharing { "sharing" } else { "idle" };
+            let _ = fs::write(&path, format!("{word} {}\n", std::process::id()));
+        }
+    });
+    tx
 }
 
 /// Starts the engine thread. `repaint` is called whenever the snapshot changes.
@@ -246,6 +270,12 @@ struct Engine {
 
     session: Option<Session>,
     generation: u64,
+    /// The address and role of the latest session.
+    link: Option<Link>,
+    /// When to try `settings.link` again; set only without a session.
+    retry_at: Option<Instant>,
+    activity: Sender<bool>,
+    sharing: Option<bool>,
     confirming: bool,
     approved: bool,
     socket_seen: bool,
@@ -288,6 +318,7 @@ impl Engine {
             os: Some(Os::current()),
         };
         let permitted = platform.permitted();
+        let retry_at = settings.link.map(|_| Instant::now());
         let mut engine = Engine {
             settings,
             platform,
@@ -298,6 +329,10 @@ impl Engine {
             dirty: true,
             session: None,
             generation: 0,
+            link: None,
+            retry_at,
+            activity: activity_writer(),
+            sharing: None,
             confirming: false,
             approved: false,
             socket_seen: false,
@@ -409,8 +444,18 @@ impl Engine {
             return;
         }
         self.dirty = false;
+        let sharing = !matches!(self.handoff, Handoff::None);
+        if self.sharing != Some(sharing) {
+            self.sharing = Some(sharing);
+            let _ = self.activity.send(sharing);
+        }
         let s = &mut self.snapshot;
         s.phase = match (&self.session, &self.handoff) {
+            // Between attempts: show the same as during one.
+            (None, _) if self.retry_at.is_some() => match self.settings.link {
+                Some(Link { listening: true, .. }) => Phase::Listening,
+                _ => Phase::Connecting,
+            },
             (None, _) => Phase::Idle,
             (Some(_), Handoff::Sending(h)) => Phase::Sending(h.inputs),
             (Some(_), Handoff::Receiving(h)) => Phase::Receiving(h.inputs),
@@ -491,15 +536,21 @@ impl Engine {
 
     fn command(&mut self, c: Command) {
         match c {
-            Command::Listen(ip) => self.begin(ip, true),
-            Command::Connect(ip) => self.begin(ip, false),
+            Command::Listen(ip) | Command::Connect(ip) => {
+                if self.session.is_none() {
+                    self.drop_link();
+                    self.begin(ip, matches!(c, Command::Listen(_)));
+                }
+            }
             Command::Disconnect => {
-                if self.session.is_some() {
+                if self.session.is_some() || self.retry_at.is_some() {
+                    self.drop_link();
                     self.disconnect("Disconnected · Input is local", Tone::Neutral)
                 }
             }
             Command::Forget => {
                 if self.session.is_none() {
+                    self.drop_link();
                     match session::forget() {
                         Ok(()) => self.status("Pairing forgotten. The next connection shows a new code.", Tone::Neutral),
                         Err(_) => self.status("Could not forget the paired computer.", Tone::Danger),
@@ -553,10 +604,13 @@ impl Engine {
         if self.session.is_some() {
             return;
         }
+        self.retry_at = None;
         if !ip.is_private() {
+            self.drop_link();
             self.status("Use a private IPv4 address on your local network.", Tone::Attention);
             return;
         }
+        self.link = Some(Link { listening, ip });
         self.generation += 1;
         let generation = self.generation;
         let tx = self.tx.clone();
@@ -569,10 +623,35 @@ impl Engine {
         self.last_seen = Instant::now();
         if listening {
             self.discovery.announce(ip);
-            self.status(&format!("Listening on {ip} · Choose Connect on the other computer"), Tone::Info);
         } else {
             self.discovery.stop();
+        }
+        if self.settings.link.is_some() {
+            // Keep anything the user has to act on.
+            if self.snapshot.tone != Tone::Attention {
+                self.status(Self::reconnecting(listening), Tone::Info);
+            }
+        } else if listening {
+            self.status(&format!("Listening on {ip} · Choose Connect on the other computer"), Tone::Info);
+        } else {
             self.status(&format!("Connecting to {ip}…"), Tone::Info);
+        }
+        self.dirty = true;
+    }
+
+    fn reconnecting(listening: bool) -> &'static str {
+        if listening {
+            "Waiting for the other computer to reconnect…"
+        } else {
+            "Reconnecting to the other computer…"
+        }
+    }
+
+    /// Stop reconnecting by itself: the user chose otherwise, or it cannot work.
+    fn drop_link(&mut self) {
+        self.retry_at = None;
+        if self.settings.link.take().is_some() {
+            self.unsaved = true;
         }
     }
 
@@ -590,7 +669,17 @@ impl Engine {
         self.doc = None;
         self.platform.set_hotkey(false);
         self.snapshot.phase = Phase::Idle;
-        self.status(reason, tone);
+        match self.settings.link {
+            Some(link) => {
+                self.retry_at = Some(Instant::now() + RETRY);
+                if reason == INCOMPATIBLE {
+                    self.status(reason, Tone::Attention);
+                } else {
+                    self.status(Self::reconnecting(link.listening), Tone::Info);
+                }
+            }
+            None => self.status(reason, tone),
+        }
     }
 
     /// Ends any handoff without telling the peer.
@@ -642,6 +731,10 @@ impl Engine {
                 if let Some(s) = self.session.as_mut() {
                     s.paired = true;
                 }
+                if self.settings.link != self.link {
+                    self.settings.link = self.link;
+                    self.unsaved = true;
+                }
                 self.platform.set_hotkey(true);
                 let hello = Message::Hello {
                     machine: self.local.id,
@@ -661,11 +754,10 @@ impl Engine {
                     io::ErrorKind::AddrInUse => "Port 42681 is already in use.",
                     io::ErrorKind::AddrNotAvailable => "Choose an address assigned to this computer.",
                     io::ErrorKind::PermissionDenied => {
+                        self.drop_link();
                         "Pairing failed. Choose Forget on both computers, then pair again."
                     }
-                    io::ErrorKind::InvalidData => {
-                        "The other computer runs an incompatible version. Update both."
-                    }
+                    io::ErrorKind::InvalidData => INCOMPATIBLE,
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "Connection timed out.",
                     io::ErrorKind::Interrupted => "Disconnected.",
                     _ => "Connection closed. Check the address and try again.",
@@ -1255,6 +1347,12 @@ impl Engine {
             if permitted != self.snapshot.permitted {
                 self.snapshot.permitted = permitted;
                 self.dirty = true;
+            }
+        }
+        if self.session.is_none() && self.retry_at.is_some_and(|t| t <= now) {
+            match self.settings.link {
+                Some(link) => self.begin(link.ip, link.listening),
+                None => self.retry_at = None,
             }
         }
         if self.session.is_none() && now >= self.next_discovery {

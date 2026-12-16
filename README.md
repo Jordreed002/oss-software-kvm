@@ -56,6 +56,10 @@ being controlled while input is shared, and **!** when something needs
 attention. Its menu has Show Switchboard, Share input, Disconnect and Quit.
 Closing the window quits the app.
 
+Switchboard reconnects by itself after a lost connection, or when it is opened
+again after closing while connected. **Disconnect** or **Cancel** stops that on
+the computer where you choose it.
+
 Discovery uses UDP port 42682 while a computer listens. If broadcasts are
 blocked, type the other computer's private IPv4 address. Both computers need
 to reach each other over TCP port 42681. Use Switchboard only on trusted
@@ -94,15 +98,15 @@ then wipes `target/` again. The installed app is
 `%LOCALAPPDATA%\Switchboard\app\switchboard.exe` or
 `~/Applications/Switchboard.app`.
 
-- An update never interrupts a connection. It is built straight away and
-  installs once Switchboard disconnects.
+- An update is built straight away and installs when no input is being shared.
+  The two computers then reconnect by themselves.
 - It waits while the clone has uncommitted changes or unpushed commits, or is
   not on `main`.
 - If a build fails, or the new app does not stay open, the previous app stays.
   That commit is not tried again by itself.
 
 Run the script without options to check at once, with `-Now` / `--now` to
-retry a failed build or replace a connected app, and with `-Uninstall` /
+retry a failed build or replace an app in use, and with `-Uninstall` /
 `--uninstall` to stop. The log is `update/update.log` in
 `%LOCALAPPDATA%\Switchboard` or `~/Library/Application Support/Switchboard`.
 

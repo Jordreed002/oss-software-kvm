@@ -3,9 +3,17 @@
 
 use super::proto::{Doc, Inputs, Placement};
 use super::trust;
-use std::{collections::BTreeMap, fs, io};
+use std::{collections::BTreeMap, fs, io, net::Ipv4Addr};
 
 const FILE: &str = "settings.txt";
+
+/// How to get back to the other computer after a restart or a lost connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub listening: bool,
+    /// The address listened on, or connected to.
+    pub ip: Ipv4Addr,
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -14,6 +22,8 @@ pub struct Settings {
     pub speed: f64,
     pub peer_address: String,
     pub local_address: String,
+    /// Set while connected, until the user disconnects.
+    pub link: Option<Link>,
     /// Saved arrangement per peer machine id.
     pub layouts: BTreeMap<u64, Doc>,
 }
@@ -26,6 +36,7 @@ impl Default for Settings {
             speed: if cfg!(target_os = "macos") { 1.5 } else { 1.0 },
             peer_address: String::new(),
             local_address: String::new(),
+            link: None,
             layouts: BTreeMap::new(),
         }
     }
@@ -88,6 +99,12 @@ impl Settings {
                 }
                 "peer" => s.peer_address = value.to_owned(),
                 "local" => s.local_address = value.to_owned(),
+                "listen" | "connect" => {
+                    s.link = value.parse().ok().map(|ip| Link {
+                        listening: key == "listen",
+                        ip,
+                    });
+                }
                 "layout" => {
                     if let Some((peer, doc)) = value.split_once(' ') {
                         if let (Ok(peer), Some(doc)) = (peer.parse(), parse_doc(doc)) {
@@ -108,6 +125,10 @@ impl Settings {
             "machine {}\ninputs {}\nspeed {}\npeer {}\nlocal {}\n",
             self.machine, self.inputs as u8, self.speed, self.peer_address, self.local_address
         );
+        if let Some(link) = self.link {
+            let role = if link.listening { "listen" } else { "connect" };
+            text.push_str(&format!("{role} {}\n", link.ip));
+        }
         for (peer, doc) in &self.layouts {
             text.push_str(&format!("layout {peer} {} {}", doc.version, doc.author));
             for p in &doc.placements {

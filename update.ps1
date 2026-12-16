@@ -1,6 +1,6 @@
 # Keeps Switchboard up to date on Windows.
 #   .\update.ps1             check once: pull, build, install and launch
-#   .\update.ps1 -Now        same, but also retry a failed build and replace a connected app
+#   .\update.ps1 -Now        same, but also retry a failed build and replace an app in use
 #   .\update.ps1 -Install    check every five minutes in the background
 #   .\update.ps1 -Uninstall  stop checking
 param([switch]$Install, [switch]$Uninstall, [switch]$Now)
@@ -112,7 +112,11 @@ function Install-Build {
     if ($running -and !$Now) {
         $connected = Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
             Where-Object { $running.Id -contains $_.OwningProcess }
-        if ($connected) { Write-Log "Update $short is ready. It installs when Switchboard disconnects."; return }
+        # The app reconnects by itself, so only shared input has to wait. Versions
+        # that do not report it cannot reconnect either.
+        $activity = Get-Content -LiteralPath (Join-Path $env:APPDATA 'Switchboard\activity') -ErrorAction SilentlyContinue
+        $idle = $running | Where-Object { $activity -eq "idle $($_.Id)" }
+        if ($connected -and !$idle) { Write-Log "Update $short is ready. It installs when Switchboard is not in use."; return }
     }
     foreach ($p in $running) {
         $null = $p.CloseMainWindow()

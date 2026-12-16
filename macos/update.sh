@@ -1,7 +1,7 @@
 #!/bin/bash
 # Keeps Switchboard up to date on macOS.
 #   bash macos/update.sh              check once: pull, build, install and launch
-#   bash macos/update.sh --now        same, but also retry a failed build and replace a connected app
+#   bash macos/update.sh --now        same, but also retry a failed build and replace an app in use
 #   bash macos/update.sh --install    check every five minutes in the background
 #   bash macos/update.sh --uninstall  stop checking
 set -uo pipefail
@@ -79,9 +79,12 @@ install_build() {
     commit=$(get staged)
     [[ -n "$commit" && -d "$staged" ]] || return 0
     short=${commit:0:7}
+    # The app reconnects by itself, so only shared input has to wait. Versions
+    # that do not report it cannot reconnect either.
     for pid in $(pids); do
+        [[ "$(cat "$state/../activity" 2>/dev/null)" == "idle $pid" ]] && continue
         if [[ -z "$now" ]] && lsof -a -nP -p "$pid" -iTCP -sTCP:ESTABLISHED >/dev/null 2>&1; then
-            say "Update $short is ready. It installs when Switchboard disconnects."
+            say "Update $short is ready. It installs when Switchboard is not in use."
             return
         fi
     done
