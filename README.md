@@ -80,13 +80,39 @@ Input events are never saved.
 System shortcuts may stay local. Between a Mac and a PC, Cmd and Ctrl are
 swapped so shortcuts follow the keyboard you type on.
 
+## Automatic updates
+
+From a clone of this repository with signing set up (see Build), turn updates
+on once per computer:
+
+- **Windows**: `powershell -ExecutionPolicy Bypass -File update.ps1 -Install`
+- **macOS**: `bash macos/update.sh --install`
+
+Every five minutes the updater checks `main` on GitHub. When there is new app
+code it pulls, wipes `target/`, makes a signed build, installs and launches it,
+then wipes `target/` again. The installed app is
+`%LOCALAPPDATA%\Switchboard\app\switchboard.exe` or
+`~/Applications/Switchboard.app`.
+
+- An update never interrupts a connection. It is built straight away and
+  installs once Switchboard disconnects.
+- It waits while the clone has uncommitted changes or unpushed commits, or is
+  not on `main`.
+- If a build fails, or the new app does not stay open, the previous app stays.
+  That commit is not tried again by itself.
+
+Run the script without options to check at once, with `-Now` / `--now` to
+retry a failed build or replace a connected app, and with `-Uninstall` /
+`--uninstall` to stop. The log is `update/update.log` in
+`%LOCALAPPDATA%\Switchboard` or `~/Library/Application Support/Switchboard`.
+
+Updates run whatever is on `main`, so keep push access to people you trust.
+
 ## Build
 
-Use the release scripts for every update. They stage builds in
-`target/release/signed/` (Windows, macOS) or `target/linux/` (Linux). Quit
-Switchboard before replacing the installed copy in `target/release/`. A direct
-Cargo build into `target/release` can overwrite the installed copy with an
-unsigned binary, so the scripts use their own target directories.
+The release scripts stage builds in `target/release/signed/` (Windows, macOS) or
+`target/linux/` (Linux). To install one by hand, quit Switchboard and copy it out
+of `target/`, which the updater wipes.
 
 - **Windows** (Rust + MSVC): `.\build.ps1`. Store the code signing certificate
   thumbprint from `Cert:\CurrentUser\My` in `%LOCALAPPDATA%\Switchboard\signing.sha1`
