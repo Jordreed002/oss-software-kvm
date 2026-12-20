@@ -8,6 +8,7 @@ pub mod engine;
 #[allow(dead_code)]
 pub mod keymap;
 pub mod proto;
+pub mod requests;
 pub mod secure;
 pub mod session;
 pub mod settings;

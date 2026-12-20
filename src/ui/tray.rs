@@ -147,6 +147,8 @@ pub struct Tray {
     show: MenuItem,
     share: MenuItem,
     disconnect: MenuItem,
+    status: MenuItem,
+    status_text: String,
     quit: MenuItem,
     events: mpsc::Receiver<Event>,
     shown: Option<(State, bool, f32)>,
@@ -160,12 +162,15 @@ impl Tray {
     /// `restore` brings the window forward straight from the tray event, so it
     /// works even while the window is minimised and not repainting.
     pub fn new(ctx: &egui::Context, restore: impl Fn() + Send + Sync + 'static) -> Option<Tray> {
-        let show = MenuItem::new("Show Switchboard", true, None);
+        let status = MenuItem::new("Not connected", false, None);
+        let show = MenuItem::new("Open Switchboard", true, None);
         let share = MenuItem::new("Share input", false, None);
         let disconnect = MenuItem::new("Disconnect", false, None);
-        let quit = MenuItem::new("Quit", true, None);
+        let quit = MenuItem::new("Quit Switchboard", true, None);
         let menu = Menu::new();
         menu.append_items(&[
+            &status,
+            &PredefinedMenuItem::separator(),
             &show,
             &PredefinedMenuItem::separator(),
             &share,
@@ -218,6 +223,8 @@ impl Tray {
 
         Some(Tray {
             icon,
+            status,
+            status_text: String::new(),
             show,
             share,
             disconnect,
@@ -248,6 +255,26 @@ impl Tray {
                 let _ = self.icon.set_icon(Some(icon));
             }
             self.shown = Some(key);
+        }
+
+        let status = match s.phase {
+            Phase::Ready | Phase::Sending(_) | Phase::Receiving(_) => {
+                let name = s.peer.as_ref().map(|m| m.name.as_str()).filter(|n| !n.is_empty());
+                let name = name.unwrap_or("the other computer");
+                match s.phase {
+                    Phase::Sending(_) => format!("Controlling {name}"),
+                    Phase::Receiving(_) => format!("Controlled by {name}"),
+                    _ => format!("Connected to {name}"),
+                }
+            }
+            Phase::Listening => "Waiting for the other computer".to_owned(),
+            Phase::Connecting => "Connecting…".to_owned(),
+            Phase::Confirm(_) | Phase::Approved => "Pairing…".to_owned(),
+            Phase::Idle => "Not connected".to_owned(),
+        };
+        if status != self.status_text {
+            self.status.set_text(&status);
+            self.status_text = status;
         }
 
         let tooltip = format!("Switchboard · {}", s.status);

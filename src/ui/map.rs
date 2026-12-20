@@ -79,7 +79,7 @@ impl Map {
         let p = theme::palette(ui.ctx());
         let size = vec2(ui.available_width(), ui.available_height().max(160.0));
         let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
-        let mut area = response.rect.shrink(28.0);
+        let mut area = response.rect.shrink(24.0);
         if let Some(name) = peer_name {
             area.max.y -= 18.0;
             legend(&painter, p, response.rect, name);
@@ -102,7 +102,21 @@ impl Map {
             (Some(m), Some(pp)) => arrangement::world(m, &pp),
             _ => Vec::new(),
         };
-        let Some(all) = bounds(local_rects.iter().chain(peer_rects.iter()).copied()) else {
+        // Not connected: a placeholder below this machine shows where the
+        // other computer will go, so the map explains itself.
+        let ghost = match (peer, bounds(local_rects.iter().copied())) {
+            (None, Some(b)) => {
+                let w = (b.x1 - b.x0) * 0.32;
+                let h = w * 0.625;
+                // Under the main display, kept within the arrangement's width.
+                let main = s.local.displays.iter().position(|d| d.primary).and_then(|i| local_rects.get(i));
+                let cx = main.map_or((b.x0 + b.x1) / 2.0, |m| (m.x0 + m.x1) / 2.0);
+                let cx = cx.clamp(b.x0 + w / 2.0, b.x1 - w / 2.0);
+                Some(WorldRect { x0: cx - w / 2.0, y0: b.y1, x1: cx + w / 2.0, y1: b.y1 + h })
+            }
+            _ => None,
+        };
+        let Some(all) = bounds(local_rects.iter().chain(peer_rects.iter()).chain(ghost.iter()).copied()) else {
             painter.text(
                 response.rect.center(),
                 Align2::CENTER_CENTER,
@@ -115,11 +129,34 @@ impl Map {
         let view = self.drag.as_ref().map(|d| d.view).unwrap_or_else(|| View::fit(all, area));
 
         // This machine's displays.
-        for (i, (d, r)) in s.local.displays.iter().zip(&local_rects).enumerate() {
+        // Numbered left to right, top to bottom, so the numbers read in order.
+        let mut order: Vec<usize> = (0..local_rects.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&local_rects[a], &local_rects[b]);
+            (a.x0, a.y0).partial_cmp(&(b.x0, b.y0)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (n, &i) in order.iter().enumerate() {
+            let (d, r) = (&s.local.displays[i], &local_rects[i]);
             let rect = view.rect(r).shrink(1.0);
             painter.rect_filled(rect, CornerRadius::same(3), p.display);
             painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, p.display_edge), StrokeKind::Inside);
-            label(&painter, p, rect, &format!("{}", i + 1), &format!("{}×{}", d.w, d.h), p.ink, p.muted);
+            let detail = if d.primary { format!("{}×{} · Main", d.w, d.h) } else { format!("{}×{}", d.w, d.h) };
+            label(&painter, p, rect, &format!("{}", n + 1), &detail, p.ink, p.muted);
+        }
+
+        if let Some(g) = ghost {
+            let rect = view.rect(&g).shrink(1.0);
+            dashed_rect(&painter, rect.shrink(0.5), Stroke::new(1.0, p.display_edge));
+            if rect.height() >= 34.0 {
+                painter.text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, "Other computer", theme::strong(13.0), p.muted);
+                painter.text(
+                    rect.center() + vec2(0.0, 10.0),
+                    Align2::CENTER_CENTER,
+                    "Connect to place it",
+                    FontId::proportional(11.0),
+                    p.muted,
+                );
+            }
         }
 
         // The other machine, as one draggable group.

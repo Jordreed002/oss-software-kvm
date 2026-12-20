@@ -9,6 +9,7 @@
 use crate::core::proto::{Display, Inputs};
 use std::sync::Arc;
 
+pub mod autostart;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]

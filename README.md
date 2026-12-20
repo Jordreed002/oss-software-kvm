@@ -92,18 +92,36 @@ on once per computer:
 - **Windows**: `powershell -ExecutionPolicy Bypass -File update.ps1 -Install`
 - **macOS**: `bash macos/update.sh --install`
 
+On a Windows PC that listens, Windows Firewall also has to allow the installed
+app; permission for a copy in another folder does not count. Choose **Allow** if
+Windows asks. If the other computer still cannot connect, run this once in
+PowerShell as administrator, from the same Windows account:
+
+```powershell
+Get-NetFirewallApplicationFilter | Where-Object Program -like '*\switchboard.exe' |
+    Get-NetFirewallRule | Where-Object Action -eq Block | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName Switchboard -Direction Inbound -Action Allow -RemoteAddress LocalSubnet `
+    -Program "$env:LOCALAPPDATA\Switchboard\app\switchboard.exe"
+```
+
 Every five minutes the updater checks `main` on GitHub. When there is new app
 code it pulls, wipes `target/`, makes a signed build, installs and launches it,
 then wipes `target/` again. The installed app is
 `%LOCALAPPDATA%\Switchboard\app\switchboard.exe` or
 `~/Applications/Switchboard.app`.
 
-- An update is built straight away and installs when no input is being shared.
+- An update is built straight away and installs when no input is being shared:
+  the updater asks Switchboard to quit, and it only agrees between handoffs.
   The two computers then reconnect by themselves.
 - It waits while the clone has uncommitted changes or unpushed commits, or is
-  not on `main`.
-- If a build fails, or the new app does not stay open, the previous app stays.
-  That commit is not tried again by itself.
+  not on `main`. A build that is already finished came from `main` and still
+  installs.
+- If a build fails, or the new app does not still run and respond after 30
+  seconds, the previous app stays. That commit is not tried again by itself.
+- An install that is cut short, for example by a restart, is finished or undone
+  at the next check.
+- Only the installed app is replaced. While a copy from another folder runs, the
+  update waits until you quit it.
 
 Run the script without options to check at once, with `-Now` / `--now` to
 retry a failed build or replace an app in use, and with `-Uninstall` /

@@ -26,6 +26,29 @@ pub struct Settings {
     pub link: Option<Link>,
     /// Saved arrangement per peer machine id.
     pub layouts: BTreeMap<u64, Doc>,
+    /// Window appearance: follow the OS, or always light or dark.
+    pub theme: Theme,
+    /// List VPN and virtual network addresses too.
+    pub all_networks: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+    fn name(self) -> &'static str {
+        match self {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -38,6 +61,8 @@ impl Default for Settings {
             local_address: String::new(),
             link: None,
             layouts: BTreeMap::new(),
+            theme: Theme::System,
+            all_networks: false,
         }
     }
 }
@@ -98,6 +123,8 @@ impl Settings {
                     }
                 }
                 "peer" => s.peer_address = value.to_owned(),
+                "theme" => s.theme = Theme::ALL.into_iter().find(|t| t.name() == value).unwrap_or_default(),
+                "networks" => s.all_networks = value == "all",
                 "local" => s.local_address = value.to_owned(),
                 "listen" | "connect" => {
                     s.link = value.parse().ok().map(|ip| Link {
@@ -125,6 +152,12 @@ impl Settings {
             "machine {}\ninputs {}\nspeed {}\npeer {}\nlocal {}\n",
             self.machine, self.inputs as u8, self.speed, self.peer_address, self.local_address
         );
+        if self.theme != Theme::System {
+            text.push_str(&format!("theme {}\n", self.theme.name()));
+        }
+        if self.all_networks {
+            text.push_str("networks all\n");
+        }
         if let Some(link) = self.link {
             let role = if link.listening { "listen" } else { "connect" };
             text.push_str(&format!("{role} {}\n", link.ip));

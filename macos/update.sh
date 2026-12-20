@@ -15,6 +15,8 @@ state="$HOME/Library/Application Support/Switchboard/update"
 app="$HOME/Applications/Switchboard.app"
 old="$state/previous.app"
 staged="$state/Switchboard.app"
+# The app's own folder, where it looks for requests.
+requests="$HOME/Library/Application Support/Switchboard"
 log="$state/update.log"
 build_log="$state/build.log"
 now=
@@ -31,7 +33,16 @@ say() {
 get() { cat "$state/$1" 2>/dev/null; }
 put() { printf '%s\n' "$2" > "$state/$1"; }
 clear_build() { [[ -L "$repo/target" ]] || rm -rf "${repo:?}/target"; }
-pids() { pgrep -U "$UID" -x Switchboard; }
+drop() { rm -f "$state/$1"; }
+# Only the installed app is ever asked to quit, never a copy from elsewhere.
+pids() { pgrep -U "$UID" -f "^$app/Contents/MacOS/Switchboard\$"; }
+elsewhere() {
+    local pid path
+    for pid in $(pgrep -U "$UID" -x '[Ss]witchboard'); do
+        path=$(ps -o comm= -p "$pid")
+        [[ -z "$path" || "$path" == "$app/Contents/MacOS/Switchboard" ]] || { echo "$path"; return; }
+    done
+}
 
 update_source() {
     local head ready short built
@@ -60,6 +71,7 @@ update_source() {
         say "Build $short failed; the current app stays. See $build_log"
         return
     fi
+    drop staged
     rm -rf "$staged"
     mv "$built" "$staged" || { say 'Update stopped: could not store the new build.'; return; }
     put staged "$head"
@@ -67,52 +79,153 @@ update_source() {
     say "Built $short and cleared the build files."
 }
 
+# Succeeds if the app took the request, which it shows by deleting the file.
+request() {
+    local file="$requests/$1.$2"
+    : > "$file" || return 1
+    for _ in {1..40}; do
+        [[ -e "$file" ]] || return 0
+        kill -0 "$2" 2>/dev/null || break
+        sleep 0.25
+    done
+    # rm fails if the app took the request just now, so only one side wins.
+    ! rm "$file" 2>/dev/null
+}
+
 # LaunchServices starts the app, so it outlives this script.
 launch() {
     open -n "$app" || return 1
-    sleep 8
-    pgrep -U "$UID" -f "^$app/Contents/MacOS/Switchboard\$" >/dev/null
+    for _ in {1..60}; do
+        sleep 0.25
+        pids >/dev/null && return 0
+    done
+    return 1
 }
 
-install_build() {
-    local commit short pid
-    commit=$(get staged)
-    [[ -n "$commit" && -d "$staged" ]] || return 0
-    short=${commit:0:7}
-    # The app reconnects by itself, so only shared input has to wait. Versions
-    # that do not report it cannot reconnect either.
-    for pid in $(pids); do
-        [[ "$(cat "$state/../activity" 2>/dev/null)" == "idle $pid" ]] && continue
-        if [[ -z "$now" ]] && lsof -a -nP -p "$pid" -iTCP -sTCP:ESTABLISHED >/dev/null 2>&1; then
-            say "Update $short is ready. It installs when Switchboard is not in use."
-            return
-        fi
+# Waits up to $2 seconds for a process to end.
+ended() {
+    local i
+    for ((i = 0; i < $2 * 4; i++)); do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep 0.25
     done
-    for pid in $(pids); do kill "$pid" 2>/dev/null; done
-    for _ in {1..10}; do pids >/dev/null || break; sleep 0.5; done
-    for pid in $(pids); do kill -9 "$pid" 2>/dev/null; done
+    return 1
+}
 
-    mkdir -p "$(dirname "$app")"
-    rm -rf "$old"
-    if [[ -d "$app" ]]; then mv "$app" "$old" || { say 'Update stopped: could not replace the app.'; return; }; fi
-    mv "$staged" "$app" || { say 'Update stopped: could not install the app.'; return; }
-    rm -f "$state/staged"
-    if launch; then
+# Fails if the app is in use. The app decides, so input cannot be shared meanwhile.
+stop_app() {
+    local pid verb=quit
+    [[ -n "$now" ]] && verb=quitnow
+    for pid in $(pids); do
+        if ! request "$verb" "$pid" && kill -0 "$pid" 2>/dev/null; then
+            # In use, stuck, or a version that does not know requests.
+            [[ -z "$now" ]] && lsof -a -nP -p "$pid" -iTCP -sTCP:ESTABLISHED >/dev/null 2>&1 && return 1
+            kill "$pid" 2>/dev/null
+        fi
+        ended "$pid" 10 || { kill -9 "$pid" 2>/dev/null; ended "$pid" 5; }
+    done
+    return 0
+}
+
+# Succeeds if the new app still runs and answers after half a minute.
+works() {
+    local pid alive
+    pids >/dev/null || launch || return 1
+    pid=$(pids | head -n 1)
+    [[ -n "$pid" ]] || return 1
+    ended "$pid" 3 && return 1
+    alive="$requests/alive.$pid"
+    : > "$alive"
+    if ended "$pid" 27; then
+        # The app removes the file when the user quits it.
+        ! rm "$alive" 2>/dev/null
+        return
+    fi
+    rm -f "$alive"
+    request check "$pid"
+}
+
+# Keeps the new app if it works. Otherwise goes back to the previous one.
+confirm_build() {
+    local commit=$1 short=${1:0:7} pid
+    if works; then
         put installed "$commit"
+        drop installing
         rm -rf "$old"
         clear_build
         say "Installed and launched $short."
         return
     fi
     put failed "$commit"
-    if [[ -d "$old" ]]; then
-        rm -rf "$app"
-        mv "$old" "$app"
-        launch
-        say "Update $short did not stay open; went back to the previous app."
-    else
-        say "Update $short did not stay open."
+    for pid in $(pids); do kill -9 "$pid" 2>/dev/null; ended "$pid" 5; done
+    if [[ ! -d "$old" ]]; then
+        drop installing
+        say "Update $short did not work, and there is no previous app."
+        return
     fi
+    if ! { rm -rf "$app" && mv "$old" "$app"; }; then
+        say "Update $short did not work, and the previous app could not be put back yet."
+        return
+    fi
+    if launch; then say "Update $short did not work; went back to the previous app."
+    else say "Update $short did not work; the previous app is back but did not start."; fi
+    drop installing
+}
+
+# Finishes or undoes an install that was cut short. `installing` holds its commit
+# from before the app is asked to quit until the new one is confirmed.
+restore_app() {
+    local commit restored=
+    [[ -d "$staged" ]] || drop staged
+    if [[ ! -d "$app" && -d "$old" ]]; then
+        mv "$old" "$app" || { say 'Update stopped: could not put the previous app back.'; return 1; }
+        restored=1
+        say 'Put the previous app back after an interrupted update.'
+    fi
+    commit=$(get installing)
+    [[ -n "$commit" ]] || return 0
+    [[ -d "$app" ]] || { drop installing; return 0; }
+    if [[ ! -d "$staged" ]]; then
+        # Without a previous copy, a failed commit has already been undone.
+        if [[ -z "$restored" ]] && [[ "$(get failed)" != "$commit" || -d "$old" ]]; then
+            confirm_build "$commit"
+            return 0
+        fi
+        put failed "$commit"
+    fi
+    pids >/dev/null || launch
+    drop installing
+    return 0
+}
+
+install_build() {
+    local commit short other
+    commit=$(get staged)
+    [[ -n "$commit" && -d "$staged" ]] || return 0
+    short=${commit:0:7}
+    other=$(elsewhere)
+    [[ -z "$other" ]] || { say "Update $short is ready. It installs once you quit the copy running from $other."; return; }
+    # From here on, `failed` means that this install was given up.
+    drop failed
+    put installing "$commit"
+    if ! stop_app; then
+        drop installing
+        say "Update $short is ready. It installs when Switchboard is not in use."
+        return
+    fi
+    mkdir -p "$(dirname "$app")"
+    # The previous copy is only removed while there is an app to take its place.
+    if ! { [[ ! -d "$app" ]] || { rm -rf "$old" && mv "$app" "$old"; }; } || ! mv "$staged" "$app"; then
+        [[ ! -d "$app" && -d "$old" ]] && mv "$old" "$app"
+        put failed "$commit"
+        drop staged
+        [[ -d "$app" ]] && launch
+        drop installing
+        say "Update $short could not be installed; the current app stays."
+        return
+    fi
+    drop staged
+    confirm_build "$commit"
 }
 
 turn_on() {
@@ -147,6 +260,7 @@ main() {
     # shlock ignores a lock whose process is gone.
     if ! shlock -f "$state/lock" -p $$; then echo 'An update is already running.'; return; fi
     trap 'rm -f "$state/lock"' EXIT
+    restore_app || return 1
     update_source
     install_build
 }

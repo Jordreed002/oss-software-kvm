@@ -10,13 +10,13 @@ use super::{
     keymap::{self, Os, Translator},
     discovery::Discovery,
     proto::{Display, Doc, Inputs, Message, Placement},
+    requests::{self, Request},
     session::{self, NetEvent, Session},
-    settings::{Link, Settings},
-    trust,
+    settings::{Link, Settings, Theme},
 };
 use crate::platform::{self, Captured, Platform};
 use std::{
-    fs, io,
+    io,
     net::Ipv4Addr,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -80,6 +80,12 @@ pub struct Snapshot {
     pub peer_address: String,
     pub local_address: String,
     pub permitted: bool,
+    /// A paired computer is remembered, so Forget has something to clear.
+    pub remembered: bool,
+    pub theme: Theme,
+    pub all_networks: bool,
+    /// The engine stopped for an update; close the window.
+    pub closing: bool,
 }
 
 pub enum Command {
@@ -93,6 +99,8 @@ pub enum Command {
     SetInputs(Inputs),
     SetSpeed(f64),
     SetAddresses { local: String, peer: String },
+    SetTheme(Theme),
+    SetAllNetworks(bool),
     /// The user placed the peer machine on the map.
     PlacePeer(Placement),
     /// The map is being dragged; pause edge crossings.
@@ -104,12 +112,13 @@ enum Msg {
     Ui(Command),
     Net(u64, NetEvent),
     Captured(Captured),
+    Updater(Request),
 }
 
-#[derive(Clone)]
 pub struct Handle {
     tx: Sender<Msg>,
     pub snapshot: Arc<Mutex<Snapshot>>,
+    thread: thread::JoinHandle<()>,
 }
 
 impl Handle {
@@ -119,26 +128,15 @@ impl Handle {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
-}
-
-/// Tells the updater whether input is being shared, as `idle <pid>` or
-/// `sharing <pid>` in the Switchboard folder. Written on its own thread so a
-/// crossing never waits for the disk.
-fn activity_writer() -> Sender<bool> {
-    let (tx, rx) = mpsc::channel();
-    let _ = thread::Builder::new().name("activity".into()).spawn(move || {
-        let Ok(path) = trust::dir().map(|d| d.join("activity")) else {
-            return;
-        };
-        while let Ok(mut sharing) = rx.recv() {
-            while let Ok(newer) = rx.try_recv() {
-                sharing = newer;
-            }
-            let word = if sharing { "sharing" } else { "idle" };
-            let _ = fs::write(&path, format!("{word} {}\n", std::process::id()));
+    /// Stops the engine and waits until input is released and settings are
+    /// saved: the process ends right after this.
+    pub fn quit(&self) {
+        self.send(Command::Quit);
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.thread.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
         }
-    });
-    tx
+    }
 }
 
 /// Starts the engine thread. `repaint` is called whenever the snapshot changes.
@@ -154,7 +152,7 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
     };
     let snapshot = Arc::new(Mutex::new(Snapshot {
         phase: Phase::Idle,
-        status: "Choose Listen here, or Connect to the other computer.".into(),
+        status: "Input stays on this computer.".into(),
         tone: Tone::Neutral,
         local,
         peer: None,
@@ -166,21 +164,30 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
         peer_address: settings.peer_address.clone(),
         local_address: settings.local_address.clone(),
         permitted: true,
+        remembered: super::trust::load().ok().flatten().is_some(),
+        theme: settings.theme,
+        all_networks: settings.all_networks,
+        closing: false,
     }));
     let shared = snapshot.clone();
     let sink_tx = tx.clone();
     let engine_tx = tx.clone();
-    thread::Builder::new()
+    let request_tx = tx.clone();
+    let thread = thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
             let sink: platform::Sink = Arc::new(move |c| {
                 let _ = sink_tx.send(Msg::Captured(c));
             });
             let platform = platform::create(sink);
-            Engine::new(settings, platform, engine_tx, shared, Box::new(repaint)).run(rx);
+            let engine = Engine::new(settings, platform, engine_tx, shared, Box::new(repaint));
+            requests::watch(move |r| {
+                let _ = request_tx.send(Msg::Updater(r));
+            });
+            engine.run(rx);
         })
         .expect("spawn engine thread");
-    Handle { tx, snapshot }
+    Handle { tx, snapshot, thread }
 }
 
 /// Receiver-side pointer smoothing: spread larger bursts over at most three
@@ -274,8 +281,6 @@ struct Engine {
     link: Option<Link>,
     /// When to try `settings.link` again; set only without a session.
     retry_at: Option<Instant>,
-    activity: Sender<bool>,
-    sharing: Option<bool>,
     confirming: bool,
     approved: bool,
     socket_seen: bool,
@@ -331,8 +336,6 @@ impl Engine {
             generation: 0,
             link: None,
             retry_at,
-            activity: activity_writer(),
-            sharing: None,
             confirming: false,
             approved: false,
             socket_seen: false,
@@ -404,6 +407,31 @@ impl Engine {
         self.session = None;
         self.platform.set_hotkey(false);
         let _ = self.settings.save();
+        requests::clean_exit();
+        if self.snapshot.closing {
+            self.dirty = true;
+            self.publish();
+            // A window that does not repaint must not hold up the update.
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(3));
+                std::process::exit(0);
+            });
+        }
+    }
+
+    /// Answers the updater. False when the engine has to stop.
+    fn updater(&mut self, request: Request) -> bool {
+        // Comparing a code cannot resume by itself either.
+        let busy = !matches!(self.handoff, Handoff::None)
+            || self.collision
+            || self.dragging
+            || self.confirming
+            || self.approved;
+        if request == Request::Quit && busy {
+            return true;
+        }
+        self.snapshot.closing = request.accept() && request != Request::Check;
+        !self.snapshot.closing
     }
 
     fn next_wake(&self) -> Duration {
@@ -444,11 +472,6 @@ impl Engine {
             return;
         }
         self.dirty = false;
-        let sharing = !matches!(self.handoff, Handoff::None);
-        if self.sharing != Some(sharing) {
-            self.sharing = Some(sharing);
-            let _ = self.activity.send(sharing);
-        }
         let s = &mut self.snapshot;
         s.phase = match (&self.session, &self.handoff) {
             // Between attempts: show the same as during one.
@@ -512,6 +535,7 @@ impl Engine {
                 }
             }
             Msg::Captured(c) => self.captured(c),
+            Msg::Updater(r) => return self.updater(r),
         }
         true
     }
@@ -545,14 +569,17 @@ impl Engine {
             Command::Disconnect => {
                 if self.session.is_some() || self.retry_at.is_some() {
                     self.drop_link();
-                    self.disconnect("Disconnected · Input is local", Tone::Neutral)
+                    self.disconnect("Disconnected. Input stays on this computer.", Tone::Neutral)
                 }
             }
             Command::Forget => {
                 if self.session.is_none() {
                     self.drop_link();
                     match session::forget() {
-                        Ok(()) => self.status("Pairing forgotten. The next connection shows a new code.", Tone::Neutral),
+                        Ok(()) => {
+                            self.snapshot.remembered = false;
+                            self.status("Pairing forgotten. The next connection shows a new code.", Tone::Neutral)
+                        }
                         Err(_) => self.status("Could not forget the paired computer.", Tone::Danger),
                     }
                 }
@@ -590,6 +617,18 @@ impl Engine {
                     self.unsaved = true;
                     self.dirty = true;
                 }
+            }
+            Command::SetTheme(theme) => {
+                self.settings.theme = theme;
+                self.snapshot.theme = theme;
+                self.unsaved = true;
+                self.dirty = true;
+            }
+            Command::SetAllNetworks(on) => {
+                self.settings.all_networks = on;
+                self.snapshot.all_networks = on;
+                self.unsaved = true;
+                self.dirty = true;
             }
             Command::PlacePeer(p) => self.place_peer(p),
             Command::Dragging(on) => {
@@ -632,7 +671,7 @@ impl Engine {
                 self.status(Self::reconnecting(listening), Tone::Info);
             }
         } else if listening {
-            self.status(&format!("Listening on {ip} · Choose Connect on the other computer"), Tone::Info);
+            self.status("Waiting for the other computer to connect…", Tone::Info);
         } else {
             self.status(&format!("Connecting to {ip}…"), Tone::Info);
         }
@@ -651,8 +690,14 @@ impl Engine {
     fn drop_link(&mut self) {
         self.retry_at = None;
         if self.settings.link.take().is_some() {
-            self.unsaved = true;
+            self.save();
         }
+    }
+
+    /// Writes the settings now; tries again later if that fails.
+    fn save(&mut self) {
+        self.unsaved = self.settings.save().is_err();
+        self.next_save = Instant::now() + Duration::from_secs(1);
     }
 
     fn disconnect(&mut self, reason: &str, tone: Tone) {
@@ -712,7 +757,10 @@ impl Engine {
                 self.socket_seen = true;
                 self.last_seen = Instant::now();
                 self.discovery.stop();
-                self.status("Checking the other computer…", Tone::Info);
+                // Retries must not blink over something the user has to act on.
+                if self.settings.link.is_none() || self.snapshot.tone != Tone::Attention {
+                    self.status("Checking the other computer…", Tone::Info);
+                }
             }
             NetEvent::Confirm(code) => {
                 self.confirming = true;
@@ -731,9 +779,10 @@ impl Engine {
                 if let Some(s) = self.session.as_mut() {
                     s.paired = true;
                 }
+                self.snapshot.remembered = true;
                 if self.settings.link != self.link {
                     self.settings.link = self.link;
-                    self.unsaved = true;
+                    self.save();
                 }
                 self.platform.set_hotkey(true);
                 let hello = Message::Hello {
@@ -1316,9 +1365,7 @@ impl Engine {
         let now = Instant::now();
         // Batch disk writes (scroll-resizing sends many edits per second).
         if self.unsaved && now >= self.next_save {
-            self.unsaved = false;
-            self.next_save = now + Duration::from_secs(1);
-            let _ = self.settings.save();
+            self.save();
         }
         if self.motion.due.is_some_and(|d| d <= now) {
             self.advance(false)?;
