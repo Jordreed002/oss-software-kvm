@@ -93,7 +93,15 @@ struct App {
     copied_at: Option<Instant>,
     /// Started at login: minimise on the first frame.
     minimize: bool,
+    /// The sidebar's state and when it last changed; see `settled`.
+    phase_seen: Option<std::mem::Discriminant<Phase>>,
+    phase_at: Instant,
 }
+
+/// After the sidebar changes state, its buttons ignore clicks this long: the
+/// second click of a double-click must not land on whatever button took the
+/// first one's place (Wait for connection -> Stop waiting, Connect -> Match).
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// A private IPv4 address of this machine and the adapter it belongs to.
 struct Address {
@@ -164,7 +172,14 @@ impl App {
             theme: None,
             copied_at: None,
             minimize,
+            phase_seen: None,
+            phase_at: Instant::now(),
         }
+    }
+
+    /// False just after the sidebar changed state; see `SETTLE`.
+    fn settled(&self) -> bool {
+        self.phase_at.elapsed() >= SETTLE
     }
 
     fn remember_addresses(&self) {
@@ -344,6 +359,11 @@ impl eframe::App for App {
         if s.phase != Phase::Idle {
             self.confirm_forget = false;
         }
+        let phase = std::mem::discriminant(&s.phase);
+        if self.phase_seen != Some(phase) {
+            self.phase_seen = Some(phase);
+            self.phase_at = Instant::now();
+        }
         if let Some(tray) = self.tray.as_mut() {
             tray.update(&s, ui.ctx().pixels_per_point());
             for action in tray.poll() {
@@ -396,6 +416,7 @@ impl App {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         let handoff = matches!(s.phase, Phase::Sending(_) | Phase::Receiving(_));
         let connected = handoff || s.phase == Phase::Ready;
+        let settled = self.settled();
 
         self.status_box(ui, s, p, connected);
         ui.add_space(4.0);
@@ -425,12 +446,12 @@ impl App {
                         "On the other computer, enter this address and choose Connect."
                     },
                 );
-                if quiet(ui, "Stop waiting").clicked() {
+                if quiet(ui, "Stop waiting").clicked() && settled {
                     self.engine.send(Command::Disconnect);
                 }
             }
             Phase::Connecting => {
-                if quiet(ui, "Cancel").clicked() {
+                if quiet(ui, "Cancel").clicked() && settled {
                     self.engine.send(Command::Disconnect);
                 }
             }
@@ -439,15 +460,15 @@ impl App {
                 let code = format!("{:03} {:03}", code / 1000, code % 1000);
                 ui.label(RichText::new(code).font(theme::strong(26.0)));
                 caption(ui, p, "Match only if the other computer shows the same code.");
-                if wide(ui, true, primary("Match", p)).clicked() {
+                if wide(ui, true, primary("Match", p)).clicked() && settled {
                     self.engine.send(Command::Approve);
                 }
-                if quiet(ui, "Cancel").clicked() {
+                if quiet(ui, "Cancel").clicked() && settled {
                     self.engine.send(Command::Disconnect);
                 }
             }
             Phase::Approved => {
-                if quiet(ui, "Cancel").clicked() {
+                if quiet(ui, "Cancel").clicked() && settled {
                     self.engine.send(Command::Disconnect);
                 }
             }
@@ -457,7 +478,7 @@ impl App {
                     Phase::Receiving(_) => "Stop receiving",
                     _ => "Share input",
                 };
-                if wide(ui, true, primary(label, p)).clicked() {
+                if wide(ui, true, primary(label, p)).clicked() && settled {
                     self.engine.send(Command::Toggle);
                 }
                 ui.horizontal(|ui| {
@@ -495,6 +516,7 @@ impl App {
                 if wide(ui, !handoff, Button::new("Disconnect"))
                     .on_disabled_hover_text("Return input to this computer first.")
                     .clicked()
+                    && settled
                 {
                     self.engine.send(Command::Disconnect);
                 }
@@ -507,7 +529,7 @@ impl App {
             if self.confirm_forget {
                 ui.horizontal(|ui| {
                     let forget = Button::new(RichText::new("Forget").color(p.danger));
-                    if ui.add(forget).clicked() {
+                    if ui.add(forget).clicked() && settled {
                         self.confirm_forget = false;
                         self.engine.send(Command::Forget);
                     }
@@ -612,7 +634,8 @@ impl App {
             );
         }
         let local = self.local.parse::<Ipv4Addr>().ok();
-        if wide(ui, local.is_some(), Button::new("Wait for connection")).clicked() {
+        let settled = self.settled();
+        if wide(ui, local.is_some(), Button::new("Wait for connection")).clicked() && settled {
             self.remember_addresses();
             self.engine.send(Command::Listen(local.unwrap()));
         }
@@ -629,7 +652,7 @@ impl App {
         );
         // Primary styling only once there is an address to connect to.
         let connect = if ip.is_some() { primary("Connect", p) } else { Button::new("Connect") };
-        let go = wide(ui, ip.is_some(), connect).clicked()
+        let go = (wide(ui, ip.is_some(), connect).clicked() && settled)
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && ip.is_some());
         if go {
             self.remember_addresses();
