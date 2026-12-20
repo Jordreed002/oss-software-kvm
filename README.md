@@ -42,22 +42,34 @@ rearrange a computer's own monitors; Switchboard follows the new layout.
 
 ## Connect
 
-1. On either computer choose its local Wi-Fi or Ethernet address and select
-   **Listen**.
-2. On the other computer, wait for the address to appear and select
-   **Connect**, or type the address.
+1. On either computer, under **Wait for the other computer**, choose its local
+   Wi-Fi or Ethernet address and select **Wait for connection**. Its address is
+   then shown large, with a **Copy** button.
+2. On the other computer, under **Connect to the other computer**, wait for the
+   address to appear or type it, and select **Connect**.
 3. On first use compare the six digits shown on both screens. Select **Match**
    on both only if they agree. A computer remembers one peer.
-4. **Disconnect** ends the session. **Forget** clears the saved pairing.
+4. **Disconnect** ends the session. **Forget paired computer** clears the saved
+   pairing.
+
+The address list offers only Wi-Fi and Ethernet. Addresses from VPNs, WSL,
+Docker and virtual machines are hidden, because the other computer usually
+cannot reach them; turn on **Show VPN and virtual networks** in the list or in
+Settings to see them.
 
 The tray (menu bar on macOS) icon shows the state: two separate screens when
 not connected, joined screens when connected, an arrow towards the computer
 being controlled while input is shared, and **!** when something needs
-attention. Its menu has Show Switchboard, Share input, Disconnect and Quit.
-Closing the window quits the app.
+attention. Its menu shows the current state and has Open Switchboard, Share
+input, Disconnect and Quit Switchboard. Closing the window quits the app.
+
+**Settings** (above the map) has **Start Switchboard when I log in**, which
+starts the installed copy minimised so it reconnects on its own, the
+appearance (match the system, light or dark), the network option and the
+keyboard shortcuts.
 
 Switchboard reconnects by itself after a lost connection, or when it is opened
-again after closing while connected. **Disconnect** or **Cancel** stops that on
+again after closing while connected. **Disconnect**, **Cancel** or **Stop waiting** stops that on
 the computer where you choose it.
 
 Discovery uses UDP port 42682 while a computer listens. If broadcasts are
