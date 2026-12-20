@@ -1,11 +1,19 @@
 //! Protocol v2 messages. Each message is one sealed record (see `secure`).
 //! Hot-path messages (motion, buttons, wheel, keys) encode to at most 5 bytes.
 //! Every message is symmetric: either peer may send any of them.
+//!
+//! A message type this build doesn't know decodes as `Unknown` and is ignored,
+//! so new messages only need a `Features` bit, not a new handshake version.
 
 use std::io;
 
 /// Upper bound for one plaintext record.
 pub const MAX_MESSAGE: usize = 16 * 1024;
+/// Clipboard bytes per `ClipData` record, leaving room for its header.
+pub const CLIP_CHUNK: usize = MAX_MESSAGE - 64;
+
+/// `Features` bits.
+pub const FEATURE_CLIPBOARD: u32 = 1;
 /// Remote input carries this tag so a machine never forwards its own injection.
 #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux tells its own devices apart by name.
 pub const REMOTE_TAG: usize = 0x5357_4233;
@@ -121,6 +129,14 @@ pub enum Message {
     Wheel { dx: i16, dy: i16 },
     /// PC set-1 scan code; bit 8 (`0x100`) marks the E0 prefix.
     Key { scan: u16, down: bool },
+    /// Sent once after `Hello`: what this build supports.
+    Features(u32),
+    /// A clipboard transfer of `len` bytes follows in `ClipData` records.
+    /// A new `ClipBegin` abandons any unfinished transfer.
+    ClipBegin { id: u32, kind: u8, len: u32 },
+    ClipData { id: u32, data: Vec<u8> },
+    /// A message type from a newer build.
+    Unknown(u8),
 }
 
 const PING: u8 = 0;
@@ -135,6 +151,9 @@ const BUTTON: u8 = 8;
 const WHEEL: u8 = 9;
 const KEY: u8 = 10;
 const DENIED: u8 = 11;
+const FEATURES: u8 = 12;
+const CLIP_BEGIN: u8 = 13;
+const CLIP_DATA: u8 = 14;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid message")
@@ -348,6 +367,22 @@ impl Message {
                 o.u16(*scan);
                 o.u8(*down as u8);
             }
+            Self::Features(bits) => {
+                o.u8(FEATURES);
+                o.u32(*bits);
+            }
+            Self::ClipBegin { id, kind, len } => {
+                o.u8(CLIP_BEGIN);
+                o.u32(*id);
+                o.u8(*kind);
+                o.u32(*len);
+            }
+            Self::ClipData { id, data } => {
+                o.u8(CLIP_DATA);
+                o.u32(*id);
+                o.0.extend_from_slice(&data[..data.len().min(CLIP_CHUNK)]);
+            }
+            Self::Unknown(tag) => o.u8(*tag),
         }
         o.0
     }
@@ -433,7 +468,22 @@ impl Message {
                     down: i.bool()?,
                 }
             }
-            _ => return Err(invalid()),
+            // Extra fields may be added at the end in later builds.
+            FEATURES => return Ok(Self::Features(i.u32()?)),
+            CLIP_BEGIN => Self::ClipBegin {
+                id: i.u32()?,
+                kind: i.u8()?,
+                len: i.u32()?,
+            },
+            CLIP_DATA => {
+                let id = i.u32()?;
+                let data = std::mem::take(&mut i.0).to_vec();
+                if data.len() > CLIP_CHUNK {
+                    return Err(invalid());
+                }
+                Self::ClipData { id, data }
+            }
+            tag => return Ok(Self::Unknown(tag)),
         };
         i.end()?;
         Ok(m)

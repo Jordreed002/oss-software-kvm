@@ -7,9 +7,10 @@
 
 use super::{
     arrangement::{self, contains, inward, Machine, Seam, Side},
+    clipboard::Clipboard,
     keymap::{self, Os, Translator},
     discovery::Discovery,
-    proto::{Display, Doc, Inputs, Message, Placement},
+    proto::{Display, Doc, Inputs, Message, Placement, FEATURE_CLIPBOARD},
     requests::{self, Request},
     session::{self, NetEvent, Session},
     settings::{Link, Settings, Theme},
@@ -84,6 +85,7 @@ pub struct Snapshot {
     pub remembered: bool,
     pub theme: Theme,
     pub all_networks: bool,
+    pub clipboard: bool,
     /// The engine stopped for an update; close the window.
     pub closing: bool,
 }
@@ -101,6 +103,7 @@ pub enum Command {
     SetAddresses { local: String, peer: String },
     SetTheme(Theme),
     SetAllNetworks(bool),
+    SetClipboard(bool),
     /// The user placed the peer machine on the map.
     PlacePeer(Placement),
     /// The map is being dragged; pause edge crossings.
@@ -113,6 +116,8 @@ enum Msg {
     Net(u64, NetEvent),
     Captured(Captured),
     Updater(Request),
+    /// The local clipboard, to send to the peer.
+    Clipboard(u8, Vec<u8>),
 }
 
 pub struct Handle {
@@ -167,6 +172,7 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
         remembered: super::trust::load().ok().flatten().is_some(),
         theme: settings.theme,
         all_networks: settings.all_networks,
+        clipboard: settings.clipboard,
         closing: false,
     }));
     let shared = snapshot.clone();
@@ -290,6 +296,9 @@ struct Engine {
 
     local: Machine,
     peer: Option<Machine>,
+    /// `Features` bits the peer announced; 0 until it does.
+    peer_features: u32,
+    clipboard: Clipboard,
     doc: Option<Doc>,
     seams: Vec<Seam>,
     next_display_poll: Instant,
@@ -324,6 +333,10 @@ impl Engine {
         };
         let permitted = platform.permitted();
         let retry_at = settings.link.map(|_| Instant::now());
+        let clip_tx = tx.clone();
+        let clipboard = Clipboard::start(move |kind, bytes| {
+            let _ = clip_tx.send(Msg::Clipboard(kind, bytes));
+        });
         let mut engine = Engine {
             settings,
             platform,
@@ -344,6 +357,8 @@ impl Engine {
             next_discovery: Instant::now(),
             local,
             peer: None,
+            peer_features: 0,
+            clipboard,
             doc: None,
             seams: Vec::new(),
             next_display_poll: Instant::now() + DISPLAY_POLL,
@@ -536,6 +551,13 @@ impl Engine {
             }
             Msg::Captured(c) => self.captured(c),
             Msg::Updater(r) => return self.updater(r),
+            Msg::Clipboard(kind, bytes) => {
+                if self.shares_clipboard() {
+                    if let Some(s) = self.session.as_mut() {
+                        s.send_clipboard(kind, &bytes);
+                    }
+                }
+            }
         }
         true
     }
@@ -621,6 +643,12 @@ impl Engine {
             Command::SetTheme(theme) => {
                 self.settings.theme = theme;
                 self.snapshot.theme = theme;
+                self.unsaved = true;
+                self.dirty = true;
+            }
+            Command::SetClipboard(on) => {
+                self.settings.clipboard = on;
+                self.snapshot.clipboard = on;
                 self.unsaved = true;
                 self.dirty = true;
             }
@@ -710,6 +738,7 @@ impl Engine {
         self.collision = false;
         self.dragging = false;
         self.peer = None;
+        self.peer_features = 0;
         self.seams.clear();
         self.doc = None;
         self.platform.set_hotkey(false);
@@ -737,11 +766,23 @@ impl Engine {
             Handoff::Receiving(_) => {
                 self.motion = Motion::default();
                 self.platform.release_injected();
+                // Control is back with the other computer: take what was copied here.
+                self.offer_clipboard();
             }
             Handoff::None => (),
         }
         self.armed = false;
         self.dirty = true;
+    }
+
+    fn shares_clipboard(&self) -> bool {
+        self.settings.clipboard && self.peer_features & FEATURE_CLIPBOARD != 0 && self.paired()
+    }
+
+    fn offer_clipboard(&self) {
+        if self.shares_clipboard() {
+            self.clipboard.offer();
+        }
     }
 
     fn send(&mut self, m: Message) -> Result<(), &'static str> {
@@ -793,6 +834,7 @@ impl Engine {
                     os: Os::current().to_u8(),
                 };
                 self.send(hello)?;
+                self.send(Message::Features(FEATURE_CLIPBOARD))?;
                 self.ready_status();
             }
             NetEvent::Failed(error) => {
@@ -813,6 +855,11 @@ impl Engine {
                 })
             }
             NetEvent::Message(at, m) => self.incoming(at, m, None)?,
+            NetEvent::Clipboard(kind, bytes) => {
+                if self.shares_clipboard() {
+                    self.clipboard.apply(kind, bytes);
+                }
+            }
         }
         Ok(())
     }
@@ -984,6 +1031,9 @@ impl Engine {
                     self.ready_status();
                 }
             }
+            Message::Features(bits) => self.peer_features = bits,
+            // Reassembled by the session; never reach the engine.
+            Message::ClipBegin { .. } | Message::ClipData { .. } | Message::Unknown(_) => (),
             Message::Move { .. } => unreachable!("motion is handled above"),
             Message::Button { button, down } => {
                 if let Handoff::Receiving(h) = &mut self.handoff {
@@ -1283,6 +1333,7 @@ impl Engine {
         });
         self.armed = false;
         self.send(Message::Enter { id, inputs, at: entry })?;
+        self.offer_clipboard();
         let to = self.peer_name();
         self.status(
             &match inputs {

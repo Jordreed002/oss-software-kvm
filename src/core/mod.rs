@@ -2,6 +2,7 @@
 //! arrangement model and the handoff engine.
 
 pub mod arrangement;
+pub mod clipboard;
 pub mod discovery;
 pub mod engine;
 // Each platform uses only its own tables.

@@ -697,6 +697,17 @@ impl App {
                     ui.label(RichText::new("Couldn't change the login setting.").color(p.danger).size(12.0));
                 }
 
+                section(ui, "Clipboard");
+                let mut clip = s.clipboard;
+                if ui.checkbox(&mut clip, "Share the clipboard").changed() {
+                    self.engine.send(Command::SetClipboard(clip));
+                }
+                caption(
+                    ui,
+                    p,
+                    "Text and images you copy go with you when you move to the other computer, ready to paste. Passwords copied from a password manager are never sent. Both computers need this on.",
+                );
+
                 section(ui, "Appearance");
                 let selected = Theme::ALL.iter().position(|t| *t == s.theme).unwrap_or(0);
                 ui.scope(|ui| {

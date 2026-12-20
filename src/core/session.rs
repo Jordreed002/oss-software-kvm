@@ -2,9 +2,17 @@
 //! records. Network events go to a caller-supplied sink (the engine queue);
 //! outgoing messages go through a writer thread that merges motion for at
 //! most 2 ms, sending the first movement immediately.
+//!
+//! Clipboard transfers wait in a separate queue that the writer drains only
+//! when no input is waiting, and at a capped rate, so the socket never holds
+//! more than a little clipboard data ahead of a keystroke.
 
-use super::{proto::Message, secure, trust};
+use super::{
+    proto::{Message, CLIP_CHUNK},
+    secure, trust,
+};
 use std::{
+    collections::VecDeque,
     io,
     net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
@@ -19,6 +27,18 @@ use std::{
 pub const PORT: u16 = 42681;
 const APPROVAL_WINDOW: Duration = Duration::from_secs(90);
 const LISTEN_WINDOW: Duration = Duration::from_secs(120);
+/// Largest clipboard transfer accepted from the peer.
+pub const MAX_CLIP: usize = 32 * 1024 * 1024;
+/// One clipboard record per interval: about 8 MB/s, far below a LAN's speed.
+const CLIP_PACE: Duration = Duration::from_millis(2);
+
+type Bulk = Arc<Mutex<VecDeque<Message>>>;
+
+/// What the writer thread sends: input and control first, then clipboard.
+struct Outbox {
+    commands: Receiver<Message>,
+    bulk: Bulk,
+}
 
 pub enum NetEvent {
     /// A peer connected; the handshake is under way.
@@ -27,6 +47,8 @@ pub enum NetEvent {
     Confirm(u32),
     Connected,
     Message(Instant, Message),
+    /// A complete clipboard transfer from the peer.
+    Clipboard(u8, Vec<u8>),
     Failed(io::Error),
 }
 
@@ -34,6 +56,8 @@ pub struct Session {
     pub listening: bool,
     pub paired: bool,
     out: SyncSender<Message>,
+    bulk: Bulk,
+    clip_id: u32,
     approval: SyncSender<()>,
     socket: Arc<Mutex<Option<TcpStream>>>,
     closed: Arc<AtomicBool>,
@@ -52,10 +76,13 @@ impl Session {
         let socket = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
         let (shared, flag) = (socket.clone(), closed.clone());
+        let bulk = Bulk::default();
+        let queue = bulk.clone();
         thread::Builder::new()
             .name("session".into())
             .spawn(move || {
-                if let Err(error) = run(ip, listening, &sink, commands, approvals, &shared, &flag) {
+                let outbox = Outbox { commands, bulk: queue };
+                if let Err(error) = run(ip, listening, &sink, outbox, approvals, &shared, &flag) {
                     if !flag.load(Ordering::Acquire) {
                         sink(NetEvent::Failed(error));
                     }
@@ -66,6 +93,8 @@ impl Session {
             listening,
             paired: false,
             out,
+            bulk,
+            clip_id: 0,
             approval,
             socket,
             closed,
@@ -83,6 +112,23 @@ impl Session {
 
     pub fn send(&self, message: Message) -> bool {
         self.out.try_send(message).is_ok()
+    }
+
+    /// Queues a clipboard transfer behind input, replacing any unsent one.
+    pub fn send_clipboard(&mut self, kind: u8, data: &[u8]) {
+        self.clip_id = self.clip_id.wrapping_add(1);
+        let id = self.clip_id;
+        let Ok(mut queue) = self.bulk.lock() else { return };
+        queue.clear();
+        queue.push_back(Message::ClipBegin {
+            id,
+            kind,
+            len: data.len() as u32,
+        });
+        queue.extend(data.chunks(CLIP_CHUNK).map(|c| Message::ClipData { id, data: c.to_vec() }));
+        drop(queue);
+        // Wakes the writer if it is idle; a full queue means it is awake.
+        let _ = self.out.try_send(Message::Ping);
     }
 
     /// Keeps the peer's 2 s read timeout from expiring.
@@ -186,7 +232,7 @@ fn run(
     ip: Ipv4Addr,
     listening: bool,
     sink: &impl Fn(NetEvent),
-    commands: Receiver<Message>,
+    outbox: Outbox,
     approvals: Receiver<()>,
     shared: &Mutex<Option<TcpStream>>,
     closed: &AtomicBool,
@@ -229,18 +275,87 @@ fn run(
     let writer_socket = socket.try_clone()?;
     thread::Builder::new()
         .name("session-writer".into())
-        .spawn(move || write_loop(writer, commands, writer_socket))?;
+        .spawn(move || write_loop(writer, outbox, writer_socket))?;
 
+    let mut clip = Incoming::default();
     loop {
-        let message = Message::decode(&reader.recv()?)?;
-        sink(NetEvent::Message(Instant::now(), message));
+        match Message::decode(&reader.recv()?)? {
+            Message::ClipBegin { id, kind, len } => clip.begin(id, kind, len),
+            Message::ClipData { id, data } => {
+                if let Some((kind, bytes)) = clip.data(id, &data) {
+                    sink(NetEvent::Clipboard(kind, bytes));
+                }
+            }
+            message => sink(NetEvent::Message(Instant::now(), message)),
+        }
     }
 }
 
-fn write_loop(mut writer: secure::Writer, commands: Receiver<Message>, socket: TcpStream) {
+/// Reassembles one clipboard transfer at a time.
+#[derive(Default)]
+struct Incoming {
+    current: Option<(u32, u8, usize, Vec<u8>)>,
+}
+
+impl Incoming {
+    fn begin(&mut self, id: u32, kind: u8, len: u32) {
+        let len = len as usize;
+        // Too large: drop it rather than the connection.
+        self.current = (len <= MAX_CLIP).then(|| (id, kind, len, Vec::with_capacity(len.min(1 << 20))));
+    }
+
+    fn data(&mut self, id: u32, data: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let (cur, _, len, buf) = self.current.as_mut()?;
+        if *cur != id {
+            return None;
+        }
+        if buf.len() + data.len() > *len {
+            self.current = None;
+            return None;
+        }
+        buf.extend_from_slice(data);
+        if buf.len() < *len {
+            return None;
+        }
+        let (_, kind, _, buf) = self.current.take()?;
+        Some((kind, buf))
+    }
+}
+
+/// Next message to write: input first, then paced clipboard records.
+fn next_message(commands: &Receiver<Message>, bulk: &Bulk, next_clip: &mut Instant) -> Option<Message> {
+    loop {
+        match commands.try_recv() {
+            Ok(m) => return Some(m),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => (),
+        }
+        let waiting = bulk.lock().map(|q| !q.is_empty()).unwrap_or(false);
+        if !waiting {
+            return commands.recv().ok();
+        }
+        let now = Instant::now();
+        if now >= *next_clip {
+            *next_clip = now + CLIP_PACE;
+            if let Some(m) = bulk.lock().ok().and_then(|mut q| q.pop_front()) {
+                return Some(m);
+            }
+            continue;
+        }
+        match commands.recv_timeout(*next_clip - now) {
+            Ok(m) => return Some(m),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn write_loop(mut writer: secure::Writer, outbox: Outbox, socket: TcpStream) {
+    let Outbox { commands, bulk } = outbox;
     let mut pending = None;
     let mut next_motion = Instant::now();
-    while let Some(mut message) = pending.take().or_else(|| commands.recv().ok()) {
+    let mut next_clip = Instant::now();
+    while let Some(mut message) = pending.take().or_else(|| next_message(&commands, &bulk, &mut next_clip)) {
         // Send the first movement immediately. Merge high-rate reports for at
         // most 2 ms, ending the batch at once on a click, key or reversal.
         if let Message::Move {

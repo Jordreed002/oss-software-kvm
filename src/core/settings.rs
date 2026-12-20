@@ -30,6 +30,8 @@ pub struct Settings {
     pub theme: Theme,
     /// List VPN and virtual network addresses too.
     pub all_networks: bool,
+    /// Send and accept clipboard contents.
+    pub clipboard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +65,7 @@ impl Default for Settings {
             layouts: BTreeMap::new(),
             theme: Theme::System,
             all_networks: false,
+            clipboard: true,
         }
     }
 }
@@ -125,6 +128,7 @@ impl Settings {
                 "peer" => s.peer_address = value.to_owned(),
                 "theme" => s.theme = Theme::ALL.into_iter().find(|t| t.name() == value).unwrap_or_default(),
                 "networks" => s.all_networks = value == "all",
+                "clipboard" => s.clipboard = value != "off",
                 "local" => s.local_address = value.to_owned(),
                 "listen" | "connect" => {
                     s.link = value.parse().ok().map(|ip| Link {
@@ -154,6 +158,9 @@ impl Settings {
         );
         if self.theme != Theme::System {
             text.push_str(&format!("theme {}\n", self.theme.name()));
+        }
+        if !self.clipboard {
+            text.push_str("clipboard off\n");
         }
         if self.all_networks {
             text.push_str("networks all\n");

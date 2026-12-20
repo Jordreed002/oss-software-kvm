@@ -41,7 +41,7 @@ const COMMIT_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 pub const SECRET_LEN: usize = 32;
 // Version 4: protocol v2 records (variable length, symmetric arrangement).
-const HELLO_MAGIC: &[u8; 4] = b"SWB4";
+const HELLO_MAGIC: &[u8; 4] = b"SWB5";
 const HELLO_LEN: usize = 4 + 1 + 32;
 const FIRST_PASSWORD: &[u8] = b"software-kvm/v2 first pairing, authenticated by SAS";
 const ID_A: &[u8] = b"software-kvm/sender";

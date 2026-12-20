@@ -26,6 +26,21 @@ setting. A Windows PC also applies its own pointer speed and **Enhance pointer
 precision** setting to the motion it sends, so its mouse feels the same on the
 other computer.
 
+## Shared clipboard
+
+Copy text or an image on one computer, move to the other and paste. The
+clipboard travels when control moves: when you cross to the other computer, or
+come back from it, the computer you were using sends what you copied, if it
+changed. Large copies take a moment (about a second for 6 MB on a typical
+LAN) and never hold up the mouse or keyboard.
+
+Text is sent up to 8 MB and images up to about 66 megapixels. Anything a
+password manager marks as private (the `ExcludeClipboardContentFromMonitorProcessing`
+format on Windows, `org.nspasteboard.ConcealedType` on macOS) is never sent.
+Turn sharing off under **Settings → Clipboard** on either computer; each
+computer only sends and accepts while its own setting is on. On Linux the
+clipboard works through X11 (XWayland on Wayland).
+
 ## Arrange the displays
 
 Both computers show the same map: this computer's displays as its OS arranges
