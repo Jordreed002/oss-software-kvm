@@ -35,6 +35,11 @@ const ARM_MARGIN: i32 = 12;
 const RETURN_ARM: i32 = 24;
 /// Ignore return crossings this soon after entering.
 const ENTRY_GRACE: Duration = Duration::from_millis(160);
+/// Receiving with the mouse shared: this computer's own mouse moving this far
+/// (native units) while the peer sends no motion takes control back here.
+const TAKEOVER: i32 = 48;
+/// ...after the peer's motion has been quiet this long.
+const TAKEOVER_QUIET: Duration = Duration::from_millis(250);
 const EDGE_POLL: Duration = Duration::from_millis(4);
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
 /// Pause between attempts to get a lost connection back.
@@ -144,18 +149,8 @@ impl Handle {
     }
 }
 
-/// Starts the engine thread. `repaint` is called whenever the snapshot changes.
-pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
-    let (tx, rx) = mpsc::channel();
-    let settings = Settings::load();
-    let local = Machine {
-        id: settings.machine,
-        name: platform::machine_name(),
-        displays: Vec::new(),
-        scale_hint: 1.0,
-        os: Some(Os::current()),
-    };
-    let snapshot = Arc::new(Mutex::new(Snapshot {
+fn initial_snapshot(settings: &Settings, local: Machine) -> Snapshot {
+    Snapshot {
         phase: Phase::Idle,
         status: "Input stays on this computer.".into(),
         tone: Tone::Neutral,
@@ -174,7 +169,21 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
         all_networks: settings.all_networks,
         clipboard: settings.clipboard,
         closing: false,
-    }));
+    }
+}
+
+/// Starts the engine thread. `repaint` is called whenever the snapshot changes.
+pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
+    let (tx, rx) = mpsc::channel();
+    let settings = Settings::load();
+    let local = Machine {
+        id: settings.machine,
+        name: platform::machine_name(),
+        displays: Vec::new(),
+        scale_hint: 1.0,
+        os: Some(Os::current()),
+    };
+    let snapshot = Arc::new(Mutex::new(initial_snapshot(&settings, local)));
     let shared = snapshot.clone();
     let sink_tx = tx.clone();
     let engine_tx = tx.clone();
@@ -263,6 +272,9 @@ struct Receiving {
     return_armed: bool,
     held: u8,
     last_motion: Instant,
+    /// Where the peer's motion last put the pointer; this computer's own
+    /// mouse moving far from here means someone is using it.
+    anchor: (i32, i32),
 }
 
 #[allow(clippy::large_enum_variant)] // One instance, owned by the engine.
@@ -762,10 +774,16 @@ impl Engine {
             Handoff::Sending(h) => {
                 self.platform
                     .release(if h.inputs.mouse() { h.origin } else { None });
+                if h.inputs.mouse() {
+                    self.ease_off_seams();
+                }
             }
-            Handoff::Receiving(_) => {
+            Handoff::Receiving(h) => {
                 self.motion = Motion::default();
                 self.platform.release_injected();
+                if h.inputs.mouse() {
+                    self.ease_off_seams();
+                }
                 // Control is back with the other computer: take what was copied here.
                 self.offer_clipboard();
             }
@@ -1108,6 +1126,7 @@ impl Engine {
             return_armed: false,
             held: 0,
             last_motion: Instant::now(),
+            anchor: start,
         });
         let from = self.peer_name();
         self.status(
@@ -1221,6 +1240,7 @@ impl Engine {
 
         let next = clamp_desktop(displays, current, from, target);
         h.at = next;
+        h.anchor = next;
         h.last_motion = Instant::now();
         self.platform.motion(next, dx, dy);
         Ok(())
@@ -1289,14 +1309,7 @@ impl Engine {
         }
         let result = match &mut self.handoff {
             Handoff::Sending(_) => self.stop_handoff().map(|()| self.ready_status()),
-            Handoff::Receiving(h) if !h.returning => {
-                h.returning = true;
-                let id = h.id;
-                self.motion = Motion::default();
-                self.platform.release_injected();
-                self.status("Returning control…", Tone::Live);
-                self.send(Message::Return { id, at: None })
-            }
+            Handoff::Receiving(h) if !h.returning => self.hand_back(),
             Handoff::Receiving(_) => Ok(()),
             Handoff::None => {
                 let origin = self.platform.cursor();
@@ -1305,6 +1318,64 @@ impl Engine {
         };
         if let Err(reason) = result {
             self.disconnect(reason, Tone::Danger);
+        }
+    }
+
+    /// Receiving: ask the peer to take its input back, leaving the pointer
+    /// where it is.
+    fn hand_back(&mut self) -> Result<(), &'static str> {
+        let Handoff::Receiving(h) = &mut self.handoff else {
+            return Ok(());
+        };
+        h.returning = true;
+        let id = h.id;
+        self.motion = Motion::default();
+        self.platform.release_injected();
+        self.status("Returning control…", Tone::Live);
+        self.send(Message::Return { id, at: None })
+    }
+
+    /// Receiving with the mouse shared: has this computer's own mouse moved
+    /// away from where the peer left the pointer? Also lets the virtual
+    /// pointer follow small local nudges.
+    fn local_mouse_took_over(&mut self) -> bool {
+        let Handoff::Receiving(h) = &mut self.handoff else {
+            return false;
+        };
+        if !h.inputs.mouse() || h.returning || h.last_motion.elapsed() <= Duration::from_millis(40) {
+            return false;
+        }
+        let Some(pt) = self.platform.cursor() else {
+            return false;
+        };
+        h.at = pt;
+        let moved = (pt.0 - h.anchor.0).abs().max((pt.1 - h.anchor.1).abs());
+        moved >= TAKEOVER
+            && h.held == 0
+            && h.last_motion.elapsed() >= TAKEOVER_QUIET
+            && h.entered.elapsed() >= ENTRY_GRACE
+    }
+
+    /// After a handoff, a pointer left within `ARM_MARGIN` of a seam could
+    /// never re-arm it: pushing against a screen edge doesn't move it. Step it
+    /// just far enough inside that the next push toward the seam crosses.
+    fn ease_off_seams(&mut self) {
+        let Some(mut pt) = self.platform.cursor() else {
+            return;
+        };
+        let Some(li) = self.local.displays.iter().position(|d| contains(d, pt)) else {
+            return;
+        };
+        let d = self.local.displays[li].clone();
+        let start = pt;
+        for s in self.seams.iter().filter(|s| s.local == li) {
+            let depth = inward(&d, s.side, pt);
+            if depth < ARM_MARGIN && s.along(pt).is_some() {
+                pt = step_inside(&d, s.side, pt, ARM_MARGIN - depth);
+            }
+        }
+        if pt != start {
+            self.platform.warp(pt);
         }
     }
 
@@ -1421,13 +1492,9 @@ impl Engine {
         if self.motion.due.is_some_and(|d| d <= now) {
             self.advance(false)?;
         }
-        if let Handoff::Receiving(h) = &mut self.handoff {
-            // Follow the physical pointer of this machine between bursts.
-            if h.inputs.mouse() && !h.returning && h.last_motion.elapsed() > Duration::from_millis(40) {
-                if let Some(pt) = self.platform.cursor() {
-                    h.at = pt;
-                }
-            }
+        // Someone picked up this computer's own mouse: give control back here.
+        if self.local_mouse_took_over() {
+            self.hand_back()?;
         }
         if let Handoff::Sending(h) = &self.handoff {
             if h.started.elapsed() > Duration::from_secs(1) && !self.paired() {
@@ -1529,4 +1596,177 @@ fn step_inside(d: &Display, side: Side, (x, y): (i32, i32), inset: i32) -> (i32,
         Side::Bottom => (x, y - inset),
     };
     clamp_into(d, p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A desktop with one 1920x1080 display and a seam along its bottom edge.
+    struct Fake {
+        cursor: (i32, i32),
+        warps: usize,
+    }
+    struct FakePlatform(Arc<Mutex<Fake>>);
+    impl Platform for FakePlatform {
+        fn displays(&mut self) -> Vec<Display> {
+            vec![screen()]
+        }
+        fn scale_hint(&mut self) -> f64 {
+            1.0
+        }
+        fn cursor(&mut self) -> Option<(i32, i32)> {
+            Some(self.0.lock().unwrap().cursor)
+        }
+        fn buttons_down(&mut self) -> bool {
+            false
+        }
+        fn capture(&mut self, _: Inputs) -> Result<(), platform::CaptureError> {
+            Ok(())
+        }
+        fn release(&mut self, warp: Option<(i32, i32)>) {
+            if let Some(at) = warp {
+                self.warp(at);
+            }
+        }
+        fn set_hotkey(&mut self, _: bool) {}
+        fn warp(&mut self, at: (i32, i32)) {
+            let mut f = self.0.lock().unwrap();
+            f.cursor = at;
+            f.warps += 1;
+        }
+        fn motion(&mut self, at: (i32, i32), _: i32, _: i32) {
+            self.warp(at);
+        }
+        fn button(&mut self, _: (i32, i32), _: u8, _: bool) {}
+        fn wheel(&mut self, _: (i32, i32), _: i32, _: i32) {}
+        fn key(&mut self, _: u16, _: bool) -> bool {
+            true
+        }
+        fn release_injected(&mut self) {}
+        fn permitted(&mut self) -> bool {
+            true
+        }
+    }
+
+    fn screen() -> Display {
+        Display { x: 0, y: 0, w: 1920, h: 1080, primary: true }
+    }
+
+    fn engine(cursor: (i32, i32)) -> (Engine, Arc<Mutex<Fake>>) {
+        let fake = Arc::new(Mutex::new(Fake { cursor, warps: 0 }));
+        let settings = Settings::default();
+        let local = Machine {
+            id: settings.machine,
+            name: "test".into(),
+            displays: vec![screen()],
+            scale_hint: 1.0,
+            os: None,
+        };
+        let shared = Arc::new(Mutex::new(initial_snapshot(&settings, local)));
+        let (tx, _) = mpsc::channel();
+        let mut e = Engine::new(settings, Box::new(FakePlatform(fake.clone())), tx, shared, Box::new(|| {}));
+        e.seams = vec![Seam {
+            local: 0,
+            side: Side::Bottom,
+            local_range: (0, 1920),
+            remote: 0,
+            remote_range: (0, 1440),
+        }];
+        (e, fake)
+    }
+
+    fn receiving(at: (i32, i32), inputs: Inputs) -> Handoff {
+        let long_ago = Instant::now() - Duration::from_secs(1);
+        Handoff::Receiving(Receiving {
+            id: 1,
+            inputs,
+            entered: long_ago,
+            returning: false,
+            at,
+            return_armed: false,
+            held: 0,
+            last_motion: long_ago,
+            anchor: at,
+        })
+    }
+
+    fn depth(fake: &Arc<Mutex<Fake>>) -> i32 {
+        inward(&screen(), Side::Bottom, fake.lock().unwrap().cursor)
+    }
+
+    #[test]
+    fn pointer_left_on_a_seam_is_stepped_inside_so_it_can_cross_again() {
+        // Control came back while the pointer sat on the edge toward the peer.
+        let (mut e, fake) = engine((500, 1079));
+        e.handoff = receiving((500, 1079), Inputs::Both);
+        e.end_handoff_locally();
+        assert_eq!(depth(&fake), ARM_MARGIN);
+        assert_eq!(fake.lock().unwrap().cursor.0, 500);
+
+        // Sending ended: the pointer reappears at its origin, 4 px inside.
+        let (mut e, fake) = engine((0, 0));
+        e.handoff = Handoff::Sending(Sending {
+            id: 1,
+            inputs: Inputs::Both,
+            origin: Some((500, 1075)),
+            started: Instant::now(),
+            remainder: (0.0, 0.0),
+            ratio: 1.0,
+            keys: Translator::new(Os::current(), Os::current(), keymap::Options::default()),
+        });
+        e.end_handoff_locally();
+        assert_eq!(depth(&fake), ARM_MARGIN);
+    }
+
+    #[test]
+    fn pointer_away_from_seams_or_keyboard_only_is_left_alone() {
+        let (mut e, fake) = engine((500, 400));
+        e.handoff = receiving((500, 400), Inputs::Both);
+        e.end_handoff_locally();
+        assert_eq!(fake.lock().unwrap().warps, 0);
+
+        let (mut e, fake) = engine((500, 1079));
+        e.handoff = receiving((500, 1079), Inputs::Keyboard);
+        e.end_handoff_locally();
+        assert_eq!(fake.lock().unwrap().warps, 0);
+    }
+
+    #[test]
+    fn using_this_computers_mouse_while_receiving_takes_control_back() {
+        // A deliberate move with the local mouse.
+        let (mut e, fake) = engine((560, 500));
+        e.handoff = receiving((500, 500), Inputs::Both);
+        assert!(e.local_mouse_took_over());
+
+        // A small bump only moves the virtual pointer along.
+        let (mut e, _) = engine((520, 500));
+        e.handoff = receiving((500, 500), Inputs::Both);
+        assert!(!e.local_mouse_took_over());
+        assert!(matches!(&e.handoff, Handoff::Receiving(h) if h.at == (520, 500)));
+
+        // Not while the peer is still moving the pointer, holding a button,
+        // or sharing only its keyboard.
+        let (mut e, _) = engine((600, 500));
+        e.handoff = receiving((500, 500), Inputs::Both);
+        if let Handoff::Receiving(h) = &mut e.handoff {
+            h.last_motion = Instant::now() - Duration::from_millis(100);
+        }
+        assert!(!e.local_mouse_took_over());
+        e.handoff = receiving((500, 500), Inputs::Both);
+        if let Handoff::Receiving(h) = &mut e.handoff {
+            h.held = 1;
+        }
+        assert!(!e.local_mouse_took_over());
+        e.handoff = receiving((500, 500), Inputs::Keyboard);
+        assert!(!e.local_mouse_took_over());
+
+        // Taking over asks the peer to stop; no session here, so only the
+        // local state is checked.
+        let _ = fake;
+        let (mut e, _) = engine((600, 500));
+        e.handoff = receiving((500, 500), Inputs::Both);
+        let _ = e.hand_back();
+        assert!(matches!(&e.handoff, Handoff::Receiving(h) if h.returning));
+    }
 }
