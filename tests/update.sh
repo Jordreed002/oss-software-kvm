@@ -14,6 +14,7 @@ make_app() {
     chmod +x "$1/Contents/MacOS/Switchboard"
 }
 open() { echo 'unexpected launch' >&2; return 1; }
+desktop_ready() { return 0; } # The simulated desktop is independent of the host console.
 sleep() { :; }
 fake_ids=42
 fake_path="$app/Contents/MacOS/Switchboard"
