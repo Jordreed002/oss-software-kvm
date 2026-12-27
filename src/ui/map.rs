@@ -1,19 +1,25 @@
-//! The arrangement map: this machine's displays as the OS reports them and
-//! the other machine's displays as one group. Drag the group to any free
-//! edge; scroll over it to resize. Orange segments are the seams.
+//! Each computer keeps its OS display layout. Only the peer group moves.
+//! Testing an edge and dragging a group both suspend automatic handoff.
+
+mod identify;
+mod preview;
+#[cfg(test)]
+mod tests;
 
 use super::theme::{self, Palette};
 use crate::core::{
-    arrangement::{self, Machine, Seam, Side, WorldRect},
-    engine::{Command, Handle, Snapshot},
+    arrangement::{self, Machine, Side, WorldRect},
+    engine::{Command, Handle, Phase, Snapshot},
     proto::{Display, Placement},
+    settings::Crossing,
 };
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui,
+    self, pos2, vec2, Align2, Button, Color32, CursorIcon, FontId, Painter, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui,
 };
+use std::time::{Duration, Instant};
 
-/// World -> screen transform, frozen while dragging so the view stays put.
+/// World to map transform, frozen during a drag.
 #[derive(Clone, Copy)]
 struct View {
     origin: (f64, f64),
@@ -22,316 +28,672 @@ struct View {
 }
 
 impl View {
-    fn fit(bounds: WorldRect, area: Rect) -> View {
-        let (w, h) = ((bounds.x1 - bounds.x0).max(1.0), (bounds.y1 - bounds.y0).max(1.0));
+    fn fit(bounds: WorldRect, area: Rect) -> Self {
+        let w = (bounds.x1 - bounds.x0).max(1.0);
+        let h = (bounds.y1 - bounds.y0).max(1.0);
         let scale = (area.width() as f64 / w).min(area.height() as f64 / h);
         let used = vec2((w * scale) as f32, (h * scale) as f32);
-        View {
+        Self {
             origin: (bounds.x0, bounds.y0),
             scale,
             offset: area.center() - used / 2.0,
         }
     }
-    fn pos(&self, x: f64, y: f64) -> Pos2 {
+
+    fn pos(self, x: f64, y: f64) -> Pos2 {
         pos2(
             self.offset.x + ((x - self.origin.0) * self.scale) as f32,
             self.offset.y + ((y - self.origin.1) * self.scale) as f32,
         )
     }
-    fn rect(&self, r: &WorldRect) -> Rect {
+
+    fn rect(self, r: WorldRect) -> Rect {
         Rect::from_min_max(self.pos(r.x0, r.y0), self.pos(r.x1, r.y1))
     }
-    fn world_delta(&self, d: egui::Vec2) -> (f64, f64) {
-        (d.x as f64 / self.scale, d.y as f64 / self.scale)
+
+    fn native(self, p: Placement, (x, y): (i32, i32)) -> Pos2 {
+        self.pos(x as f64 * p.scale + p.x, y as f64 * p.scale + p.y)
+    }
+
+    fn segment(self, d: &Display, p: Placement, side: Side, range: (i32, i32)) -> [Pos2; 2] {
+        let r = self.rect(WorldRect::of(d, &p));
+        [range.0, range.1].map(|v| {
+            let at = self.native(p, (v, v));
+            match side {
+                Side::Left => pos2(r.left(), at.y),
+                Side::Right => pos2(r.right(), at.y),
+                Side::Top => pos2(at.x, r.top()),
+                Side::Bottom => pos2(at.x, r.bottom()),
+            }
+        })
+    }
+}
+
+/// Number each computer independently, left to right then top to bottom.
+/// Index by OS display index, just like the seam table. Moving the group
+/// never changes its numbers, and either computer can identify its own.
+fn display_numbers(displays: &[Display]) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..displays.len()).collect();
+    indices.sort_by_key(|&i| (displays[i].x, displays[i].y));
+    let mut numbers = vec![0; indices.len()];
+    for (n, i) in indices.into_iter().enumerate() {
+        numbers[i] = n + 1;
+    }
+    numbers
+}
+
+struct Group<'a> {
+    machine: &'a Machine,
+    placement: Placement,
+    numbers: Vec<usize>,
+    name: &'a str,
+    remote: bool,
+}
+
+impl Group<'_> {
+    fn rects(&self) -> impl Iterator<Item = WorldRect> + '_ {
+        self.machine
+            .displays
+            .iter()
+            .map(|d| WorldRect::of(d, &self.placement))
+    }
+
+    fn contains(&self, view: View, pos: Pos2) -> bool {
+        // Empty space in a non-rectangular group isn't a drag handle.
+        self.rects().any(|r| view.rect(r).contains(pos))
     }
 }
 
 #[derive(Default)]
 pub struct Map {
-    drag: Option<Drag>,
+    action: Action,
+    identify_until: Option<Instant>,
+}
+
+#[derive(Default)]
+enum Action {
+    #[default]
+    Idle,
+    Drag(Drag),
+    Test(u64),
 }
 
 struct Drag {
     view: View,
+    origin: Pos2,
     start: Placement,
     preview: Placement,
 }
 
-fn bounds(rects: impl Iterator<Item = WorldRect>) -> Option<WorldRect> {
-    rects.reduce(|a, b| a.union(&b))
-}
-
-/// World position of a native along-axis range on a display side.
-fn side_segment(d: &Display, p: &Placement, side: Side, range: (i32, i32)) -> [(f64, f64); 2] {
-    let r = WorldRect::of(d, p);
-    let a = |v: i32| v as f64 * p.scale + if side.horizontal() { p.x } else { p.y };
-    let (s0, s1) = (a(range.0), a(range.1));
-    match side {
-        Side::Left => [(r.x0, s0), (r.x0, s1)],
-        Side::Right => [(r.x1, s0), (r.x1, s1)],
-        Side::Top => [(s0, r.y0), (s1, r.y0)],
-        Side::Bottom => [(s0, r.y1), (s1, r.y1)],
-    }
-}
-
 impl Map {
-    pub fn show(&mut self, ui: &mut Ui, s: &Snapshot, engine: &Handle, editable: bool, peer_name: Option<&str>) {
+    /// Called when leaving the map, including when closing to the tray.
+    /// Never commit a partial move or leave edge detection suspended.
+    pub fn cancel(&mut self, engine: &Handle) {
+        self.identify_until = None;
+        self.set_action(Action::Idle, engine);
+    }
+
+    fn set_action(&mut self, next: Action, engine: &Handle) {
+        let was_idle = matches!(self.action, Action::Idle);
+        self.action = next;
+        let idle = matches!(self.action, Action::Idle);
+        if idle != was_idle {
+            engine.send(Command::Dragging(!idle));
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        s: &Snapshot,
+        engine: &Handle,
+        editable: bool,
+        peer_name: Option<&str>,
+    ) {
+        let focused = ui.input(|i| i.focused && i.viewport().visible() != Some(false));
+        let editable = editable && focused && !s.local_locked;
+        if !editable || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel(engine);
+        }
+
+        let (Some(peer), Some(doc)) = (&s.peer, &s.doc) else {
+            self.cancel(engine);
+            ui.centered_and_justified(|ui| ui.label("Waiting for the other computer’s displays…"));
+            return;
+        };
+        let (Some(&lp), Some(&rp)) = (doc.placement(s.local.id), doc.placement(peer.id)) else {
+            self.cancel(engine);
+            ui.centered_and_justified(|ui| ui.label("Waiting for the display layout…"));
+            return;
+        };
+        let has_displays = !s.local.displays.is_empty() && !peer.displays.is_empty();
+        // A layout from the peer can arrive while we're moving its old copy.
+        if !has_displays
+            || match &self.action {
+                Action::Idle => false,
+                Action::Test(id) => *id != peer.id || s.seams.is_empty(),
+                Action::Drag(d) => d.start != rp,
+            }
+        {
+            self.cancel(engine);
+        }
+        let local = Group {
+            machine: &s.local,
+            placement: lp,
+            numbers: display_numbers(&s.local.displays),
+            name: nonempty(&s.local.name, "This computer"),
+            remote: false,
+        };
+        let remote = Group {
+            machine: peer,
+            placement: match &self.action {
+                Action::Drag(drag) => drag.preview,
+                _ => rp,
+            },
+            numbers: display_numbers(&peer.displays),
+            name: nonempty(peer_name.unwrap_or(&peer.name), "Other computer"),
+            remote: true,
+        };
         let p = theme::palette(ui.ctx());
-        let size = vec2(ui.available_width(), ui.available_height().max(160.0));
-        let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
-        let mut area = response.rect.shrink(24.0);
-        if let Some(name) = peer_name {
-            area.max.y -= 18.0;
-            legend(&painter, p, response.rect, name);
-        }
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.toolbar(ui, s, editable && has_displays, peer.id, engine);
+                if let Some(until) = self.identify_until {
+                    identify::show(ui, &local, until);
+                }
 
-        let local_p = s
-            .doc
-            .as_ref()
-            .and_then(|d| d.placement(s.local.id).copied())
-            .unwrap_or_else(|| arrangement::default_placement(&s.local));
-        let peer = s.peer.as_ref();
-        let committed = match (peer, &s.doc) {
-            (Some(m), Some(doc)) => doc.placement(m.id).copied(),
-            _ => None,
-        };
-        let peer_p = self.drag.as_ref().map(|d| d.preview).or(committed);
-
-        let local_rects = arrangement::world(&s.local, &local_p);
-        let peer_rects = match (peer, peer_p) {
-            (Some(m), Some(pp)) => arrangement::world(m, &pp),
-            _ => Vec::new(),
-        };
-        // Not connected: a placeholder below this machine shows where the
-        // other computer will go, so the map explains itself.
-        let ghost = match (peer, bounds(local_rects.iter().copied())) {
-            (None, Some(b)) => {
-                let w = (b.x1 - b.x0) * 0.32;
-                let h = w * 0.625;
-                // Under the main display, kept within the arrangement's width.
-                let main = s.local.displays.iter().position(|d| d.primary).and_then(|i| local_rects.get(i));
-                let cx = main.map_or((b.x0 + b.x1) / 2.0, |m| (m.x0 + m.x1) / 2.0);
-                let cx = cx.clamp(b.x0 + w / 2.0, b.x1 - w / 2.0);
-                Some(WorldRect { x0: cx - w / 2.0, y0: b.y1, x1: cx + w / 2.0, y1: b.y1 + h })
-            }
-            _ => None,
-        };
-        let Some(all) = bounds(local_rects.iter().chain(peer_rects.iter()).chain(ghost.iter()).copied()) else {
-            painter.text(
-                response.rect.center(),
-                Align2::CENTER_CENTER,
-                "No displays detected",
-                FontId::proportional(13.0),
-                p.muted,
-            );
-            return;
-        };
-        let view = self.drag.as_ref().map(|d| d.view).unwrap_or_else(|| View::fit(all, area));
-
-        // This machine's displays.
-        // Numbered left to right, top to bottom, so the numbers read in order.
-        let mut order: Vec<usize> = (0..local_rects.len()).collect();
-        order.sort_by(|&a, &b| {
-            let (a, b) = (&local_rects[a], &local_rects[b]);
-            (a.x0, a.y0).partial_cmp(&(b.x0, b.y0)).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for (n, &i) in order.iter().enumerate() {
-            let (d, r) = (&s.local.displays[i], &local_rects[i]);
-            let rect = view.rect(r).shrink(1.0);
-            painter.rect_filled(rect, CornerRadius::same(3), p.display);
-            painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, p.display_edge), StrokeKind::Inside);
-            let detail = if d.primary { format!("{}×{} · Main", d.w, d.h) } else { format!("{}×{}", d.w, d.h) };
-            label(&painter, p, rect, &format!("{}", n + 1), &detail, p.ink, p.muted);
-        }
-
-        if let Some(g) = ghost {
-            let rect = view.rect(&g).shrink(1.0);
-            dashed_rect(&painter, rect.shrink(0.5), Stroke::new(1.0, p.display_edge));
-            if rect.height() >= 34.0 {
-                painter.text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, "Other computer", theme::strong(13.0), p.muted);
-                painter.text(
-                    rect.center() + vec2(0.0, 10.0),
-                    Align2::CENTER_CENTER,
-                    "Connect to place it",
-                    FontId::proportional(11.0),
-                    p.muted,
-                );
-            }
-        }
-
-        // The other machine, as one draggable group.
-        let mut group_rect: Option<Rect> = None;
-        if let (Some(m), Some(pp)) = (peer, peer_p) {
-            for (d, r) in m.displays.iter().zip(&peer_rects) {
-                let rect = view.rect(r).shrink(1.0);
-                group_rect = Some(group_rect.map_or(rect, |g| g.union(rect)));
-                painter.rect_filled(rect, CornerRadius::same(3), p.peer);
-                dashed_rect(&painter, rect.shrink(0.5), Stroke::new(1.0, p.peer_edge));
-                let _ = d;
-            }
-            if let Some(g) = group_rect {
-                let name = if m.name.is_empty() { "Other computer" } else { &m.name };
-                painter.text(
-                    g.center(),
-                    Align2::CENTER_CENTER,
-                    name,
-                    theme::strong(13.0),
-                    p.ink,
-                );
-            }
-
-            // Seams: computed from the preview while dragging.
-            let seams: Vec<Seam> = if self.drag.is_some() {
-                let mut doc = s.doc.clone().unwrap_or(crate::core::proto::Doc {
-                    version: 0,
-                    author: 0,
-                    placements: vec![local_p],
+                let to_peer = types_on_peer(s.phase);
+                ui.columns_const(|[here, there]| {
+                    computer(here, &local, p, !to_peer, s.local_locked);
+                    computer(there, &remote, p, to_peer, s.peer_locked);
                 });
-                if let Some(slot) = doc.placement_mut(m.id) {
-                    *slot = pp;
+                if !has_displays {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Waiting for displays on both computers…")
+                    });
+                    return;
                 }
-                arrangement::seams(&doc, &s.local, m)
-            } else {
-                s.seams.clone()
-            };
-            for seam in &seams {
-                let ld = &s.local.displays[seam.local];
-                let [a, b] = side_segment(ld, &local_p, seam.side, seam.local_range);
-                painter.line_segment([view.pos(a.0, a.1), view.pos(b.0, b.1)], Stroke::new(3.0, p.seam));
-                if let Some(rd) = m.displays.get(seam.remote) {
-                    let [a, b] = side_segment(rd, &pp, seam.side.opposite(), seam.remote_range);
-                    painter.line_segment([view.pos(a.0, a.1), view.pos(b.0, b.1)], Stroke::new(3.0, p.seam));
-                }
-            }
-        }
 
-        // Interaction.
-        let (Some(m), Some(committed), Some(g)) = (peer, committed, group_rect) else {
-            if self.drag.take().is_some() {
-                engine.send(Command::Dragging(false));
-            }
-            return;
+                // Preview seams follow the snapped layout, never the raw cursor.
+                let preview_seams;
+                let seams = if matches!(self.action, Action::Drag(_)) {
+                    let mut preview = doc.clone();
+                    if let Some(slot) = preview.placement_mut(peer.id) {
+                        *slot = remote.placement;
+                    }
+                    preview_seams = arrangement::seams(&preview, &s.local, peer);
+                    &preview_seams
+                } else {
+                    &s.seams
+                };
+                let testing = matches!(self.action, Action::Test(_));
+                let Some((response, painter, color)) =
+                    self.canvas(ui, s, p, editable, seams.is_empty())
+                else {
+                    self.cancel(engine);
+                    return;
+                };
+                let mut area = response.rect.shrink(10.0);
+                if testing {
+                    area.max.y -= 24.0;
+                }
+                let view = match &self.action {
+                    Action::Drag(d) => d.view,
+                    _ => {
+                        let Some(bounds) = local
+                            .rects()
+                            .chain(remote.rects())
+                            .reduce(|a, b| a.union(&b))
+                        else {
+                            return;
+                        };
+                        View::fit(bounds, area)
+                    }
+                };
+                let hover = response.hover_pos();
+                for group in [&local, &remote] {
+                    draw_group(
+                        &painter,
+                        p,
+                        view,
+                        group,
+                        hover.filter(|_| !testing && matches!(self.action, Action::Idle)),
+                        &response,
+                    );
+                }
+                for seam in seams {
+                    let Some(ld) = s.local.displays.get(seam.local) else {
+                        continue;
+                    };
+                    let Some(rd) = peer.displays.get(seam.remote) else {
+                        continue;
+                    };
+                    let stroke = Stroke::new(3.5, color);
+                    painter.line_segment(view.segment(ld, lp, seam.side, seam.local_range), stroke);
+                    painter.line_segment(
+                        view.segment(
+                            rd,
+                            remote.placement,
+                            seam.side.opposite(),
+                            seam.remote_range,
+                        ),
+                        stroke,
+                    );
+                }
+                if testing {
+                    let route =
+                        hover.and_then(|pos| preview::route(view, &local, &remote, seams, pos));
+                    preview::draw(&painter, p, response.rect, route);
+                } else if editable {
+                    self.interact(&response, view, &local, &remote, engine);
+                }
+            });
+    }
+
+    /// Reserve the measured, wrapped footer before fitting the map. The
+    /// pointer readout changes as the cursor moves and never affects the fit.
+    fn canvas(
+        &self,
+        ui: &mut Ui,
+        s: &Snapshot,
+        p: &Palette,
+        editable: bool,
+        no_seams: bool,
+    ) -> Option<(egui::Response, Painter, Color32)> {
+        let testing = matches!(self.action, Action::Test(_));
+        let (active, hint) = edge_hint(s, no_seams, testing);
+        let color = if active {
+            p.seam
+        } else if testing {
+            p.muted
+        } else {
+            p.display_edge
         };
-        if !editable {
-            if self.drag.take().is_some() {
-                engine.send(Command::Dragging(false));
+        let editing = editable && !testing;
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            if editing {
+                let instructions = if matches!(self.action, Action::Drag(_)) {
+                    "Release to move the displays. Press Esc to cancel."
+                } else {
+                    "Drag the other computer to a free edge. Scroll over it to resize."
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(instructions).color(p.muted).size(12.0)).wrap(),
+                );
             }
-            return;
-        }
-        let hover = response.hover_pos().is_some_and(|h| g.contains(h));
-        if hover || self.drag.is_some() {
-            ui.ctx().set_cursor_icon(if self.drag.is_some() {
-                CursorIcon::Grabbing
+            edge_legend(ui, p, color, hint, !no_seams);
+            let size = ui.available_size();
+            if size.x < 32.0 || size.y < 48.0 {
+                return None;
+            }
+            let sense = if editing {
+                Sense::click_and_drag()
             } else {
-                CursorIcon::Grab
-            });
+                Sense::hover()
+            };
+            let (response, painter) = ui.allocate_painter(size, sense);
+            Some((response, painter, color))
+        })
+        .inner
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, s: &Snapshot, enabled: bool, peer: u64, engine: &Handle) {
+        let now = Instant::now();
+        if self.identify_until.is_some_and(|deadline| deadline <= now) {
+            self.identify_until = None;
         }
-        if response.drag_started() && response.interact_pointer_pos().is_some_and(|h| g.contains(h)) {
-            self.drag = Some(Drag {
-                view,
-                start: committed,
-                preview: committed,
-            });
-            engine.send(Command::Dragging(true));
+        let testing = matches!(self.action, Action::Test(_));
+        let idle = enabled && matches!(self.action, Action::Idle);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 8.0;
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            let button = |label: &'static str| {
+                Button::new(RichText::new(label).size(12.5)).wrap_mode(egui::TextWrapMode::Extend)
+            };
+            if ui
+                .add_enabled(idle, button("Identify displays"))
+                .on_hover_text(
+                    "Show matching numbers on this computer’s displays for a few seconds.",
+                )
+                .clicked()
+            {
+                self.identify_until = Some(now + Duration::from_secs(4));
+            }
+            let test_button =
+                button(if testing { "End test" } else { "Test edge" }).selected(testing);
+            if ui
+                .add_enabled((idle && !s.seams.is_empty()) || testing, test_button)
+                .on_hover_text("Preview where the pointer would land. No input is sent.")
+                .clicked()
+            {
+                self.set_action(
+                    if testing {
+                        Action::Idle
+                    } else {
+                        Action::Test(peer)
+                    },
+                    engine,
+                );
+                self.identify_until = None;
+            }
+            if ui
+                .add_enabled(idle && s.can_undo, button("Undo last move"))
+                .on_hover_text("Restore the previous arrangement on both computers.")
+                .clicked()
+            {
+                engine.send(Command::UndoLayout);
+            }
+            if ui
+                .add_enabled(idle, button("Reset layout"))
+                .on_hover_text("Restore the default arrangement on both computers.")
+                .clicked()
+            {
+                engine.send(Command::ResetLayout);
+            }
+        });
+    }
+
+    fn interact(
+        &mut self,
+        response: &egui::Response,
+        view: View,
+        local: &Group<'_>,
+        remote: &Group<'_>,
+        engine: &Handle,
+    ) {
+        let ctx = &response.ctx;
+        let hover = response
+            .hover_pos()
+            .is_some_and(|pos| remote.contains(view, pos));
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(origin) = ctx
+                .input(|i| i.pointer.press_origin())
+                .filter(|&pos| remote.contains(view, pos))
+            {
+                self.set_action(
+                    Action::Drag(Drag {
+                        view,
+                        origin,
+                        start: remote.placement,
+                        preview: remote.placement,
+                    }),
+                    engine,
+                );
+            }
         }
-        if let Some(drag) = self.drag.as_mut() {
-            if response.dragged() {
-                let total = response.total_drag_delta().unwrap_or_default();
-                let (dx, dy) = drag.view.world_delta(total);
-                let want = (drag.start.x + dx, drag.start.y + dy);
-                if let Some((x, y)) = arrangement::snap(&s.local, &local_p, m, drag.start.scale, want) {
-                    drag.preview = Placement { x, y, ..drag.start };
+        if let Action::Drag(drag) = &mut self.action {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            let released = response.drag_stopped_by(egui::PointerButton::Primary);
+            if response.dragged() || released {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let delta = pos - drag.origin;
+                    let want = (
+                        drag.start.x + delta.x as f64 / view.scale,
+                        drag.start.y + delta.y as f64 / view.scale,
+                    );
+                    if let Some((x, y)) = arrangement::snap(
+                        local.machine,
+                        &local.placement,
+                        remote.machine,
+                        drag.start.scale,
+                        want,
+                    ) {
+                        let preview = Placement { x, y, ..drag.start };
+                        if preview != drag.preview {
+                            drag.preview = preview;
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             }
-            if response.drag_stopped() || !response.dragged() {
-                let placed = drag.preview;
-                self.drag = None;
-                engine.send(Command::Dragging(false));
-                if placed != committed {
-                    engine.send(Command::PlacePeer(placed));
+            if released || !response.dragged() {
+                if released && drag.preview != drag.start {
+                    engine.send(Command::PlacePeer(drag.preview));
                 }
+                self.set_action(Action::Idle, engine);
             }
-            return;
-        }
-        if hover {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        } else if hover {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.5 {
-                resize(s, m, &local_p, committed, scroll, engine);
+                if let Some(placement) = resize(local, remote, scroll) {
+                    engine.send(Command::PlacePeer(placement));
+                }
             }
         }
     }
 }
 
-/// Grow or shrink the other machine around its centre, then re-snap.
-fn resize(s: &Snapshot, m: &Machine, local_p: &Placement, current: Placement, scroll: f32, engine: &Handle) {
-    let factor = 1.0015f64.powf(scroll as f64);
-    let scale = (current.scale * factor).clamp(0.2, 8.0);
+/// Resize the peer about its centre and snap the whole group again.
+fn resize(local: &Group<'_>, remote: &Group<'_>, scroll: f32) -> Option<Placement> {
+    let current = remote.placement;
+    let scale = (current.scale * 1.0015f64.powf(scroll as f64)).clamp(0.2, 8.0);
     if (scale - current.scale).abs() < 1e-6 {
-        return;
+        return None;
     }
-    let Some(b) = bounds(arrangement::world(m, &current).into_iter()) else {
-        return;
-    };
-    let (cx, cy) = b.center();
+    let (cx, cy) = remote.rects().reduce(|a, b| a.union(&b))?.center();
     let k = scale / current.scale;
-    // Keep the group's centre where it was.
     let want = (cx - (cx - current.x) * k, cy - (cy - current.y) * k);
-    if let Some((x, y)) = arrangement::snap(&s.local, local_p, m, scale, want) {
-        engine.send(Command::PlacePeer(Placement {
-            machine: m.id,
-            scale,
-            x,
-            y,
-        }));
+    let (x, y) = arrangement::snap(local.machine, &local.placement, remote.machine, scale, want)?;
+    Some(Placement {
+        scale,
+        x,
+        y,
+        ..current
+    })
+}
+
+fn nonempty<'a>(name: &'a str, fallback: &'a str) -> &'a str {
+    if name.trim().is_empty() {
+        fallback
+    } else {
+        name.trim()
     }
 }
 
-fn dashed_rect(painter: &egui::Painter, r: Rect, stroke: Stroke) {
-    let path = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    painter.extend(egui::Shape::dashed_line(&path, stroke, 4.0, 3.0));
+fn types_on_peer(phase: Phase) -> bool {
+    matches!(phase, Phase::Sending(inputs) if inputs.keys())
 }
 
-/// "This computer · <peer> · Pointer crosses here" along the bottom-left.
-fn legend(painter: &egui::Painter, p: &Palette, area: Rect, peer: &str) {
-    let y = area.bottom() - 16.0;
-    let mut x = area.left() + 14.0;
-    let font = FontId::proportional(12.0);
-    let mut item = |swatch: &dyn Fn(Rect), text: &str| {
-        let r = Rect::from_min_size(pos2(x, y - 5.0), vec2(12.0, 10.0));
-        swatch(r);
-        let g = painter.text(pos2(x + 18.0, y), Align2::LEFT_CENTER, text, font.clone(), p.muted);
-        x = g.right() + 16.0;
+fn edge_hint(s: &Snapshot, no_seams: bool, testing: bool) -> (bool, &'static str) {
+    if no_seams {
+        return (
+            false,
+            "No shared edge. Drag the other computer closer or reset the layout.",
+        );
+    }
+    if testing {
+        return (
+            false,
+            "Preview only. Hover a marked edge. Press Esc to end the test.",
+        );
+    }
+    if s.local_locked || s.peer_locked {
+        return (false, "Unlock both computers to resume edge crossing.");
+    }
+    if !s.permitted {
+        return (
+            false,
+            "Allow Switchboard to share input to enable edge crossing.",
+        );
+    }
+    match s.phase {
+        Phase::Sending(_) => return (false, "Sharing input. Press Esc to return here."),
+        Phase::Receiving(_) => {
+            return (
+                false,
+                "Receiving input. Press Esc on the other computer to return control.",
+            )
+        }
+        _ => (),
+    }
+    if !s.supports_edges {
+        return (
+            false,
+            "Edge tracking is unavailable on this desktop. Choose Share input to switch.",
+        );
+    }
+    if !s.inputs.mouse() && s.stay_here {
+        return (
+            false,
+            "Choose Both or Mouse and turn off Stay to cross edges.",
+        );
+    }
+    if !s.inputs.mouse() {
+        return (false, "Keyboard only. Choose Both or Mouse to cross edges.");
+    }
+    if s.stay_here {
+        return (false, "Turn off Stay on this computer to cross edges.");
+    }
+    (
+        true,
+        match s.crossing {
+            Crossing::Immediate => "The pointer crosses at these edges.",
+            Crossing::Pause => "Pause at a marked edge to cross.",
+            Crossing::DoubleTap => "Push against a marked edge twice to cross.",
+        },
+    )
+}
+
+fn edge_legend(ui: &mut Ui, p: &Palette, color: Color32, hint: &str, has_seams: bool) {
+    ui.horizontal(|ui| {
+        if has_seams {
+            let (r, _) = ui.allocate_exact_size(vec2(18.0, 10.0), Sense::hover());
+            ui.painter()
+                .hline(r.x_range(), r.center().y, Stroke::new(3.5, color));
+        }
+        ui.add(egui::Label::new(RichText::new(hint).color(p.muted).size(12.5)).wrap());
+    });
+}
+
+fn outline(painter: &Painter, p: &Palette, rect: Rect, remote: bool) {
+    if remote {
+        painter.rect_filled(rect, 3, p.peer);
+        let r = rect.shrink(0.5);
+        let path = [
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ];
+        painter.extend(egui::Shape::dashed_line(
+            &path,
+            Stroke::new(1.0, p.peer_edge),
+            4.0,
+            3.0,
+        ));
+    } else {
+        painter.rect_filled(rect, 3, p.display);
+        painter.rect_stroke(
+            rect,
+            3,
+            Stroke::new(1.0, p.display_edge),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// Keep the names and keyboard destination legible even when the displays
+/// themselves are too small to contain text.
+fn computer(ui: &mut Ui, group: &Group<'_>, p: &Palette, typing: bool, locked: bool) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 13.0), Sense::hover());
+        outline(ui.painter(), p, r, group.remote);
+        ui.add(egui::Label::new(RichText::new(group.name).font(theme::strong(14.0))).truncate())
+            .on_hover_text(group.name);
+    });
+    let role = if group.remote {
+        "Other computer"
+    } else {
+        "This computer"
     };
-    item(
-        &|r| {
-            painter.rect_filled(r, CornerRadius::ZERO, p.display);
-            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, p.display_edge), StrokeKind::Inside);
-        },
-        "This computer",
-    );
-    item(&|r| dashed_rect(painter, r.shrink(0.5), Stroke::new(1.0, p.peer_edge)), peer);
-    item(
-        &|r| {
-            painter.line_segment([pos2(r.left(), r.center().y), pos2(r.right() + 2.0, r.center().y)], Stroke::new(3.0, p.seam));
-        },
-        "Pointer crosses here",
-    );
+    ui.spacing_mut().interact_size.y = 20.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(role).size(12.0).color(p.muted));
+        if locked {
+            ui.label(RichText::new("Locked").font(theme::strong(12.0)));
+        } else if typing {
+            let text = "Typing here";
+            let font = theme::strong(11.5);
+            let width = ui
+                .painter()
+                .layout_no_wrap(text.into(), font.clone(), p.on_accent)
+                .size()
+                .x;
+            if ui.available_size_before_wrap().x < width + 10.0 {
+                ui.end_row();
+            }
+            egui::Frame::new()
+                .corner_radius(3)
+                .inner_margin(egui::Margin::symmetric(5, 2))
+                .fill(p.accent)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(text).font(font).color(p.on_accent));
+                });
+        }
+    });
 }
 
-fn label(
-    painter: &egui::Painter,
-    _p: &Palette,
-    rect: Rect,
-    title: &str,
-    detail: &str,
-    ink: Color32,
-    muted: Color32,
+fn draw_group(
+    painter: &Painter,
+    p: &Palette,
+    view: View,
+    group: &Group<'_>,
+    hover: Option<Pos2>,
+    response: &egui::Response,
 ) {
-    if rect.height() < 34.0 || rect.width() < 40.0 {
-        return;
-    }
-    painter.text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, title, theme::strong(16.0), ink);
-    if rect.width() > 70.0 {
-        painter.text(rect.center() + vec2(0.0, 11.0), Align2::CENTER_CENTER, detail, FontId::proportional(11.0), muted);
+    for (i, r) in group.rects().enumerate() {
+        let d = &group.machine.displays[i];
+        let rect = view.rect(r);
+        let number = group.numbers[i];
+        let detail = format!("{}×{}{}", d.w, d.h, if d.primary { " · Main" } else { "" });
+        if hover.is_some_and(|pos| rect.contains(pos)) {
+            response
+                .clone()
+                .on_hover_text(format!("{} · Display {number}\n{detail}", group.name));
+        }
+        if rect.width() < 4.0 || rect.height() < 4.0 {
+            continue;
+        }
+        let rect = rect.shrink(1.0);
+        outline(painter, p, rect, group.remote);
+        if rect.height() < 22.0 || rect.width() < 22.0 {
+            continue;
+        }
+        let label = painter.with_clip_rect(rect.shrink(2.0));
+        let width = rect.width() - 12.0;
+        let name = label.layout_no_wrap(group.name.to_owned(), theme::strong(13.0), p.ink);
+        let detail = label.layout_no_wrap(detail, FontId::proportional(11.5), p.muted);
+        let show_name = rect.height() >= 54.0 && name.size().x <= width;
+        let show_detail =
+            rect.height() >= if show_name { 74.0 } else { 48.0 } && detail.size().x <= width;
+        let y = (u8::from(show_name) + u8::from(show_detail)) as f32 * 9.0;
+        let center = rect.center() - vec2(0.0, y);
+        let size = if rect.height() >= 40.0 && rect.width() >= 36.0 {
+            19.0
+        } else {
+            13.0
+        };
+        label.text(
+            center,
+            Align2::CENTER_CENTER,
+            number,
+            theme::strong(size),
+            p.ink,
+        );
+        let mut next = center + vec2(0.0, 20.0);
+        if show_name {
+            label.galley(next - name.size() * 0.5, name, p.ink);
+            next.y += 17.0;
+        }
+        if show_detail {
+            label.galley(next - detail.size() * 0.5, detail, p.muted);
+        }
     }
 }

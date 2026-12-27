@@ -5,15 +5,21 @@
 //! All producers (UI commands, network, captured input) feed one queue, so
 //! the engine handles events strictly in order without locks on the hot path.
 
+mod connection;
+mod sharing;
+
 use super::{
     arrangement::{self, contains, inward, Machine, Seam, Side},
-    clipboard::Clipboard,
+    clipboard::{self, Clipboard, ClipboardMode},
+    discovery::{self, Address, Discovery, Nearby},
     keymap::{self, Os, Translator},
-    discovery::Discovery,
-    proto::{Display, Doc, Inputs, Message, Placement, FEATURE_CLIPBOARD},
+    proto::{
+        Display, Doc, Inputs, Message, Placement, FEATURE_CLIPBOARD, FEATURE_DIAGNOSTICS,
+        FEATURE_IMAGES, FEATURE_LOCK, FEATURE_LOCKED, FEATURE_LOCK_ENABLED, FEATURE_PREFERENCES,
+    },
     requests::{self, Request},
     session::{self, NetEvent, Session},
-    settings::{Link, Settings, Theme},
+    settings::{Crossing, Link, Settings, Theme},
 };
 use crate::platform::{self, Captured, Platform};
 use std::{
@@ -28,7 +34,7 @@ use std::{
 };
 
 /// Pixels inside the edge where the pointer appears after a crossing.
-const INSET: i32 = 4;
+pub(crate) const INSET: i32 = 4;
 /// Distance from a seam that arms sender edge detection.
 const ARM_MARGIN: i32 = 12;
 /// Distance into the display that arms receiver return detection.
@@ -42,9 +48,27 @@ const TAKEOVER: i32 = 48;
 const TAKEOVER_QUIET: Duration = Duration::from_millis(250);
 const EDGE_POLL: Duration = Duration::from_millis(4);
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
-/// Pause between attempts to get a lost connection back.
-const RETRY: Duration = Duration::from_secs(2);
-const INCOMPATIBLE: &str = "The other computer runs an incompatible version. Update both.";
+const LOCK_POLL: Duration = Duration::from_millis(500);
+const DIFFERENT: &str =
+    "That address belongs to a different computer. Check the pairing on both screens.";
+pub(crate) const INCOMPATIBLE: &str =
+    "The other computer runs an incompatible version. Update both.";
+const REFUSED: &str =
+    "The other computer isn't waiting for a connection. Choose Make visible there, then try again.";
+const NO_ANSWER: &str = "The other computer didn't answer. Check that both are on the same network and that its firewall allows Switchboard.";
+const UNREACHABLE: &str =
+    "This computer can't reach that address. Check that both computers are on the same network.";
+/// Failed reconnects before the status says why, instead of just "Reconnecting…".
+const EXPLAIN_AFTER: u32 = 3;
+/// While control is on the other side, how often to tell each OS that someone
+/// is using it, so neither dims, sleeps or locks mid-handoff.
+const KEEP_AWAKE: Duration = Duration::from_secs(30);
+/// Time for the OS to confirm an incoming lock request.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// `Crossing::Pause`: how long the pointer stays at the edge before crossing.
+const EDGE_PAUSE: Duration = Duration::from_millis(250);
+/// `Crossing::DoubleTap`: the most time between the two pushes.
+const EDGE_TAP: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -80,17 +104,48 @@ pub struct Snapshot {
     pub peer: Option<Machine>,
     pub doc: Option<Doc>,
     pub seams: Vec<Seam>,
-    pub nearby: Option<Ipv4Addr>,
+    pub nearby: Vec<Nearby>,
+    pub addresses: Vec<Address>,
+    pub discovery_available: bool,
+    pub active_link: Option<Link>,
+    pub reconnecting: bool,
+    pub retry_at: Option<Instant>,
+    pub failed_tries: u32,
+    pub last_failure: Option<&'static str>,
+    pub connected_at: Option<Instant>,
+    pub peer_version: Option<String>,
+    pub latency: Option<Duration>,
+    pub peer_name: String,
+    pub save_failed: bool,
+    pub config_unavailable: bool,
+    pub hotkey: Option<u8>,
+    pub hotkey_conflict: bool,
+    pub close_to_tray: bool,
+    pub can_undo: bool,
+    pub arranging: bool,
+    pub health_check: u64,
     pub inputs: Inputs,
     pub speed: f64,
     pub peer_address: String,
     pub local_address: String,
     pub permitted: bool,
+    pub supports_edges: bool,
     /// A paired computer is remembered, so Forget has something to clear.
     pub remembered: bool,
     pub theme: Theme,
     pub all_networks: bool,
-    pub clipboard: bool,
+    pub clipboard: ClipboardMode,
+    pub sharing: ClipboardMode,
+    pub clipboard_notice: Option<&'static str>,
+    pub lock_supported: bool,
+    pub peer_lock_supported: bool,
+    pub peer_lock_enabled: bool,
+    pub local_locked: bool,
+    pub peer_locked: bool,
+    pub lock_together: bool,
+    pub crossing: Crossing,
+    /// The pointer doesn't cross edges for now. Not saved.
+    pub stay_here: bool,
     /// The engine stopped for an update; close the window.
     pub closing: bool,
 }
@@ -99,16 +154,32 @@ pub enum Command {
     Listen(Ipv4Addr),
     Connect(Ipv4Addr),
     Disconnect,
+    RetryNow,
     Forget,
-    Approve,
+    Approve {
+        code: u32,
+        clipboard: ClipboardMode,
+    },
     /// Share button / F8 in the window: start or stop a handoff.
     Toggle,
     SetInputs(Inputs),
     SetSpeed(f64),
-    SetAddresses { local: String, peer: String },
+    SetAddresses {
+        local: String,
+        peer: String,
+    },
     SetTheme(Theme),
     SetAllNetworks(bool),
-    SetClipboard(bool),
+    SetClipboard(ClipboardMode),
+    SetHotkey(Option<u8>),
+    SetCloseToTray(bool),
+    UiResponsive(u64),
+    DismissNotice,
+    UndoLayout,
+    ResetLayout,
+    SetLockTogether(bool),
+    SetCrossing(Crossing),
+    StayHere(bool),
     /// The user placed the peer machine on the map.
     PlacePeer(Placement),
     /// The map is being dragged; pause edge crossings.
@@ -121,8 +192,8 @@ enum Msg {
     Net(u64, NetEvent),
     Captured(Captured),
     Updater(Request),
-    /// The local clipboard, to send to the peer.
-    Clipboard(u8, Vec<u8>),
+    Clipboard(clipboard::Event),
+    Networks(Vec<Address>, bool),
 }
 
 pub struct Handle {
@@ -132,6 +203,31 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Headless UI tests use a sink for commands, never the user's platform or settings.
+    #[cfg(test)]
+    pub(crate) fn fixture(local: Machine) -> (Self, Receiver<Command>) {
+        let snapshot = Arc::new(Mutex::new(initial_snapshot(&Settings::default(), local)));
+        let (tx, rx) = mpsc::channel();
+        let (commands, observed) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            for message in rx {
+                if let Msg::Ui(command) = message {
+                    if commands.send(command).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                tx,
+                snapshot,
+                thread,
+            },
+            observed,
+        )
+    }
+
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(Msg::Ui(command));
     }
@@ -158,16 +254,46 @@ fn initial_snapshot(settings: &Settings, local: Machine) -> Snapshot {
         peer: None,
         doc: None,
         seams: Vec::new(),
-        nearby: None,
+        nearby: Vec::new(),
+        addresses: Vec::new(),
+        discovery_available: false,
+        active_link: None,
+        reconnecting: false,
+        retry_at: None,
+        failed_tries: 0,
+        last_failure: None,
+        connected_at: None,
+        latency: None,
+        peer_version: None,
+        peer_name: settings.peer_name.clone(),
+        save_failed: settings.load_failed,
+        config_unavailable: settings.load_failed && !settings.writable_config(),
+        hotkey: settings.hotkey,
+        hotkey_conflict: false,
+        close_to_tray: settings.close_to_tray,
+        can_undo: false,
+        arranging: false,
+        health_check: 0,
         inputs: settings.inputs,
         speed: settings.speed,
         peer_address: settings.peer_address.clone(),
         local_address: settings.local_address.clone(),
         permitted: true,
-        remembered: super::trust::load().ok().flatten().is_some(),
+        supports_edges: true,
+        remembered: false,
         theme: settings.theme,
         all_networks: settings.all_networks,
         clipboard: settings.clipboard,
+        sharing: ClipboardMode::Off,
+        clipboard_notice: None,
+        lock_supported: false,
+        peer_lock_supported: false,
+        peer_lock_enabled: false,
+        local_locked: false,
+        peer_locked: false,
+        lock_together: settings.lock_together,
+        crossing: settings.crossing,
+        stay_here: false,
         closing: false,
     }
 }
@@ -175,7 +301,9 @@ fn initial_snapshot(settings: &Settings, local: Machine) -> Snapshot {
 /// Starts the engine thread. `repaint` is called whenever the snapshot changes.
 pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
     let (tx, rx) = mpsc::channel();
-    let settings = Settings::load();
+    let trusted = super::trust::load();
+    let remembered = matches!(trusted, Ok(Some(_)));
+    let settings = Settings::load(remembered);
     let local = Machine {
         id: settings.machine,
         name: platform::machine_name(),
@@ -183,7 +311,20 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
         scale_hint: 1.0,
         os: Some(Os::current()),
     };
-    let snapshot = Arc::new(Mutex::new(initial_snapshot(&settings, local)));
+    let mut initial = initial_snapshot(&settings, local);
+    initial.remembered = remembered || trusted.is_err();
+    if trusted.is_err() {
+        initial.status =
+            "Couldn’t read the paired computer. Check the settings folder or forget the pairing."
+                .into();
+        initial.tone = Tone::Danger;
+    }
+    initial.addresses = discovery::local_addresses();
+    let network_tx = tx.clone();
+    discovery::watch(initial.addresses.clone(), move |ips, woke| {
+        network_tx.send(Msg::Networks(ips, woke)).is_ok()
+    });
+    let snapshot = Arc::new(Mutex::new(initial));
     let shared = snapshot.clone();
     let sink_tx = tx.clone();
     let engine_tx = tx.clone();
@@ -202,7 +343,11 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
             engine.run(rx);
         })
         .expect("spawn engine thread");
-    Handle { tx, snapshot, thread }
+    Handle {
+        tx,
+        snapshot,
+        thread,
+    }
 }
 
 /// Receiver-side pointer smoothing: spread larger bursts over at most three
@@ -225,7 +370,11 @@ impl Motion {
     fn push(&mut self, dx: i32, dy: i32) {
         self.x += dx;
         self.y += dy;
-        self.steps = if self.x.abs().max(self.y.abs()) < 4 { 1 } else { 3 };
+        self.steps = if self.x.abs().max(self.y.abs()) < 4 {
+            1
+        } else {
+            3
+        };
         self.due.get_or_insert_with(Instant::now);
     }
 
@@ -284,6 +433,39 @@ enum Handoff {
     Receiving(Receiving),
 }
 
+/// The pointer against a crossing edge, for `Crossing::Pause` and `DoubleTap`.
+#[derive(Default)]
+struct EdgeGuard {
+    /// Since when the pointer has sat on a crossing edge, if it does.
+    since: Option<Instant>,
+    /// When it first arrived at an edge, waiting for the second push.
+    tapped: Option<Instant>,
+}
+
+impl EdgeGuard {
+    fn leave(&mut self) {
+        self.since = None;
+    }
+
+    /// The pointer is on a crossing edge: may it cross now?
+    fn ready(&mut self, crossing: Crossing, now: Instant) -> bool {
+        let arrived = self.since.is_none();
+        let since = *self.since.get_or_insert(now);
+        match crossing {
+            Crossing::Immediate => true,
+            Crossing::Pause => now.duration_since(since) >= EDGE_PAUSE,
+            Crossing::DoubleTap if arrived => {
+                let second = self
+                    .tapped
+                    .is_some_and(|t| now.duration_since(t) <= EDGE_TAP);
+                self.tapped = if second { None } else { Some(now) };
+                second
+            }
+            Crossing::DoubleTap => false,
+        }
+    }
+}
+
 struct Engine {
     settings: Settings,
     platform: Box<dyn Platform>,
@@ -301,10 +483,17 @@ struct Engine {
     retry_at: Option<Instant>,
     confirming: bool,
     approved: bool,
+    pairing_clipboard: ClipboardMode,
     socket_seen: bool,
+    /// Reconnect attempts that failed in a row, and why the last one did.
+    failed_tries: u32,
     last_seen: Instant,
     discovery: Discovery,
     next_discovery: Instant,
+    next_probe: Instant,
+    pending_probe: Option<(u32, Instant)>,
+    /// A user-initiated ping for the updater has to cross the UI event loop.
+    checking_health: bool,
 
     local: Machine,
     peer: Option<Machine>,
@@ -312,12 +501,23 @@ struct Engine {
     peer_features: u32,
     clipboard: Clipboard,
     doc: Option<Doc>,
+    undo: Option<Doc>,
+    last_resize: Option<Instant>,
     seams: Vec<Seam>,
+    next_lock_poll: Instant,
     next_display_poll: Instant,
 
     handoff: Handoff,
-    collision: bool,
+    /// Wait for the matching Stop after simultaneous crossings.
+    collision: Option<u32>,
     armed: bool,
+    edge: EdgeGuard,
+    /// When this computer last told its OS someone is using it.
+    awake_at: Option<Instant>,
+    /// The screen's lock state at the last poll.
+    screen_locked: bool,
+    /// When the other computer last locked this one.
+    locked_by_peer: Option<Instant>,
     dragging: bool,
     motion: Motion,
     pending: Option<Msg>,
@@ -346,9 +546,11 @@ impl Engine {
         let permitted = platform.permitted();
         let retry_at = settings.link.map(|_| Instant::now());
         let clip_tx = tx.clone();
-        let clipboard = Clipboard::start(move |kind, bytes| {
-            let _ = clip_tx.send(Msg::Clipboard(kind, bytes));
+        let clipboard = Clipboard::start(move |event| {
+            let _ = clip_tx.send(Msg::Clipboard(event));
         });
+        let locked = platform.locked();
+        let retry_save = settings.load_failed && settings.writable_config();
         let mut engine = Engine {
             settings,
             platform,
@@ -363,28 +565,43 @@ impl Engine {
             retry_at,
             confirming: false,
             approved: false,
+            pairing_clipboard: ClipboardMode::Off,
             socket_seen: false,
+            failed_tries: 0,
             last_seen: Instant::now(),
             discovery: Discovery::new(),
             next_discovery: Instant::now(),
+            next_probe: Instant::now(),
+            pending_probe: None,
+            checking_health: false,
             local,
             peer: None,
             peer_features: 0,
             clipboard,
             doc: None,
+            undo: None,
+            last_resize: None,
             seams: Vec::new(),
+            next_lock_poll: Instant::now() + LOCK_POLL,
             next_display_poll: Instant::now() + DISPLAY_POLL,
             handoff: Handoff::None,
-            collision: false,
+            collision: None,
             armed: false,
+            edge: EdgeGuard::default(),
+            awake_at: None,
+            screen_locked: locked.unwrap_or(false),
+            locked_by_peer: None,
             dragging: false,
             motion: Motion::default(),
             pending: None,
             next_id: rand::random(),
-            unsaved: false,
+            unsaved: retry_save,
             next_save: Instant::now(),
         };
         engine.snapshot.permitted = permitted;
+        engine.snapshot.supports_edges = engine.platform.supports_edges();
+        engine.snapshot.lock_supported = locked.is_some();
+        engine.snapshot.discovery_available = engine.discovery.available();
         if !permitted {
             engine.status(platform::permission_hint(), Tone::Attention);
         }
@@ -430,10 +647,12 @@ impl Engine {
     }
 
     fn shutdown(&mut self) {
-        self.end_handoff_locally();
         self.session = None;
-        self.platform.set_hotkey(false);
-        let _ = self.settings.save();
+        self.end_handoff_locally();
+        self.platform.set_hotkey(None);
+        if self.unsaved {
+            self.save();
+        }
         requests::clean_exit();
         if self.snapshot.closing {
             self.dirty = true;
@@ -450,15 +669,39 @@ impl Engine {
     fn updater(&mut self, request: Request) -> bool {
         // Comparing a code cannot resume by itself either.
         let busy = !matches!(self.handoff, Handoff::None)
-            || self.collision
+            || self.collision.is_some()
             || self.dragging
             || self.confirming
             || self.approved;
         if request == Request::Quit && busy {
             return true;
         }
-        self.snapshot.closing = request.accept() && request != Request::Check;
+        if request == Request::Check {
+            if !self.checking_health {
+                self.checking_health = true;
+                self.snapshot.health_check = self.snapshot.health_check.wrapping_add(1);
+                self.dirty = true;
+            }
+            return true;
+        }
+        if self.unsaved {
+            self.save();
+        }
+        if request == Request::Quit && self.snapshot.save_failed {
+            return true;
+        }
+        self.snapshot.closing = request.accept();
         !self.snapshot.closing
+    }
+
+    fn confirm_health(&mut self, nonce: u64) -> bool {
+        if !self.checking_health || self.snapshot.health_check != nonce {
+            return false;
+        }
+        self.checking_health = false;
+        !self.snapshot.save_failed
+            && !self.local.displays.is_empty()
+            && self.platform.startup_ready()
     }
 
     fn next_wake(&self) -> Duration {
@@ -480,10 +723,14 @@ impl Engine {
     fn polling_edges(&self) -> bool {
         self.paired()
             && matches!(self.handoff, Handoff::None)
-            && !self.collision
+            && self.collision.is_none()
             && !self.dragging
             && self.settings.inputs.mouse()
+            && self.snapshot.supports_edges
             && !self.seams.is_empty()
+            && !self.snapshot.stay_here
+            && !self.blocked_by_lock()
+            && self.snapshot.permitted
     }
 
     // ---------------------------------------------------------------- status
@@ -503,7 +750,9 @@ impl Engine {
         s.phase = match (&self.session, &self.handoff) {
             // Between attempts: show the same as during one.
             (None, _) if self.retry_at.is_some() => match self.settings.link {
-                Some(Link { listening: true, .. }) => Phase::Listening,
+                Some(Link {
+                    listening: true, ..
+                }) => Phase::Listening,
                 _ => Phase::Connecting,
             },
             (None, _) => Phase::Idle,
@@ -518,6 +767,14 @@ impl Engine {
             (Some(s), _) if s.listening => Phase::Listening,
             (Some(_), _) => Phase::Connecting,
         };
+        s.active_link = self.link;
+        s.reconnecting = self.settings.link.is_some() && s.connected_at.is_none();
+        s.retry_at = self.retry_at;
+        s.failed_tries = self.failed_tries;
+        s.can_undo = self.undo.is_some();
+        s.arranging = self.dragging;
+        s.local_locked = self.screen_locked || self.locked_by_peer.is_some();
+        s.peer_name = self.settings.peer_name.clone();
         s.local = self.local.clone();
         s.peer = self.peer.clone();
         s.doc = self.doc.clone();
@@ -532,15 +789,38 @@ impl Engine {
 
     fn ready_status(&mut self) {
         let text = if self.peer.is_none() {
-            "Connected · Exchanging displays…"
+            "Exchanging displays…"
+        } else if self.screen_locked || self.locked_by_peer.is_some() {
+            "Input paused while this computer is locked."
+        } else if self.snapshot.peer_locked {
+            "The other computer is locked. Unlock it there to share input."
+        } else if !self.snapshot.permitted {
+            platform::permission_hint()
+        } else if self.dragging {
+            "Finish arranging displays or end the edge test to share input."
+        } else if self.snapshot.stay_here {
+            "Edge crossing is paused. Choose Share input to switch."
         } else if self.settings.inputs == Inputs::Keyboard {
-            "Connected · Press F8 or Share input to type on the other computer"
+            "Choose Share input to type on the other computer."
+        } else if !self.snapshot.supports_edges {
+            "This desktop can’t track pointer edges. Choose Share input to switch."
         } else if self.seams.is_empty() {
-            "Connected · Drag the other computer's displays against one of yours"
+            "Drag the other computer’s displays against one of yours."
         } else {
-            "Connected · Move across the orange edge on either computer"
+            match self.settings.crossing {
+                Crossing::Immediate => "Move across an orange edge. Press Esc to return.",
+                Crossing::Pause => "Pause at an orange edge. Press Esc to return.",
+                Crossing::DoubleTap => "Push twice at an orange edge. Press Esc to return.",
+            }
         };
-        self.status(text, Tone::Success);
+        self.status(
+            text,
+            if self.blocked_by_lock() || !self.snapshot.permitted {
+                Tone::Attention
+            } else {
+                Tone::Success
+            },
+        );
     }
 
     // -------------------------------------------------------------- messages
@@ -552,7 +832,9 @@ impl Engine {
             Msg::Net(generation, _) if generation != self.generation => (),
             Msg::Net(_, NetEvent::Message(at, Message::Move { dx, dy })) => {
                 let (dx, dy) = self.collapse(rx, i32::from(dx), i32::from(dy));
-                if let Err(reason) = self.incoming(at, Message::Move { dx: 0, dy: 0 }, Some((dx, dy))) {
+                if let Err(reason) =
+                    self.incoming(at, Message::Move { dx: 0, dy: 0 }, Some((dx, dy)))
+                {
                     self.disconnect(reason, Tone::Danger);
                 }
             }
@@ -563,13 +845,13 @@ impl Engine {
             }
             Msg::Captured(c) => self.captured(c),
             Msg::Updater(r) => return self.updater(r),
-            Msg::Clipboard(kind, bytes) => {
-                if self.shares_clipboard() {
-                    if let Some(s) = self.session.as_mut() {
-                        s.send_clipboard(kind, &bytes);
-                    }
+            Msg::Clipboard(clipboard::Event::Send(transfer)) => {
+                if let Some(s) = &self.session {
+                    s.send_clipboard(transfer);
                 }
             }
+            Msg::Clipboard(clipboard::Event::Notice(reason)) => self.clipboard_notice(reason),
+            Msg::Networks(ips, woke) => self.networks_changed(ips, woke),
         }
         true
     }
@@ -580,7 +862,10 @@ impl Engine {
             let Ok(next) = rx.try_recv() else { break };
             if let Msg::Net(g, NetEvent::Message(_, Message::Move { dx: x, dy: y })) = &next {
                 let (x, y) = (i32::from(*x), i32::from(*y));
-                if *g == self.generation && dx.signum() * x.signum() >= 0 && dy.signum() * y.signum() >= 0 {
+                if *g == self.generation
+                    && dx.signum() * x.signum() >= 0
+                    && dy.signum() * y.signum() >= 0
+                {
                     dx += x;
                     dy += y;
                     continue;
@@ -600,6 +885,14 @@ impl Engine {
                     self.begin(ip, matches!(c, Command::Listen(_)));
                 }
             }
+            Command::RetryNow => {
+                if self.settings.link.is_some() && !self.paired() && !self.confirming {
+                    self.stop_attempt();
+                    self.failed_tries = 0;
+                    self.retry_at = Some(Instant::now());
+                    self.status("Trying the paired computer again…", Tone::Info);
+                }
+            }
             Command::Disconnect => {
                 if self.session.is_some() || self.retry_at.is_some() {
                     self.drop_link();
@@ -611,18 +904,28 @@ impl Engine {
                     self.drop_link();
                     match session::forget() {
                         Ok(()) => {
-                            self.snapshot.remembered = false;
-                            self.status("Pairing forgotten. The next connection shows a new code.", Tone::Neutral)
+                            self.clear_pair();
+                            self.status(
+                                "Pairing forgotten. The next connection shows a new code.",
+                                Tone::Neutral,
+                            )
                         }
-                        Err(_) => self.status("Could not forget the paired computer.", Tone::Danger),
+                        Err(_) => {
+                            self.status("Could not forget the paired computer.", Tone::Danger)
+                        }
                     }
                 }
             }
-            Command::Approve => {
-                if self.confirming && !self.approved {
+            Command::Approve { code, clipboard } => {
+                if self.confirming && !self.approved && self.snapshot.phase == Phase::Confirm(code)
+                {
                     if self.session.as_ref().is_some_and(|s| s.approve()) {
                         self.approved = true;
-                        self.status("Waiting for the other computer to confirm…", Tone::Attention);
+                        self.pairing_clipboard = clipboard;
+                        self.status(
+                            "Waiting for the other computer to confirm…",
+                            Tone::Attention,
+                        );
                     } else {
                         self.disconnect("Pairing failed.", Tone::Danger);
                     }
@@ -658,113 +961,102 @@ impl Engine {
                 self.unsaved = true;
                 self.dirty = true;
             }
-            Command::SetClipboard(on) => {
-                self.settings.clipboard = on;
-                self.snapshot.clipboard = on;
+            Command::UiResponsive(nonce) => {
+                if self.confirm_health(nonce) {
+                    Request::Check.accept();
+                }
+            }
+            Command::DismissNotice => {
+                self.snapshot.clipboard_notice = None;
+                self.dirty = true;
+            }
+            Command::SetCloseToTray(on) => {
+                self.settings.close_to_tray = on;
+                self.snapshot.close_to_tray = on;
+                self.save();
+                self.dirty = true;
+            }
+            Command::SetHotkey(key) => {
+                if matches!(self.handoff, Handoff::None)
+                    && key.is_none_or(|n| (1..=12).contains(&n))
+                {
+                    self.settings.hotkey = key;
+                    self.snapshot.hotkey = key;
+                    self.snapshot.hotkey_conflict = self.paired() && !self.platform.set_hotkey(key);
+                    self.save();
+                    self.dirty = true;
+                }
+            }
+            Command::SetClipboard(mode) => {
+                if mode != self.settings.clipboard {
+                    self.settings.clipboard = mode;
+                    self.snapshot.clipboard = mode;
+                    self.snapshot.clipboard_notice = None;
+                    self.update_sharing(true);
+                    self.preferences_changed();
+                }
+            }
+            Command::SetLockTogether(on) => {
+                if !on || self.snapshot.lock_supported {
+                    self.settings.lock_together = on;
+                    self.snapshot.lock_together = on;
+                    self.preferences_changed();
+                }
+            }
+            Command::SetCrossing(crossing) => {
+                self.settings.crossing = crossing;
+                self.snapshot.crossing = crossing;
+                if self.paired() && matches!(self.handoff, Handoff::None) {
+                    self.ready_status();
+                }
+                self.edge = EdgeGuard::default();
                 self.unsaved = true;
+                self.dirty = true;
+            }
+            Command::StayHere(on) => {
+                self.snapshot.stay_here = on;
+                if self.paired() && matches!(self.handoff, Handoff::None) {
+                    self.ready_status();
+                }
+                // Turning it off with the pointer on an edge must not cross.
+                self.armed = false;
+                self.edge = EdgeGuard::default();
                 self.dirty = true;
             }
             Command::SetAllNetworks(on) => {
                 self.settings.all_networks = on;
                 self.snapshot.all_networks = on;
-                self.unsaved = true;
+                self.discovery.clear_peers();
+                self.snapshot.nearby.clear();
+                self.save();
                 self.dirty = true;
             }
             Command::PlacePeer(p) => self.place_peer(p),
+            Command::UndoLayout | Command::ResetLayout => {
+                if self.paired() && matches!(self.handoff, Handoff::None) {
+                    let reset = matches!(c, Command::ResetLayout);
+                    let desired = if reset {
+                        self.peer
+                            .as_ref()
+                            .map(|peer| arrangement::initial_doc(&self.local, peer, self.local.id))
+                    } else {
+                        self.undo.take()
+                    };
+                    if let Some(doc) = desired {
+                        self.replace_layout(doc, reset);
+                    }
+                }
+            }
             Command::Dragging(on) => {
                 self.dragging = on;
                 self.armed = false;
-            }
-            Command::Quit => (),
-        }
-    }
-
-    fn begin(&mut self, ip: Ipv4Addr, listening: bool) {
-        if self.session.is_some() {
-            return;
-        }
-        self.retry_at = None;
-        if !ip.is_private() {
-            self.drop_link();
-            self.status("Use a private IPv4 address on your local network.", Tone::Attention);
-            return;
-        }
-        self.link = Some(Link { listening, ip });
-        self.generation += 1;
-        let generation = self.generation;
-        let tx = self.tx.clone();
-        self.session = Some(Session::begin(ip, listening, move |e| {
-            let _ = tx.send(Msg::Net(generation, e));
-        }));
-        self.confirming = false;
-        self.approved = false;
-        self.socket_seen = false;
-        self.last_seen = Instant::now();
-        if listening {
-            self.discovery.announce(ip);
-        } else {
-            self.discovery.stop();
-        }
-        if self.settings.link.is_some() {
-            // Keep anything the user has to act on.
-            if self.snapshot.tone != Tone::Attention {
-                self.status(Self::reconnecting(listening), Tone::Info);
-            }
-        } else if listening {
-            self.status("Waiting for the other computer to connect…", Tone::Info);
-        } else {
-            self.status(&format!("Connecting to {ip}…"), Tone::Info);
-        }
-        self.dirty = true;
-    }
-
-    fn reconnecting(listening: bool) -> &'static str {
-        if listening {
-            "Waiting for the other computer to reconnect…"
-        } else {
-            "Reconnecting to the other computer…"
-        }
-    }
-
-    /// Stop reconnecting by itself: the user chose otherwise, or it cannot work.
-    fn drop_link(&mut self) {
-        self.retry_at = None;
-        if self.settings.link.take().is_some() {
-            self.save();
-        }
-    }
-
-    /// Writes the settings now; tries again later if that fails.
-    fn save(&mut self) {
-        self.unsaved = self.settings.save().is_err();
-        self.next_save = Instant::now() + Duration::from_secs(1);
-    }
-
-    fn disconnect(&mut self, reason: &str, tone: Tone) {
-        self.end_handoff_locally();
-        self.session = None;
-        self.generation += 1;
-        self.discovery.stop();
-        self.confirming = false;
-        self.approved = false;
-        self.collision = false;
-        self.dragging = false;
-        self.peer = None;
-        self.peer_features = 0;
-        self.seams.clear();
-        self.doc = None;
-        self.platform.set_hotkey(false);
-        self.snapshot.phase = Phase::Idle;
-        match self.settings.link {
-            Some(link) => {
-                self.retry_at = Some(Instant::now() + RETRY);
-                if reason == INCOMPATIBLE {
-                    self.status(reason, Tone::Attention);
-                } else {
-                    self.status(Self::reconnecting(link.listening), Tone::Info);
+                self.edge = EdgeGuard::default();
+                self.dirty = true;
+                if self.paired() && matches!(self.handoff, Handoff::None) {
+                    self.ready_status();
                 }
             }
-            None => self.status(reason, tone),
+            Command::Quit => (),
         }
     }
 
@@ -793,93 +1085,11 @@ impl Engine {
         self.dirty = true;
     }
 
-    fn shares_clipboard(&self) -> bool {
-        self.settings.clipboard && self.peer_features & FEATURE_CLIPBOARD != 0 && self.paired()
-    }
-
-    fn offer_clipboard(&self) {
-        if self.shares_clipboard() {
-            self.clipboard.offer();
-        }
-    }
-
     fn send(&mut self, m: Message) -> Result<(), &'static str> {
         match &self.session {
             Some(s) if s.send(m) => Ok(()),
             _ => Err("Connection interrupted."),
         }
-    }
-
-    fn network(&mut self, event: NetEvent) -> Result<(), &'static str> {
-        match event {
-            NetEvent::Pairing => {
-                self.socket_seen = true;
-                self.last_seen = Instant::now();
-                self.discovery.stop();
-                // Retries must not blink over something the user has to act on.
-                if self.settings.link.is_none() || self.snapshot.tone != Tone::Attention {
-                    self.status("Checking the other computer…", Tone::Info);
-                }
-            }
-            NetEvent::Confirm(code) => {
-                self.confirming = true;
-                self.last_seen = Instant::now();
-                self.snapshot.phase = Phase::Confirm(code);
-                let c = format!("{code:06}");
-                self.status(
-                    &format!("Do both screens show {} {}? Choose Match only if they do.", &c[..3], &c[3..]),
-                    Tone::Attention,
-                );
-            }
-            NetEvent::Connected => {
-                self.confirming = false;
-                self.approved = false;
-                self.last_seen = Instant::now();
-                if let Some(s) = self.session.as_mut() {
-                    s.paired = true;
-                }
-                self.snapshot.remembered = true;
-                if self.settings.link != self.link {
-                    self.settings.link = self.link;
-                    self.save();
-                }
-                self.platform.set_hotkey(true);
-                let hello = Message::Hello {
-                    machine: self.local.id,
-                    name: self.local.name.clone(),
-                    displays: self.local.displays.clone(),
-                    scale: self.local.scale_hint,
-                    os: Os::current().to_u8(),
-                };
-                self.send(hello)?;
-                self.send(Message::Features(FEATURE_CLIPBOARD))?;
-                self.ready_status();
-            }
-            NetEvent::Failed(error) => {
-                if self.paired() {
-                    return Err("Connection lost. Connect again to continue.");
-                }
-                return Err(match error.kind() {
-                    io::ErrorKind::AddrInUse => "Port 42681 is already in use.",
-                    io::ErrorKind::AddrNotAvailable => "Choose an address assigned to this computer.",
-                    io::ErrorKind::PermissionDenied => {
-                        self.drop_link();
-                        "Pairing failed. Choose Forget on both computers, then pair again."
-                    }
-                    io::ErrorKind::InvalidData => INCOMPATIBLE,
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "Connection timed out.",
-                    io::ErrorKind::Interrupted => "Disconnected.",
-                    _ => "Connection closed. Check the address and try again.",
-                })
-            }
-            NetEvent::Message(at, m) => self.incoming(at, m, None)?,
-            NetEvent::Clipboard(kind, bytes) => {
-                if self.shares_clipboard() {
-                    self.clipboard.apply(kind, bytes);
-                }
-            }
-        }
-        Ok(())
     }
 
     // ----------------------------------------------------------- arrangement
@@ -907,7 +1117,7 @@ impl Engine {
         };
         let changed = arrangement::repair(doc, &self.local, peer);
         if changed {
-            doc.version += 1;
+            doc.version = doc.version.saturating_add(1);
             doc.author = self.local.id;
         }
         let doc = doc.clone();
@@ -920,18 +1130,43 @@ impl Engine {
     }
 
     fn place_peer(&mut self, p: Placement) {
-        let Some(doc) = self.doc.as_mut() else { return };
+        if !self.paired()
+            || !matches!(self.handoff, Handoff::None)
+            || self.peer.as_ref().is_none_or(|m| m.id != p.machine)
+        {
+            return;
+        }
+        let Some(mut doc) = self.doc.clone() else {
+            return;
+        };
         let Some(slot) = doc.placement_mut(p.machine) else {
             return;
         };
-        *slot = p;
-        // The UI snapped against a snapshot that may be stale.
-        if let Some(peer) = self.peer.as_ref() {
-            arrangement::repair(doc, &self.local, peer);
+        let resize = slot.scale != p.scale;
+        if *slot == p {
+            return;
         }
-        doc.version += 1;
+        *slot = p;
+        let coalesce = resize
+            && self
+                .last_resize
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
+        self.replace_layout(doc, !coalesce);
+        self.last_resize = resize.then(Instant::now);
+    }
+
+    fn replace_layout(&mut self, mut doc: Doc, remember: bool) {
+        let (Some(current), Some(peer)) = (&self.doc, &self.peer) else {
+            return;
+        };
+        arrangement::repair(&mut doc, &self.local, peer);
+        if remember {
+            self.undo = Some(current.clone());
+        }
+        doc.version = current.version.saturating_add(1);
         doc.author = self.local.id;
-        let doc = doc.clone();
+        self.doc = Some(doc.clone());
+        self.last_resize = None;
         self.recompute();
         self.store_doc();
         if self.paired() {
@@ -946,10 +1181,14 @@ impl Engine {
     }
 
     fn displays_changed(&mut self, displays: Vec<Display>) -> Result<(), &'static str> {
+        self.undo = None;
         self.local.displays = displays;
         if !matches!(self.handoff, Handoff::None) {
             self.stop_handoff()?;
-            self.status("Displays changed · Input returned to this computer", Tone::Attention);
+            self.status(
+                "Displays changed · Input returned to this computer",
+                Tone::Attention,
+            );
         }
         if self.paired() {
             self.send(Message::Displays(self.local.displays.clone()))?;
@@ -970,7 +1209,10 @@ impl Engine {
         }
         self.last_seen = at;
         // Finish owed motion before keys, buttons or a stop.
-        if motion.is_none() && !matches!(m, Message::Ping) && self.motion.due.is_some() {
+        if motion.is_none()
+            && !matches!(m, Message::Ping | Message::Lock | Message::Features(_))
+            && self.motion.due.is_some()
+        {
             self.advance(true)?;
         }
         if let Some((dx, dy)) = motion {
@@ -985,6 +1227,11 @@ impl Engine {
                 scale,
                 os,
             } => {
+                let name = super::settings::label(&name);
+                if self.settings.peer_name != name {
+                    self.settings.peer_name = name.clone();
+                    self.unsaved = true;
+                }
                 let peer = Machine {
                     id: machine,
                     name,
@@ -1004,6 +1251,7 @@ impl Engine {
                 self.ready_status();
             }
             Message::Displays(displays) => {
+                self.undo = None;
                 if let Some(peer) = self.peer.as_mut() {
                     peer.displays = displays;
                 }
@@ -1011,6 +1259,8 @@ impl Engine {
             }
             Message::Layout(doc) => {
                 if self.doc.as_ref().is_none_or(|d| doc.newer_than(d)) {
+                    self.undo = None;
+                    self.last_resize = None;
                     self.doc = Some(doc);
                     self.settle(false)?;
                     if matches!(self.handoff, Handoff::None) && self.paired() {
@@ -1041,15 +1291,47 @@ impl Engine {
                 }
             }
             Message::Stop { id } => {
-                if self.collision {
-                    self.collision = false;
+                if self.collision == Some(id) {
+                    self.collision = None;
                     self.ready_status();
                 } else if matches!(&self.handoff, Handoff::Receiving(h) if h.id == id) {
                     self.end_handoff_locally();
                     self.ready_status();
                 }
             }
-            Message::Features(bits) => self.peer_features = bits,
+            Message::Features(bits) => self.peer_preferences(bits)?,
+            Message::Lock => self.lock_requested()?,
+            Message::LockFailed => {
+                if self.settings.lock_together {
+                    self.status(
+                        "The other computer did not confirm its lock. Check it directly.",
+                        Tone::Attention,
+                    );
+                }
+            }
+            Message::Version(version) => {
+                // Release packages carry three numeric components. Never echo
+                // arbitrary text from a remote machine into the copied report.
+                if version.len() <= 17
+                    && version.split('.').count() == 3
+                    && version
+                        .split('.')
+                        .all(|v| v.parse::<u16>().is_ok_and(|n| n.to_string() == v))
+                {
+                    self.snapshot.peer_version = Some(version);
+                    self.dirty = true;
+                }
+            }
+            Message::Probe(id) => self.send(Message::Echo(id))?,
+            Message::Echo(id) => {
+                if let Some((pending, started)) = self.pending_probe {
+                    if pending == id {
+                        self.snapshot.latency = Some(at.saturating_duration_since(started));
+                        self.pending_probe = None;
+                        self.dirty = true;
+                    }
+                }
+            }
             // Reassembled by the session; never reach the engine.
             Message::ClipBegin { .. } | Message::ClipData { .. } | Message::Unknown(_) => (),
             Message::Move { .. } => unreachable!("motion is handled above"),
@@ -1076,7 +1358,10 @@ impl Engine {
             Message::Key { scan, down } => {
                 if let Handoff::Receiving(h) = &self.handoff {
                     if h.inputs.keys() && !h.returning && !self.platform.key(scan, down) {
-                        self.status("This computer blocked a key from the other computer.", Tone::Attention);
+                        self.status(
+                            "This computer blocked a key from the other computer.",
+                            Tone::Attention,
+                        );
                     }
                 }
             }
@@ -1090,17 +1375,26 @@ impl Engine {
         inputs: Inputs,
         at: Option<(i32, i32)>,
     ) -> Result<(), &'static str> {
-        if self.collision {
+        if self.collision.is_some() {
             return Ok(());
         }
         if matches!(self.handoff, Handoff::Sending(_)) {
             // Both crossed at once: both sides cancel and wait for the other's Stop.
             self.stop_handoff()?;
-            self.collision = true;
-            self.status("Both computers tried to send at once · Try again", Tone::Attention);
+            self.collision = Some(id);
+            self.status(
+                "Both computers tried to send at once · Try again",
+                Tone::Attention,
+            );
             return Ok(());
         }
         if matches!(self.handoff, Handoff::Receiving(_)) {
+            return Ok(());
+        }
+        self.poll_lock()?;
+        if self.blocked_by_lock() {
+            self.send(Message::Denied { id })?;
+            self.ready_status();
             return Ok(());
         }
         if !self.platform.permitted() {
@@ -1132,8 +1426,12 @@ impl Engine {
         self.status(
             &match inputs {
                 Inputs::Both => format!("Receiving keyboard and mouse from {from}"),
-                Inputs::Keyboard => format!("Receiving keyboard from {from} · This mouse stays local"),
-                Inputs::Pointer => format!("Receiving mouse from {from} · This keyboard stays local"),
+                Inputs::Keyboard => {
+                    format!("Receiving keyboard from {from} · This mouse stays local")
+                }
+                Inputs::Pointer => {
+                    format!("Receiving mouse from {from} · This keyboard stays local")
+                }
             },
             Tone::Live,
         );
@@ -1218,7 +1516,8 @@ impl Engine {
             if h.return_armed && h.held == 0 && h.entered.elapsed() >= ENTRY_GRACE {
                 let peer = self.peer.as_ref();
                 for s in self.seams.iter().filter(|s| s.local == ci) {
-                    let out = inward(d, s.side, target) < 0 && inward(d, s.side, target) < inward(d, s.side, from);
+                    let out = inward(d, s.side, target) < 0
+                        && inward(d, s.side, target) < inward(d, s.side, from);
                     let Some(along) = out.then(|| s.along(clamp_into(d, target))).flatten() else {
                         continue;
                     };
@@ -1259,7 +1558,9 @@ impl Engine {
                     return;
                 };
                 match c {
-                    Captured::Escape | Captured::Lost => self.stop_handoff().map(|()| self.ready_status()),
+                    Captured::Escape | Captured::Lost => {
+                        self.stop_handoff().map(|()| self.ready_status())
+                    }
                     Captured::Move { dx, dy } if h.inputs.mouse() => {
                         let speed = self.settings.speed * h.ratio;
                         let x = h.remainder.0 + f64::from(dx) * speed;
@@ -1302,9 +1603,9 @@ impl Engine {
         }
     }
 
-    /// Share button / F8.
+    /// Share button or configured shortcut.
     fn toggle(&mut self) {
-        if !self.paired() || self.collision {
+        if !self.paired() || self.collision.is_some() {
             return;
         }
         let result = match &mut self.handoff {
@@ -1342,7 +1643,8 @@ impl Engine {
         let Handoff::Receiving(h) = &mut self.handoff else {
             return false;
         };
-        if !h.inputs.mouse() || h.returning || h.last_motion.elapsed() <= Duration::from_millis(40) {
+        if !h.inputs.mouse() || h.returning || h.last_motion.elapsed() <= Duration::from_millis(40)
+        {
             return false;
         }
         let Some(pt) = self.platform.cursor() else {
@@ -1384,9 +1686,24 @@ impl Engine {
         entry: Option<(i32, i32)>,
         origin: Option<(i32, i32)>,
     ) -> Result<(), &'static str> {
+        self.poll_lock()?;
+        if self.blocked_by_lock() || self.dragging || !self.snapshot.permitted {
+            self.ready_status();
+            return Ok(());
+        }
+        if !self.platform.permitted() {
+            self.snapshot.permitted = false;
+            self.status(platform::permission_hint(), Tone::Attention);
+            self.send(Message::Features(self.features()))?;
+            return Ok(());
+        }
         let inputs = self.settings.inputs;
         // Unknown peer OS: translate as if it were this OS (identity).
-        let peer_os = self.peer.as_ref().and_then(|p| p.os).unwrap_or(Os::current());
+        let peer_os = self
+            .peer
+            .as_ref()
+            .and_then(|p| p.os)
+            .unwrap_or(Os::current());
         if let Err(why) = self.platform.capture(inputs) {
             self.status(why, Tone::Attention);
             return Ok(());
@@ -1403,13 +1720,17 @@ impl Engine {
             keys: Translator::new(Os::current(), peer_os, keymap::Options::default()),
         });
         self.armed = false;
-        self.send(Message::Enter { id, inputs, at: entry })?;
+        self.send(Message::Enter {
+            id,
+            inputs,
+            at: entry,
+        })?;
         self.offer_clipboard();
         let to = self.peer_name();
         self.status(
             &match inputs {
                 Inputs::Both => format!("Sharing keyboard and mouse with {to} · Esc to return"),
-                Inputs::Keyboard => format!("Sharing keyboard with {to} · Esc or F8 to return"),
+                Inputs::Keyboard => format!("Sharing keyboard with {to} · Esc to return"),
                 Inputs::Pointer => format!("Sharing mouse with {to} · Esc to return"),
             },
             Tone::Live,
@@ -1424,14 +1745,14 @@ impl Engine {
             Handoff::Receiving(h) => Some((false, h.id)),
             Handoff::None => None,
         };
+        let mut ups = Vec::new();
         if let Handoff::Sending(h) = &mut self.handoff {
-            let mut ups = Vec::new();
             h.keys.release_all(&mut ups);
-            for (scan, down) in ups {
-                self.send(Message::Key { scan, down })?;
-            }
         }
         self.end_handoff_locally();
+        for (scan, down) in ups {
+            self.send(Message::Key { scan, down })?;
+        }
         match ended {
             Some((true, id)) => self.send(Message::Stop { id })?,
             Some((false, id)) => self.send(Message::Return { id, at: None })?,
@@ -1456,29 +1777,46 @@ impl Engine {
             return Ok(());
         };
         let d = self.local.displays[li].clone();
-        let mine: Vec<Seam> = self.seams.iter().filter(|s| s.local == li).copied().collect();
+        let mine: Vec<Seam> = self
+            .seams
+            .iter()
+            .filter(|s| s.local == li)
+            .copied()
+            .collect();
         let nearest = mine.iter().map(|s| inward(&d, s.side, pt)).min();
         if nearest.is_none_or(|n| n >= ARM_MARGIN) {
             self.armed = true;
+            self.edge.leave();
             return Ok(());
         }
         if !self.armed {
+            self.edge.leave();
             return Ok(());
         }
-        for s in &mine {
+        let hit = mine.iter().find_map(|s| {
             if inward(&d, s.side, pt) != 0 {
-                continue;
+                return None;
             }
-            let Some(along) = s.along(pt) else { continue };
-            let Some(rd) = self.peer.as_ref().and_then(|p| p.displays.get(s.remote)).cloned() else {
-                continue;
-            };
-            self.armed = false;
-            let entry = s.cross(along, &rd, INSET);
-            let origin = step_inside(&d, s.side, pt, INSET);
-            return self.start_sending(Some(entry), Some(origin));
+            let along = s.along(pt)?;
+            let rd = self
+                .peer
+                .as_ref()
+                .and_then(|p| p.displays.get(s.remote))
+                .cloned()?;
+            Some((*s, along, rd))
+        });
+        let Some((s, along, rd)) = hit else {
+            self.edge.leave();
+            return Ok(());
+        };
+        if !self.edge.ready(self.settings.crossing, Instant::now()) {
+            return Ok(());
         }
-        Ok(())
+        self.armed = false;
+        self.edge = EdgeGuard::default();
+        let entry = s.cross(along, &rd, INSET);
+        let origin = step_inside(&d, s.side, pt, INSET);
+        self.start_sending(Some(entry), Some(origin))
     }
 
     // ---------------------------------------------------------------- tick
@@ -1488,6 +1826,10 @@ impl Engine {
         // Batch disk writes (scroll-resizing sends many edits per second).
         if self.unsaved && now >= self.next_save {
             self.save();
+        }
+        if now >= self.next_lock_poll {
+            self.next_lock_poll = now + LOCK_POLL;
+            self.poll_lock()?;
         }
         if self.motion.due.is_some_and(|d| d <= now) {
             self.advance(false)?;
@@ -1502,36 +1844,81 @@ impl Engine {
             }
         }
         self.poll_edges()?;
+        if matches!(self.handoff, Handoff::None) {
+            self.awake_at = None;
+        } else if self
+            .awake_at
+            .is_none_or(|t| now.duration_since(t) >= KEEP_AWAKE)
+        {
+            self.platform.user_active();
+            self.awake_at = Some(now);
+        }
         if now >= self.next_display_poll {
             self.next_display_poll = now + DISPLAY_POLL;
             let displays = self.platform.displays();
             if displays != self.local.displays && !displays.is_empty() {
                 self.displays_changed(displays)?;
             }
+            let edges = self.platform.supports_edges();
+            if edges != self.snapshot.supports_edges {
+                self.snapshot.supports_edges = edges;
+                self.armed = false;
+                self.edge = EdgeGuard::default();
+                self.dirty = true;
+                if self.paired() && matches!(self.handoff, Handoff::None) {
+                    self.ready_status();
+                }
+            }
             let permitted = self.platform.permitted();
+            // The evdev device list can change while basic access stays
+            // available, e.g. a keyboard reconnects while a mouse remains.
+            #[cfg(target_os = "linux")]
+            if permitted && self.snapshot.permitted && self.paired() {
+                let conflict = !self.platform.set_hotkey(self.settings.hotkey);
+                if self.snapshot.hotkey_conflict != conflict {
+                    self.snapshot.hotkey_conflict = conflict;
+                    self.dirty = true;
+                }
+            }
             if permitted != self.snapshot.permitted {
                 self.snapshot.permitted = permitted;
+                if self.paired() {
+                    if !permitted {
+                        self.stop_handoff()?;
+                    } else {
+                        self.snapshot.hotkey_conflict =
+                            !self.platform.set_hotkey(self.settings.hotkey);
+                    }
+                    self.send(Message::Features(self.features()))?;
+                    self.ready_status();
+                } else if permitted && self.snapshot.status == platform::permission_hint() {
+                    self.status("Input stays on this computer.", Tone::Neutral);
+                }
+                self.dirty = true;
+            }
+        }
+        if !self.paired() && now >= self.next_discovery {
+            self.next_discovery = now + Duration::from_millis(150);
+            let nearby = self
+                .discovery
+                .tick(&self.snapshot.addresses, self.settings.all_networks);
+            if nearby != self.snapshot.nearby
+                || self.snapshot.discovery_available != self.discovery.available()
+            {
+                self.snapshot.nearby = nearby;
+                self.snapshot.discovery_available = self.discovery.available();
                 self.dirty = true;
             }
         }
         if self.session.is_none() && self.retry_at.is_some_and(|t| t <= now) {
-            match self.settings.link {
-                Some(link) => self.begin(link.ip, link.listening),
-                None => self.retry_at = None,
-            }
+            self.retry(now);
         }
-        if self.session.is_none() && now >= self.next_discovery {
-            self.next_discovery = now + Duration::from_millis(100);
-            let nearby = self.discovery.tick();
-            if nearby != self.snapshot.nearby {
-                self.snapshot.nearby = nearby;
-                self.dirty = true;
-            }
-        } else if let Some(s) = &self.session {
-            if !s.paired && now >= self.next_discovery {
-                self.next_discovery = now + Duration::from_millis(100);
-                self.discovery.tick();
-            }
+        if self.paired() && self.peer_features & FEATURE_DIAGNOSTICS != 0 && now >= self.next_probe
+        {
+            self.next_probe = now + Duration::from_secs(5);
+            let id = rand::random();
+            self.pending_probe = Some((id, now));
+            self.send(Message::Probe(id))?;
         }
         let Some(s) = self.session.as_mut() else {
             return Ok(());
@@ -1570,11 +1957,17 @@ fn clamp_desktop(
         return target;
     }
     if on((target.0, from.1)) {
-        let d = displays.iter().find(|d| contains(d, (target.0, from.1))).unwrap();
+        let d = displays
+            .iter()
+            .find(|d| contains(d, (target.0, from.1)))
+            .unwrap();
         return clamp_into(d, target);
     }
     if on((from.0, target.1)) {
-        let d = displays.iter().find(|d| contains(d, (from.0, target.1))).unwrap();
+        let d = displays
+            .iter()
+            .find(|d| contains(d, (from.0, target.1)))
+            .unwrap();
         return clamp_into(d, target);
     }
     match current.and_then(|i| displays.get(i)) {
@@ -1600,12 +1993,21 @@ fn step_inside(d: &Display, side: Side, (x, y): (i32, i32), inset: i32) -> (i32,
 
 #[cfg(test)]
 mod tests {
+    mod regressions;
     use super::*;
 
     /// A desktop with one 1920x1080 display and a seam along its bottom edge.
+    #[derive(Default)]
     struct Fake {
         cursor: (i32, i32),
         warps: usize,
+        releases: usize,
+        keys: Vec<(u16, bool)>,
+        buttons: Vec<(u8, bool)>,
+        active: usize,
+        input_stalled: bool,
+        locks: usize,
+        locked: Option<bool>,
     }
     struct FakePlatform(Arc<Mutex<Fake>>);
     impl Platform for FakePlatform {
@@ -1629,7 +2031,9 @@ mod tests {
                 self.warp(at);
             }
         }
-        fn set_hotkey(&mut self, _: bool) {}
+        fn set_hotkey(&mut self, _: Option<u8>) -> bool {
+            true
+        }
         fn warp(&mut self, at: (i32, i32)) {
             let mut f = self.0.lock().unwrap();
             f.cursor = at;
@@ -1638,23 +2042,53 @@ mod tests {
         fn motion(&mut self, at: (i32, i32), _: i32, _: i32) {
             self.warp(at);
         }
-        fn button(&mut self, _: (i32, i32), _: u8, _: bool) {}
+        fn button(&mut self, _: (i32, i32), button: u8, down: bool) {
+            self.0.lock().unwrap().buttons.push((button, down));
+        }
         fn wheel(&mut self, _: (i32, i32), _: i32, _: i32) {}
-        fn key(&mut self, _: u16, _: bool) -> bool {
+        fn key(&mut self, scan: u16, down: bool) -> bool {
+            self.0.lock().unwrap().keys.push((scan, down));
             true
         }
-        fn release_injected(&mut self) {}
+        fn release_injected(&mut self) {
+            self.0.lock().unwrap().releases += 1;
+        }
         fn permitted(&mut self) -> bool {
+            true
+        }
+        fn startup_ready(&mut self) -> bool {
+            !self.0.lock().unwrap().input_stalled
+        }
+        fn user_active(&mut self) {
+            self.0.lock().unwrap().active += 1;
+        }
+        fn locked(&mut self) -> Option<bool> {
+            self.0.lock().unwrap().locked
+        }
+        fn lock_screen(&mut self) -> bool {
+            let mut f = self.0.lock().unwrap();
+            f.locks += 1;
+            f.locked = Some(true);
             true
         }
     }
 
     fn screen() -> Display {
-        Display { x: 0, y: 0, w: 1920, h: 1080, primary: true }
+        Display {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary: true,
+        }
     }
 
     fn engine(cursor: (i32, i32)) -> (Engine, Arc<Mutex<Fake>>) {
-        let fake = Arc::new(Mutex::new(Fake { cursor, warps: 0 }));
+        let fake = Arc::new(Mutex::new(Fake {
+            cursor,
+            locked: Some(false),
+            ..Fake::default()
+        }));
         let settings = Settings::default();
         let local = Machine {
             id: settings.machine,
@@ -1665,7 +2099,13 @@ mod tests {
         };
         let shared = Arc::new(Mutex::new(initial_snapshot(&settings, local)));
         let (tx, _) = mpsc::channel();
-        let mut e = Engine::new(settings, Box::new(FakePlatform(fake.clone())), tx, shared, Box::new(|| {}));
+        let mut e = Engine::new(
+            settings,
+            Box::new(FakePlatform(fake.clone())),
+            tx,
+            shared,
+            Box::new(|| {}),
+        );
         e.seams = vec![Seam {
             local: 0,
             side: Side::Bottom,
@@ -1768,5 +2208,106 @@ mod tests {
         e.handoff = receiving((500, 500), Inputs::Both);
         let _ = e.hand_back();
         assert!(matches!(&e.handoff, Handoff::Receiving(h) if h.returning));
+    }
+
+    #[test]
+    fn failed_connects_say_why_once_retrying_keeps_failing() {
+        let (mut e, _) = engine((0, 0));
+        let failed = |e: &mut Engine, kind: io::ErrorKind| {
+            e.network(NetEvent::Failed(kind.into())).unwrap_err()
+        };
+        assert_eq!(failed(&mut e, io::ErrorKind::ConnectionRefused), REFUSED);
+        assert_eq!(failed(&mut e, io::ErrorKind::TimedOut), NO_ANSWER);
+        assert_eq!(failed(&mut e, io::ErrorKind::HostUnreachable), UNREACHABLE);
+        // Once the other computer answered, a timeout is not about reaching it.
+        e.socket_seen = true;
+        assert_eq!(
+            failed(&mut e, io::ErrorKind::TimedOut),
+            "Connection timed out."
+        );
+
+        // A remembered link retries quietly at first, then explains.
+        e.settings.link = Some(Link {
+            listening: false,
+            ip: Ipv4Addr::new(192, 168, 0, 2),
+        });
+        for _ in 1..EXPLAIN_AFTER {
+            e.disconnect(NO_ANSWER, Tone::Danger);
+            assert_eq!(e.snapshot.status, Engine::reconnecting(false));
+        }
+        e.disconnect(NO_ANSWER, Tone::Danger);
+        assert_eq!(
+            e.snapshot.status,
+            format!("Still trying to reconnect. {NO_ANSWER}")
+        );
+        assert_eq!(e.snapshot.tone, Tone::Attention);
+    }
+
+    #[test]
+    fn the_edge_guard_waits_for_a_pause_or_a_second_push() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        let mut g = EdgeGuard::default();
+        assert!(g.ready(Crossing::Immediate, t0));
+
+        let mut g = EdgeGuard::default();
+        assert!(!g.ready(Crossing::Pause, ms(0)));
+        assert!(!g.ready(Crossing::Pause, ms(200)));
+        assert!(g.ready(Crossing::Pause, ms(260)));
+        // Leaving the edge starts the pause over.
+        g.leave();
+        assert!(!g.ready(Crossing::Pause, ms(300)));
+
+        let mut g = EdgeGuard::default();
+        assert!(!g.ready(Crossing::DoubleTap, ms(0)));
+        // Resting against the edge is not a second push.
+        assert!(!g.ready(Crossing::DoubleTap, ms(100)));
+        g.leave();
+        assert!(g.ready(Crossing::DoubleTap, ms(300)));
+        // Too slow: the second push only counts as a new first one.
+        let mut g = EdgeGuard::default();
+        assert!(!g.ready(Crossing::DoubleTap, ms(0)));
+        g.leave();
+        assert!(!g.ready(Crossing::DoubleTap, ms(700)));
+        g.leave();
+        assert!(g.ready(Crossing::DoubleTap, ms(900)));
+    }
+
+    #[test]
+    fn a_lock_from_the_other_computer_needs_consent_here() {
+        let (mut e, fake) = engine((0, 0));
+        e.incoming(Instant::now(), Message::Lock, None).unwrap();
+        assert_eq!(fake.lock().unwrap().locks, 0);
+
+        let (session, _out) = Session::test_pair();
+        e.session = Some(session);
+        e.settings.lock_together = true;
+        e.peer_preferences(FEATURE_PREFERENCES | FEATURE_LOCK | FEATURE_LOCK_ENABLED)
+            .unwrap();
+        e.incoming(Instant::now(), Message::Lock, None).unwrap();
+        assert_eq!(fake.lock().unwrap().locks, 1);
+        // Noticing its own lock right after must not lock the other back.
+        assert!(e.locked_by_peer.is_some());
+        e.poll_lock().unwrap();
+        assert!(e.screen_locked);
+    }
+
+    #[test]
+    fn control_on_either_side_keeps_this_computer_awake() {
+        let (mut e, fake) = engine((500, 500));
+        e.tick().unwrap();
+        assert_eq!(fake.lock().unwrap().active, 0);
+        e.handoff = receiving((500, 500), Inputs::Both);
+        e.tick().unwrap();
+        e.tick().unwrap();
+        assert_eq!(
+            fake.lock().unwrap().active,
+            1,
+            "once on crossing, then every KEEP_AWAKE"
+        );
+        e.awake_at = Some(Instant::now() - KEEP_AWAKE);
+        e.tick().unwrap();
+        assert_eq!(fake.lock().unwrap().active, 2);
     }
 }

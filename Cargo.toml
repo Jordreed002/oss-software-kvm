@@ -1,6 +1,6 @@
 [package]
 name = "switchboard"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Share a keyboard and mouse between Windows, macOS and Linux computers on a private LAN"
 
@@ -28,7 +28,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_DataExchange",
     "Win32_Media",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",

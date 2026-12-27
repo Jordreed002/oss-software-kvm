@@ -37,12 +37,17 @@ mod os {
     const NO_WINDOW: u32 = 0x0800_0000;
 
     fn reg(args: &[&str]) -> io::Result<bool> {
-        let status = Command::new("reg").args(args).creation_flags(NO_WINDOW).output()?.status;
+        let status = Command::new("reg")
+            .args(args)
+            .creation_flags(NO_WINDOW)
+            .output()?
+            .status;
         Ok(status.success())
     }
 
     pub fn installed() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Switchboard\app\switchboard.exe"))
+        std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join(r"Switchboard\app\switchboard.exe"))
     }
 
     pub fn bundle(exe: PathBuf) -> PathBuf {
@@ -74,7 +79,8 @@ mod os {
     use std::{fs, io, path::PathBuf};
 
     fn plist() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/LaunchAgents/com.switchboard.login.plist"))
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/LaunchAgents/com.switchboard.login.plist"))
     }
 
     pub fn installed() -> Option<PathBuf> {
@@ -96,7 +102,11 @@ mod os {
     pub fn enable(target: &std::path::Path) -> io::Result<()> {
         let path = plist().ok_or_else(|| io::Error::other("no home folder"))?;
         let target = target.display().to_string();
-        let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
         let args = if target.ends_with(".app") {
             format!(
                 "<string>/usr/bin/open</string><string>-g</string><string>-a</string><string>{}</string><string>--args</string><string>{}</string>",
@@ -104,7 +114,11 @@ mod os {
                 super::MINIMIZED
             )
         } else {
-            format!("<string>{}</string><string>{}</string>", escape(&target), super::MINIMIZED)
+            format!(
+                "<string>{}</string><string>{}</string>",
+                escape(&target),
+                super::MINIMIZED
+            )
         };
         let text = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -157,10 +171,20 @@ mod os {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let exec = format!("\"{}\"", target.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+        let exec = format!(
+            "\"{}\"",
+            target
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        );
         fs::write(
             path,
-            format!("[Desktop Entry]\nType=Application\nName=Switchboard\nExec={exec} {}\n", super::MINIMIZED),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Switchboard\nExec={exec} {}\n",
+                super::MINIMIZED
+            ),
         )
     }
 

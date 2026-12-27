@@ -6,7 +6,7 @@ use eframe::egui;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
@@ -21,7 +21,11 @@ enum State {
 
 impl State {
     fn of(s: &Snapshot) -> State {
-        if !s.permitted || s.tone == Tone::Danger {
+        if !s.permitted
+            || s.save_failed
+            || s.hotkey_conflict
+            || matches!(s.tone, Tone::Danger | Tone::Attention)
+        {
             return State::Attention;
         }
         match s.phase {
@@ -43,10 +47,34 @@ macro_rules! set {
     ($dir:literal, $suffix:literal) => {
         [
             include_bytes!(concat!("../../assets/tray/", $dir, "idle", $suffix, ".png")) as &[u8],
-            include_bytes!(concat!("../../assets/tray/", $dir, "connected", $suffix, ".png")),
-            include_bytes!(concat!("../../assets/tray/", $dir, "sending", $suffix, ".png")),
-            include_bytes!(concat!("../../assets/tray/", $dir, "receiving", $suffix, ".png")),
-            include_bytes!(concat!("../../assets/tray/", $dir, "attention", $suffix, ".png")),
+            include_bytes!(concat!(
+                "../../assets/tray/",
+                $dir,
+                "connected",
+                $suffix,
+                ".png"
+            )),
+            include_bytes!(concat!(
+                "../../assets/tray/",
+                $dir,
+                "sending",
+                $suffix,
+                ".png"
+            )),
+            include_bytes!(concat!(
+                "../../assets/tray/",
+                $dir,
+                "receiving",
+                $suffix,
+                ".png"
+            )),
+            include_bytes!(concat!(
+                "../../assets/tray/",
+                $dir,
+                "attention",
+                $suffix,
+                ".png"
+            )),
         ]
     };
 }
@@ -68,7 +96,10 @@ fn icon_png(state: State, light_taskbar: bool, scale: f32) -> (&'static [u8], f6
         set!("windows/light/", "-32"),
     ];
     let px = 16.0 * scale;
-    let size = [16.0, 20.0, 24.0, 32.0].iter().position(|&s| s >= px - 0.5).unwrap_or(3);
+    let size = [16.0, 20.0, 24.0, 32.0]
+        .iter()
+        .position(|&s| s >= px - 0.5)
+        .unwrap_or(3);
     let table = if light_taskbar { &LIGHT } else { &DARK };
     (table[size][state.index()], 1.0)
 }
@@ -89,7 +120,9 @@ fn icon_png(state: State, _light: bool, _scale: f32) -> (&'static [u8], f64) {
 
 fn decode(bytes: &[u8], scale: f64) -> Option<Icon> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
@@ -133,6 +166,8 @@ fn light_taskbar() -> bool {
 pub enum Action {
     Show,
     Toggle,
+    /// Keep the pointer on this computer, or let it cross again.
+    StayHere(bool),
     Disconnect,
     Quit,
 }
@@ -146,9 +181,13 @@ pub struct Tray {
     icon: TrayIcon,
     show: MenuItem,
     share: MenuItem,
+    stay: CheckMenuItem,
+    stay_shown: bool,
     disconnect: MenuItem,
     status: MenuItem,
     status_text: String,
+    update_item: MenuItem,
+    last_update: String,
     quit: MenuItem,
     events: mpsc::Receiver<Event>,
     shown: Option<(State, bool, f32)>,
@@ -163,8 +202,10 @@ impl Tray {
     /// works even while the window is minimised and not repainting.
     pub fn new(ctx: &egui::Context, restore: impl Fn() + Send + Sync + 'static) -> Option<Tray> {
         let status = MenuItem::new("Not connected", false, None);
+        let update_item = MenuItem::new("Switchboard", false, None);
         let show = MenuItem::new("Open Switchboard", true, None);
         let share = MenuItem::new("Share input", false, None);
+        let stay = CheckMenuItem::new("Stay on this computer", true, false, None);
         let disconnect = MenuItem::new("Disconnect", false, None);
         let quit = MenuItem::new("Quit Switchboard", true, None);
         let menu = Menu::new();
@@ -174,8 +215,10 @@ impl Tray {
             &show,
             &PredefinedMenuItem::separator(),
             &share,
+            &stay,
             &disconnect,
             &PredefinedMenuItem::separator(),
+            &update_item,
             &quit,
         ])
         .ok()?;
@@ -196,7 +239,8 @@ impl Tray {
         let (tx, events) = mpsc::channel();
         let restore = std::sync::Arc::new(restore);
         {
-            let (tx, ctx, restore, show_id) = (tx.clone(), ctx.clone(), restore.clone(), show.id().clone());
+            let (tx, ctx, restore, show_id) =
+                (tx.clone(), ctx.clone(), restore.clone(), show.id().clone());
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
                 if e.id == show_id {
                     restore();
@@ -224,9 +268,13 @@ impl Tray {
         Some(Tray {
             icon,
             status,
+            update_item,
+            last_update: String::new(),
             status_text: String::new(),
             show,
             share,
+            stay,
+            stay_shown: false,
             disconnect,
             quit,
             events,
@@ -239,7 +287,7 @@ impl Tray {
     }
 
     /// Mirror the engine state: icon, tooltip and which menu items apply.
-    pub fn update(&mut self, s: &Snapshot, scale: f32) {
+    pub fn update(&mut self, s: &Snapshot, scale: f32, update: Option<&str>) {
         if self.light_at.elapsed() > Duration::from_secs(3) {
             self.light = light_taskbar();
             self.light_at = Instant::now();
@@ -257,9 +305,13 @@ impl Tray {
             self.shown = Some(key);
         }
 
-        let status = match s.phase {
+        let mut status = match s.phase {
             Phase::Ready | Phase::Sending(_) | Phase::Receiving(_) => {
-                let name = s.peer.as_ref().map(|m| m.name.as_str()).filter(|n| !n.is_empty());
+                let name = s
+                    .peer
+                    .as_ref()
+                    .map(|m| m.name.as_str())
+                    .filter(|n| !n.is_empty());
                 let name = name.unwrap_or("the other computer");
                 match s.phase {
                     Phase::Sending(_) => format!("Controlling {name}"),
@@ -272,9 +324,28 @@ impl Tray {
             Phase::Confirm(_) | Phase::Approved => "Pairing…".to_owned(),
             Phase::Idle => "Not connected".to_owned(),
         };
+        if s.stay_here {
+            status.push_str(" · Edges paused");
+        }
         if status != self.status_text {
             self.status.set_text(&status);
             self.status_text = status;
+        }
+
+        let update = match update {
+            Some(text) => {
+                let mut message: String =
+                    text.chars().filter(|c| !c.is_control()).take(82).collect();
+                if text.chars().count() > 82 {
+                    message.push('…');
+                }
+                message
+            }
+            None => format!("Switchboard {}", env!("CARGO_PKG_VERSION")),
+        };
+        if update != self.last_update {
+            self.update_item.set_text(&update);
+            self.last_update = update;
         }
 
         let tooltip = format!("Switchboard · {}", s.status);
@@ -290,9 +361,18 @@ impl Tray {
                 Phase::Receiving(_) => "Stop receiving",
                 _ => "Share input",
             },
-            handoff || s.phase == Phase::Ready,
+            handoff
+                || (s.phase == Phase::Ready
+                    && !s.arranging
+                    && !s.peer_locked
+                    && !s.local_locked
+                    && s.permitted),
             s.phase != Phase::Idle && !handoff,
         );
+        if self.stay_shown != s.stay_here {
+            self.stay.set_checked(s.stay_here);
+            self.stay_shown = s.stay_here;
+        }
         if self.menu_state != Some(menu) {
             self.share.set_text(menu.0);
             self.share.set_enabled(menu.1);
@@ -308,6 +388,10 @@ impl Tray {
                 Event::Click => Action::Show,
                 Event::Menu(id) if id == *self.show.id() => Action::Show,
                 Event::Menu(id) if id == *self.share.id() => Action::Toggle,
+                // The menu already flipped its check mark.
+                Event::Menu(id) if id == *self.stay.id() => {
+                    Action::StayHere(self.stay.is_checked())
+                }
                 Event::Menu(id) if id == *self.disconnect.id() => Action::Disconnect,
                 Event::Menu(id) if id == *self.quit.id() => Action::Quit,
                 Event::Menu(_) => continue,

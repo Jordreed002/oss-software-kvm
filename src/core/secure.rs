@@ -6,7 +6,7 @@
 //! 2. Recognized peer (both hold the same remembered secret): SPAKE2 (Ed25519)
 //!    with the 256-bit remembered secret as password. No comparison needed.
 //!    A failure here is an error; it never falls back to first pairing.
-//! 3. Otherwise first pairing: SPAKE2 with a fixed public password, i.e. an
+//! 3. First pairing, only when neither side has a saved pair: SPAKE2 with a fixed public password, i.e. an
 //!    unauthenticated exchange, made safe by a 6-digit short authentication
 //!    string (SAS) the users compare on both devices. Side A (non-receiver)
 //!    first commits to its message, B answers, then A reveals, so an active
@@ -40,7 +40,7 @@ const SPAKE_MSG_LEN: usize = 33;
 const COMMIT_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 pub const SECRET_LEN: usize = 32;
-// Version 4: protocol v2 records (variable length, symmetric arrangement).
+// Version 5: protocol v2 records (variable length, symmetric arrangement).
 const HELLO_MAGIC: &[u8; 4] = b"SWB5";
 const HELLO_LEN: usize = 4 + 1 + 32;
 const FIRST_PASSWORD: &[u8] = b"software-kvm/v2 first pairing, authenticated by SAS";
@@ -161,6 +161,14 @@ pub fn pair(stream: TcpStream, receiver: bool, known: Option<&Secret>) -> io::Re
         ));
     }
     let trusted = hello[4] == 1 && peer_hello[4] == 1 && hello[5..] == peer_hello[5..];
+    // A discovery beacon is only an address hint. Never silently turn a
+    // remembered connection into a new pairing, even on a manual connection.
+    if !trusted && (hello[4] == 1 || peer_hello[4] == 1) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "different paired computer",
+        ));
+    }
     let (hello_a, hello_b) = if receiver {
         (peer_hello, hello)
     } else {
@@ -180,9 +188,7 @@ pub fn pair(stream: TcpStream, receiver: bool, known: Option<&Secret>) -> io::Re
     };
     drop(password);
     if outbound.len() != SPAKE_MSG_LEN {
-        return Err(io::Error::other(
-            "unexpected spake2 message size",
-        ));
+        return Err(io::Error::other("unexpected spake2 message size"));
     }
     let mut inbound = [0u8; SPAKE_MSG_LEN];
     if trusted {
@@ -246,7 +252,6 @@ pub fn pair(stream: TcpStream, receiver: bool, known: Option<&Secret>) -> io::Re
         )
     };
 
-
     // 5. Key confirmation: counter 0 in each direction, bound to the transcript.
     let mut confirm_aad = Vec::with_capacity(AAD_CONFIRM.len() + transcript.len());
     confirm_aad.extend_from_slice(AAD_CONFIRM);
@@ -287,7 +292,10 @@ pub fn pair(stream: TcpStream, receiver: bool, known: Option<&Secret>) -> io::Re
 impl Writer {
     fn seal(&mut self, aad: &[u8], payload: &[u8]) -> io::Result<()> {
         if payload.len() > MAX_MESSAGE {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "record too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "record too large",
+            ));
         }
         let counter = next_counter(&mut self.counter)?;
         let len = (payload.len() as u16).to_be_bytes();
@@ -363,3 +371,6 @@ impl Reader {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

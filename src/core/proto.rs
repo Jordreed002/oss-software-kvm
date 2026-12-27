@@ -12,8 +12,16 @@ pub const MAX_MESSAGE: usize = 16 * 1024;
 /// Clipboard bytes per `ClipData` record, leaving room for its header.
 pub const CLIP_CHUNK: usize = MAX_MESSAGE - 64;
 
-/// `Features` bits.
-pub const FEATURE_CLIPBOARD: u32 = 1;
+/// Bits 0 and 1 belonged to pre-consent builds. Never advertise them
+/// to an older peer, which would send images even in text-only mode.
+pub const FEATURE_CLIPBOARD: u32 = 1 << 7;
+pub const FEATURE_LOCK: u32 = 1 << 8;
+/// Preferences are dynamic on 0.4+ peers. Earlier builds announce support only.
+pub const FEATURE_PREFERENCES: u32 = 1 << 2;
+pub const FEATURE_LOCK_ENABLED: u32 = 1 << 3;
+pub const FEATURE_LOCKED: u32 = 1 << 4;
+pub const FEATURE_IMAGES: u32 = 1 << 5;
+pub const FEATURE_DIAGNOSTICS: u32 = 1 << 6;
 /// Remote input carries this tag so a machine never forwards its own injection.
 #[cfg_attr(target_os = "linux", allow(dead_code))] // Linux tells its own devices apart by name.
 pub const REMOTE_TAG: usize = 0x5357_4233;
@@ -119,22 +127,55 @@ pub enum Message {
     },
     /// The receiver asks to hand control back. `at` is in the original
     /// sender's coordinates (where its cursor should reappear).
-    Return { id: u32, at: Option<(i32, i32)> },
+    Return {
+        id: u32,
+        at: Option<(i32, i32)>,
+    },
     /// The sender stopped sending (also acknowledges `Return`).
-    Stop { id: u32 },
+    Stop {
+        id: u32,
+    },
     /// The receiver cannot inject input (missing OS permission).
-    Denied { id: u32 },
-    Move { dx: i16, dy: i16 },
-    Button { button: u8, down: bool },
-    Wheel { dx: i16, dy: i16 },
+    Denied {
+        id: u32,
+    },
+    Move {
+        dx: i16,
+        dy: i16,
+    },
+    Button {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: i16,
+        dy: i16,
+    },
     /// PC set-1 scan code; bit 8 (`0x100`) marks the E0 prefix.
-    Key { scan: u16, down: bool },
-    /// Sent once after `Hello`: what this build supports.
+    Key {
+        scan: u16,
+        down: bool,
+    },
+    /// Sent after `Hello` and again when a capability or preference changes.
     Features(u32),
+    /// Optional post-authentication diagnostics. Older peers ignore these.
+    Version(String),
+    Probe(u32),
+    Echo(u32),
+    LockFailed,
     /// A clipboard transfer of `len` bytes follows in `ClipData` records.
     /// A new `ClipBegin` abandons any unfinished transfer.
-    ClipBegin { id: u32, kind: u8, len: u32 },
-    ClipData { id: u32, data: Vec<u8> },
+    ClipBegin {
+        id: u32,
+        kind: u8,
+        len: u32,
+    },
+    ClipData {
+        id: u32,
+        data: Vec<u8>,
+    },
+    /// The sender's screen just locked; lock this one too if allowed.
+    Lock,
     /// A message type from a newer build.
     Unknown(u8),
 }
@@ -154,6 +195,11 @@ const DENIED: u8 = 11;
 const FEATURES: u8 = 12;
 const CLIP_BEGIN: u8 = 13;
 const CLIP_DATA: u8 = 14;
+const LOCK: u8 = 15;
+const VERSION: u8 = 16;
+const PROBE: u8 = 17;
+const ECHO: u8 = 18;
+const LOCK_FAILED: u8 = 19;
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid message")
@@ -278,8 +324,12 @@ impl In<'_> {
                     primary: self.bool()?,
                 };
                 // Bounded so that x + w and friends never overflow.
-                if d.w <= 0 || d.h <= 0 || d.w > 1 << 16 || d.h > 1 << 16
-                    || d.x.abs() > 1 << 24 || d.y.abs() > 1 << 24
+                if d.w <= 0
+                    || d.h <= 0
+                    || d.w > 1 << 16
+                    || d.h > 1 << 16
+                    || d.x.unsigned_abs() > 1 << 24
+                    || d.y.unsigned_abs() > 1 << 24
                 {
                     return Err(invalid());
                 }
@@ -371,6 +421,19 @@ impl Message {
                 o.u8(FEATURES);
                 o.u32(*bits);
             }
+            Self::Version(version) => {
+                o.u8(VERSION);
+                o.str(version);
+            }
+            Self::Probe(id) => {
+                o.u8(PROBE);
+                o.u32(*id);
+            }
+            Self::Echo(id) => {
+                o.u8(ECHO);
+                o.u32(*id);
+            }
+            Self::LockFailed => o.u8(LOCK_FAILED),
             Self::ClipBegin { id, kind, len } => {
                 o.u8(CLIP_BEGIN);
                 o.u32(*id);
@@ -382,6 +445,7 @@ impl Message {
                 o.u32(*id);
                 o.0.extend_from_slice(&data[..data.len().min(CLIP_CHUNK)]);
             }
+            Self::Lock => o.u8(LOCK),
             Self::Unknown(tag) => o.u8(*tag),
         }
         o.0
@@ -470,6 +534,10 @@ impl Message {
             }
             // Extra fields may be added at the end in later builds.
             FEATURES => return Ok(Self::Features(i.u32()?)),
+            VERSION => Self::Version(i.str()?),
+            PROBE => Self::Probe(i.u32()?),
+            ECHO => Self::Echo(i.u32()?),
+            LOCK_FAILED => Self::LockFailed,
             CLIP_BEGIN => Self::ClipBegin {
                 id: i.u32()?,
                 kind: i.u8()?,
@@ -483,9 +551,43 @@ impl Message {
                 }
                 Self::ClipData { id, data }
             }
+            LOCK => Self::Lock,
             tag => return Ok(Self::Unknown(tag)),
         };
         i.end()?;
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_controls_are_framed_and_extensible() {
+        for message in [
+            Message::Version("0.4.0".into()),
+            Message::Features(
+                FEATURE_CLIPBOARD | FEATURE_IMAGES | FEATURE_PREFERENCES | FEATURE_DIAGNOSTICS,
+            ),
+            Message::Probe(u32::MAX),
+            Message::Echo(42),
+            Message::Lock,
+            Message::LockFailed,
+        ] {
+            let mut wire = message.encode();
+            assert_eq!(Message::decode(&wire).unwrap(), message);
+            assert!(Message::decode(&wire[..wire.len() - 1]).is_err());
+            wire.push(255);
+            if matches!(message, Message::Features(_)) {
+                assert_eq!(Message::decode(&wire).unwrap(), message);
+            } else {
+                assert!(Message::decode(&wire).is_err());
+            }
+        }
+        assert_eq!(
+            Message::decode(&[255, 1, 2]).unwrap(),
+            Message::Unknown(255)
+        );
     }
 }

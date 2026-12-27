@@ -10,10 +10,13 @@ use crate::core::proto::{Display, Inputs};
 use std::sync::Arc;
 
 pub mod autostart;
+pub mod firewall;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod shortcut;
 #[cfg(windows)]
 mod windows;
 
@@ -27,15 +30,27 @@ use windows as os;
 /// Local input observed while capturing (or a global hotkey at any time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Captured {
-    Move { dx: i32, dy: i32 },
-    Button { button: u8, down: bool },
+    Move {
+        dx: i32,
+        dy: i32,
+    },
+    Button {
+        button: u8,
+        down: bool,
+    },
     /// 120 units per wheel notch, positive = up / right.
-    Wheel { dx: i32, dy: i32 },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
     /// PC set-1 scan code, bit 8 = E0 prefix.
-    Key { scan: u16, down: bool },
+    Key {
+        scan: u16,
+        down: bool,
+    },
     /// Esc while capturing: return to this machine.
     Escape,
-    /// F8: start or stop sharing.
+    /// The configured function key starts or stops sharing.
     Hotkey,
     /// Capture was broken by the OS (focus loss, grab lost).
     Lost,
@@ -52,6 +67,10 @@ pub trait Platform {
     fn scale_hint(&mut self) -> f64;
     /// Current pointer position, if the OS exposes it.
     fn cursor(&mut self) -> Option<(i32, i32)>;
+    /// Whether this desktop can currently track pointer position at its edges.
+    fn supports_edges(&self) -> bool {
+        true
+    }
     fn buttons_down(&mut self) -> bool;
 
     /// Start forwarding the selected local devices to the sink, hiding and
@@ -59,8 +78,9 @@ pub trait Platform {
     fn capture(&mut self, inputs: Inputs) -> Result<(), CaptureError>;
     /// Stop forwarding; show the pointer again at `warp` if given.
     fn release(&mut self, warp: Option<(i32, i32)>);
-    /// Enable or disable the global F8 hotkey.
-    fn set_hotkey(&mut self, enabled: bool);
+    /// Register F1 through F12, or disable the shortcut with `None`.
+    /// False if the requested shortcut is invalid or unavailable.
+    fn set_hotkey(&mut self, key: Option<u8>) -> bool;
 
     /// Receiver: place the pointer without generating a click.
     fn warp(&mut self, at: (i32, i32));
@@ -75,6 +95,23 @@ pub trait Platform {
 
     /// True when this process may inject and capture input.
     fn permitted(&mut self) -> bool;
+
+    /// Local updater probe. Never request access, capture input or contact a peer.
+    fn startup_ready(&mut self) -> bool {
+        true
+    }
+
+    /// Someone is using this computer through Switchboard: reset the idle
+    /// timers so it doesn't dim, sleep or lock, and wake the display.
+    fn user_active(&mut self) {}
+    /// Whether the screen is locked, if the OS says.
+    fn locked(&mut self) -> Option<bool> {
+        None
+    }
+    /// True if a lock request was issued. Check `locked` for the result.
+    fn lock_screen(&mut self) -> bool {
+        false
+    }
 }
 
 pub fn create(sink: Sink) -> Box<dyn Platform> {
@@ -89,6 +126,17 @@ pub fn open_display_settings() -> bool {
 /// Open the OS page where input-control permission is granted.
 pub fn open_permission_settings() -> bool {
     os::open_permission_settings()
+}
+
+/// Fixed project URL. No request is sent until the user opens the guide.
+pub fn open_update_guide() -> bool {
+    const GUIDE: &str = "https://github.com/Jordreed002/oss-software-kvm#updating-switchboard";
+    #[cfg(windows)]
+    return os::shell_open(GUIDE);
+    #[cfg(target_os = "macos")]
+    return os::open_url(GUIDE);
+    #[cfg(target_os = "linux")]
+    return os::spawn_detached("xdg-open", &[GUIDE]);
 }
 
 /// Explains what `Platform::permitted` needs on this OS.

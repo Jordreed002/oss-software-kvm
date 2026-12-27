@@ -1,0 +1,184 @@
+name: Release artifacts
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      channel: ${{ steps.release.outputs.channel }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: release
+        run: python3 packaging/release.py info >> "$GITHUB_OUTPUT"
+      - name: Require a configured Windows signer before scheduling its runner
+        env:
+          THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+        run: |
+          [[ "$THUMBPRINT" =~ ^[a-fA-F0-9]{40}$ ]] || {
+            echo "Set the WINDOWS_SIGNING_THUMBPRINT repository variable." >&2
+            exit 1
+          }
+
+  checks:
+    needs: metadata
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [metadata, checks]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            artifact: unsigned-windows
+            file: switchboard.exe
+          - os: macos-15
+            artifact: unsigned-macos
+            file: Switchboard
+          - os: ubuntu-24.04
+            artifact: package-linux
+            file: switchboard_${{ needs.metadata.outputs.version }}_amd64.deb
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Build Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo +stable build --release --locked --bin switchboard --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory target/payload
+          Copy-Item target/x86_64-pc-windows-msvc/release/switchboard.exe target/payload/
+      - name: Build for Apple silicon and Intel
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: |
+          rustup target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
+          cargo +stable build --release --locked --bin switchboard \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          mkdir -p target/payload
+          lipo -create target/{aarch64,x86_64}-apple-darwin/release/switchboard -output target/payload/Switchboard
+      - name: Build and inspect the Debian package
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          sh linux/build.sh
+          sh packaging/linux.sh "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/payload/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: [metadata, build]
+    environment: switchboard-windows
+    runs-on: [self-hosted, Windows, X64, switchboard-signing]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows
+          path: target/unsigned
+      - name: Sign the app and build the signed per-user installer
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_THUMBPRINT: ${{ vars.WINDOWS_SIGNING_THUMBPRINT }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: ./packaging/windows.ps1 -Version $env:VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-windows
+          path: target/packages/Switchboard-${{ needs.metadata.outputs.version }}-windows-x64.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    needs: [metadata, build]
+    environment: switchboard-macos
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-macos
+          path: target/unsigned
+      - name: Sign, notarize and staple the installer
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_SIGNING_P12_BASE64: ${{ secrets.APPLE_SIGNING_P12_BASE64 }}
+          APPLE_SIGNING_P12_PASSWORD: ${{ secrets.APPLE_SIGNING_P12_PASSWORD }}
+        run: bash packaging/macos.sh "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-macos
+          path: target/packages/Switchboard-${{ needs.metadata.outputs.version }}-macos-universal.pkg
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    needs: [metadata, build, windows, macos]
+    environment: switchboard-manifest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: target/packages
+      - name: Bind all three packages and the release notes to the checked-out commit
+        run: python3 packaging/release.py manifest target/packages
+      - name: Sign and verify the manifest
+        env:
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+          RELEASE_ED25519_PUBLIC_KEY: ${{ vars.RELEASE_ED25519_PUBLIC_KEY }}
+        run: |
+          set +x
+          : "${RELEASE_ED25519_PRIVATE_KEY:?Missing release signing key}"
+          : "${RELEASE_ED25519_PUBLIC_KEY:?Missing pinned public key}"
+          key=$RELEASE_ED25519_PRIVATE_KEY
+          unset RELEASE_ED25519_PRIVATE_KEY
+          printf '%s\n' "$RELEASE_ED25519_PUBLIC_KEY" > "$RUNNER_TEMP/release.pub"
+          printf '%s\n' "$key" | openssl pkeyutl -sign -rawin \
+            -inkey /dev/stdin -passin pass: -in target/packages/manifest.json -out target/packages/manifest.json.sig
+          unset key
+          python3 packaging/release.py verify target/packages "$RUNNER_TEMP/release.pub"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Switchboard-${{ needs.metadata.outputs.version }}-${{ needs.metadata.outputs.channel }}
+          path: target/packages/
+          if-no-files-found: error
