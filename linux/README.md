@@ -1,5 +1,20 @@
 # Switchboard on Linux
 
+## Debian package
+
+Before installing the local `.deb` with your package manager, follow the
+verification steps in the repository's `docs/distribution.md` and quit
+Switchboard. The package adds a launcher and `/usr/bin/switchboard`. Remove
+any old per-user copy from your search path so the launcher starts the right
+version.
+
+Input access is a separate decision. The package puts a copy of this guide in
+`/usr/share/doc/switchboard/` and an example rule in its `examples/` directory.
+For the commands under **One-time setup**, use
+`/usr/share/doc/switchboard/examples/60-switchboard.rules` in place of
+`linux/60-switchboard.rules`. Installing or removing the package does not
+change your groups, device rules or kernel modules.
+
 ## Build
 
 ```sh
@@ -7,10 +22,10 @@ sh linux/build.sh
 ```
 
 The binary, a `.desktop` launcher and the udev rule are staged in
-`target/linux/release/stage/`. Building needs only Rust and a C toolchain
-(`build-essential`); no -dev packages. The binary links just libc. The UI
-loads `libxkbcommon`, `libwayland-client`/`libX11` and OpenGL (`libEGL`/`libGL`)
-at runtime, and every desktop install already has them.
+`target/linux/release/stage/`. Building needs Rust and a C toolchain
+(`build-essential`). The binary links libc and the GCC runtime. The UI loads
+`libxkbcommon`, `libwayland-client`/`libX11` and OpenGL (`libEGL`/`libGL`)
+at runtime. The Debian package declares these dependencies.
 
 Optional install for the current user:
 
@@ -44,19 +59,26 @@ users you trust.
 | | X11 | Wayland (GNOME, KDE, …) |
 |---|---|---|
 | Sharing (capture, Esc to return) | yes | yes |
-| F8 hotkey | yes | yes |
+| Sharing shortcut (F8 by default) | yes | yes |
 | Receiving keys, buttons, wheel | yes | yes |
 | Receiving pointer position | yes (XWarpPointer) | yes, via an absolute virtual pointer (**untested**) |
 | Display layout | RandR monitors | one display (first connected output's preferred mode) |
-| Edge crossing (move the pointer off the screen to switch) | yes | **no** — use F8 or *Share input* |
+| Edge crossing (move the pointer off the screen to switch) | yes | **no** — use the shortcut or *Share input* |
 
 * **Capture** uses evdev and grabs (`EVIOCGRAB`) the shared devices while
-  sharing, so local applications stop seeing them. A device whose keys are
+  sharing, so local applications stop seeing them. Every handoff needs a
+  readable keyboard with Esc. Mouse sharing also needs a mouse or touchpad.
+  Losing the last keyboard ends capture even in mouse-only mode.
+  A device whose keys are
   held when sharing starts is grabbed once they are released, so no key gets
   stuck locally. Devices plugged in while sharing join the capture; unplugging
   a shared device returns control.
-* **F8** is seen from every keyboard but, when not sharing, is not swallowed —
-  the focused application receives it too.
+* **Settings → Shortcuts** lets you choose F1–F12 or disable the shortcut.
+  Outside a handoff the focused application can also receive that key.
+  Esc remains the emergency return key.
+* **Shared clipboard** uses X11 or XWayland and cannot detect private markers.
+  Unmarked copies may contain passwords. Choose Off for sensitive work.
+  Linked locking and screen-lock detection are unavailable on Linux.
 * In *mouse only* mode keyboards are not grabbed; Esc still returns control
   (and also reaches the focused application).
 * **Touchpads** are forwarded with basic support: one-finger motion, physical
@@ -71,6 +93,6 @@ users you trust.
 * **XWayland** (`DISPLAY` set inside a Wayland session): RandR layout is used,
   but QueryPointer only tracks the pointer while it is over X11 windows, so
   edge crossing is unreliable; pointer placement uses the absolute device.
-* **Tray icon**: published over D-Bus as a StatusNotifierItem (KDE, XFCE,
-  Cinnamon and most panels show it). Stock GNOME needs the AppIndicator
-  extension; without a tray host the app runs with the window only.
+* **Tray icon** uses D-Bus StatusNotifierItem. Stock GNOME needs the
+  AppIndicator extension to display it. **Minimise on close** keeps the
+  window accessible through the window switcher even without a tray host.

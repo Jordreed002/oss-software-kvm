@@ -1,12 +1,11 @@
 # Keeps Switchboard up to date on Windows.
 #   .\update.ps1             check once: pull, build, install and launch
-#   .\update.ps1 -Now        same, but also retry a failed build and replace an app in use
+#   .\update.ps1 -Now        same, but also retry a failed build and request quit even when in use
 #   .\update.ps1 -Install    check every five minutes in the background
 #   .\update.ps1 -Uninstall  stop checking
 param([switch]$Install, [switch]$Uninstall, [switch]$Now)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
-Set-Location -LiteralPath $repo
 $task = 'Switchboard Update'
 $root = Join-Path $env:LOCALAPPDATA 'Switchboard'
 $state = Join-Path $root 'update'
@@ -20,107 +19,151 @@ $buildLog = Join-Path $state 'build.log'
 # Commits that only touch other files need no new build.
 $inputs = 'src', 'assets', 'Cargo.toml', 'Cargo.lock', 'build.ps1', 'macos/Info.plist', 'macos/build.sh'
 
-if ($Uninstall) {
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false
-    Write-Output 'Automatic updates are off. The installed app stays.'
-    return
-}
-if ($Install) {
-    # conhost --headless keeps a console window from flashing up.
-    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $repo -Argument (
-        '--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-    Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-    Write-Output "Checking for updates every five minutes. Log: $log"
-    return
-}
+if ($MyInvocation.InvocationName -ne '.') {
+    Set-Location -LiteralPath $repo
+    if ($Uninstall) {
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+        Write-Output 'Automatic updates are off. The installed app stays.'
+        return
+    }
+    if ($Install) {
+        # conhost --headless keeps a console window from flashing up.
+        $action = New-ScheduledTaskAction -Execute 'conhost.exe' -WorkingDirectory $repo -Argument (
+            '--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+            -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+        Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+        Write-Output "Checking for updates every five minutes. Log: $log"
+        return
+    }
 
-New-Item -ItemType Directory -Force -Path $state, (Split-Path $app) | Out-Null
+    New-Item -ItemType Directory -Force -Path $state, (Split-Path $app), $requests | Out-Null
+}
 
 function Write-Log([string]$text) {
     Write-Output $text
     # Skip repeats, so an idle updater does not grow the log.
     $lines = @(Get-Content -LiteralPath $log -Tail 200 -ErrorAction SilentlyContinue)
     if ($lines.Count -and $lines[-1].EndsWith("  $text")) { return }
-    $lines + "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $text" | Set-Content -LiteralPath $log -Encoding UTF8
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $text"
+    Write-State status $line
+    $lines + $line | Set-Content -LiteralPath $log -Encoding UTF8
 }
 function Read-State([string]$name) {
     $path = Join-Path $state $name
-    if (Test-Path -LiteralPath $path) { (Get-Content -LiteralPath $path -Raw).Trim() } else { '' }
+    if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllText($path).Trim() } else { '' }
 }
 function Write-State([string]$name, [string]$value) {
-    Set-Content -LiteralPath (Join-Path $state $name) -Value $value -Encoding ASCII
+    $path = Join-Path $state $name
+    [IO.File]::WriteAllText("$path.new", $value)
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace("$path.new", $path, "$path.bak"); [IO.File]::Delete("$path.bak") }
+    else { [IO.File]::Move("$path.new", $path) }
 }
 function Remove-State([string]$name) {
-    Remove-Item -LiteralPath (Join-Path $state $name) -Force -ErrorAction SilentlyContinue
+    [IO.File]::Delete((Join-Path $state $name))
 }
 # Git output, with $LASTEXITCODE as the result. Its stderr must not stop the script.
 function Invoke-Git {
     $ErrorActionPreference = 'Continue'
     & git @args 2>$null
 }
-function Clear-Build {
-    $target = Join-Path $repo 'target'
-    $item = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-    if (!$item -or $item.LinkType) { return }
-    # A build that is still running keeps its own file; the next wipe gets it.
-    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
+function Test-CleanMain {
+    $branch = Invoke-Git branch --show-current
+    if ($LASTEXITCODE -or $branch -ne 'main') { return $false }
+    $dirty = Invoke-Git status --porcelain
+    !$LASTEXITCODE -and !$dirty
 }
-function Test-SameApp([string]$from, [string]$to) {
-    if (!$from) { return $false }
-    Invoke-Git diff --quiet $from $to '--' @inputs
-    $LASTEXITCODE -eq 0
+function Test-Current([string]$commit) {
+    if ($commit -notmatch '^[a-f0-9]{40}$' -or !(Test-CleanMain)) { return $false }
+    foreach ($ref in 'HEAD','origin/main','FETCH_HEAD') {
+        $rev = Invoke-Git rev-parse --verify $ref
+        if ($LASTEXITCODE -or $rev -ne $commit) { return $false }
+    }
+    $true
+}
+
+# Record the signed output before copying it. A partial copy, stale manifest
+# or modified executable must never authorize a restart.
+function Test-Staged([string]$commit) {
+    if ((Read-State staged) -ne $commit -or ![IO.File]::Exists($staged)) { return $false }
+    $digest = Read-State staged.sha256
+    $digest -match '^[a-f0-9]{64}$' -and $digest -eq (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
 }
 
 function Update-Source {
-    if ((Invoke-Git branch --show-current) -ne 'main') { Write-Log 'Waiting: the project is not on main.'; return }
-    if (Invoke-Git status --porcelain) { Write-Log 'Waiting: the project has uncommitted changes.'; return }
+    if (!(Test-CleanMain)) { Write-Log 'Waiting for a clean checkout on main.'; return }
     Invoke-Git fetch --quiet origin main
-    if ($LASTEXITCODE) { Write-Log 'Waiting: GitHub could not be reached.'; return }
+    if ($LASTEXITCODE -or !(Test-CleanMain)) { Write-Log 'Waiting for a successful fetch on clean main.'; return }
     Invoke-Git merge --ff-only --quiet origin/main | Out-Null
+    if ($LASTEXITCODE) { Write-Log 'Waiting for main to fast-forward.'; return }
     $head = Invoke-Git rev-parse HEAD
-    if ($head -ne (Invoke-Git rev-parse origin/main)) { Write-Log 'Waiting: local commits are not on GitHub.'; return }
-
-    $ready = Read-State 'staged'
-    if (!$ready) { $ready = Read-State 'installed' }
-    if ((Test-Path -LiteralPath $app) -or (Test-Path -LiteralPath $staged)) {
-        if (Test-SameApp $ready $head) { return }
-    }
-    if (!$Now -and (Read-State 'failed') -eq $head) { return }
-    if (Get-Process cargo, rustc -ErrorAction SilentlyContinue) { Write-Log 'Waiting: another Rust build is running.'; return }
-
+    if ($LASTEXITCODE -or !(Test-Current $head)) { Write-Log 'Waiting for local and fetched main to match.'; return }
     $short = $head.Substring(0, 7)
-    Write-Log "Building $short."
-    # Keep the old build until an installed copy exists to fall back on.
-    if (Test-Path -LiteralPath $app) { Clear-Build }
-    (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
-    & cmd.exe /d /c "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$repo\build.ps1`" > `"$buildLog`" 2>&1"
-    $built = Join-Path $repo 'target\release\signed\switchboard.exe'
-    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $built)) {
-        Write-State 'failed' $head
-        Write-Log "Build $short failed; the current app stays. See $buildLog"
+    if (!$Now -and (Read-State failed) -eq $head) {
+        if ([IO.File]::Exists($app)) { Write-Log "Skipping failed $short. Use -Now to retry." }
+        else { Write-Log "Recovery required. $short failed and no previous app exists." }
         return
     }
-    Remove-State 'staged'
-    Copy-Item -LiteralPath $built -Destination $staged -Force
-    Write-State 'staged' $head
-    Clear-Build
-    Write-Log "Built $short and cleared the build files."
+    if (![IO.File]::Exists($app)) { Remove-State installed }
+    if ((Read-State staged) -eq $head) {
+        if (Test-Staged $head) { Install-Build $head; return }
+        Remove-State staged
+        Remove-State staged.sha256
+        Write-Log "Discarded incomplete staging information for $short."
+    }
+    $installed = Read-State installed
+    if ($installed -match '^[a-f0-9]{40}$' -and [IO.File]::Exists($app)) {
+        Invoke-Git diff --quiet $installed $head '--' @inputs
+        if (!$LASTEXITCODE) { return }
+    }
+
+    # Compile a fixed snapshot. No developer target directory is touched.
+    Write-Log "Building $short."
+    $dir = Join-Path $state "build-$([guid]::NewGuid())"
+    Invoke-Git clone --quiet --local --no-hardlinks --no-checkout -- $repo $dir
+    if ($LASTEXITCODE) { throw "Could not prepare build $short." }
+    try {
+        Invoke-Git -C $dir checkout --quiet --detach $head
+        if ($LASTEXITCODE) { throw "Could not check out $short." }
+        $builder = Join-Path $dir 'build.ps1'
+        $built = Join-Path $dir 'target\release\signed\switchboard.exe'
+        $result = Start-Process powershell.exe -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $buildLog -RedirectStandardError "$buildLog.errors" -ArgumentList (
+            '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $builder)
+        if ($result.ExitCode -or ![IO.File]::Exists($built)) {
+            Write-State failed $head
+            Write-Log "Build $short failed. See build.log and build.log.errors."
+            return
+        }
+        $digest = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
+        Remove-State staged
+        Copy-Item -LiteralPath $built -Destination $staged -Force
+        Write-State staged.sha256 $digest
+        Write-State staged $head
+    } finally {
+        $item = Get-Item -LiteralPath $dir -Force
+        if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Parent.FullName -eq (Resolve-Path -LiteralPath $state).Path -and $item.Name -match '^build-[a-f0-9-]{36}$') {
+            Get-ChildItem -LiteralPath (Join-Path $dir '.git\objects') -File -Recurse -Force | ForEach-Object { $_.IsReadOnly = $false }
+            # Directory.Delete does not recurse into reparse points.
+            [IO.Directory]::Delete($item.FullName, $true)
+        }
+    }
+    Install-Build $head
 }
 
 # Only the installed app is ever asked to quit, never a copy from elsewhere.
 function Get-Switchboard([switch]$Elsewhere) {
-    $session = (Get-Process -Id $PID).SessionId
-    Get-Process switchboard -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq $session -and ($_.Path -eq $app) -ne [bool]$Elsewhere }
+    [Diagnostics.Process]::GetProcessesByName('switchboard') |
+        Where-Object { ($_.Path -eq $app -and $_.SessionId -eq (Get-Process -Id $PID).SessionId) -ne [bool]$Elsewhere }
 }
 # True if the app took the request, which it shows by deleting the file.
 function Send-Request([string]$verb, $process) {
     $file = Join-Path $requests "$verb.$($process.Id)"
+    [IO.File]::Delete("$file.withdrawn")
     New-Item -ItemType File -Force -Path $file | Out-Null
-    for ($i = 0; $i -lt 40 -and !$process.HasExited; $i++) {
+    # A health check now waits for the UI, saved settings and displays.
+    $polls = if ($verb -eq 'check') { 120 } else { 40 }
+    for ($i = 0; $i -lt $polls -and !$process.HasExited; $i++) {
         if (!(Test-Path -LiteralPath $file)) { return $true }
         Start-Sleep -Milliseconds 250
     }
@@ -129,140 +172,243 @@ function Send-Request([string]$verb, $process) {
     Remove-Item -LiteralPath "$file.withdrawn" -Force
     $false
 }
-# Explorer starts the app, so it outlives this script and its scheduled task.
-function Start-App {
-    Start-Process -FilePath explorer.exe -ArgumentList "`"$app`""
-    for ($i = 0; $i -lt 60; $i++) {
-        Start-Sleep -Milliseconds 250
-        $p = Get-Switchboard | Select-Object -First 1
-        if ($p) { return $p }
-    }
+function Test-Empty {
+    ![Diagnostics.Process]::GetProcessesByName('switchboard').Length
 }
-# False if the app is in use. The app decides, so input cannot be shared meanwhile.
 function Stop-App {
-    foreach ($p in @(Get-Switchboard)) {
+    $running = @(Get-Switchboard)
+    if ($running.Count -gt 1 -or (Get-Switchboard -Elsewhere)) { return $false }
+    if ($running.Count) {
         $verb = if ($Now) { 'quitnow' } else { 'quit' }
-        if (!(Send-Request $verb $p) -and !$p.HasExited) {
-            # In use, stuck, or a version that does not know requests.
-            $connected = Get-NetTCPConnection -State Established -OwningProcess $p.Id -ErrorAction SilentlyContinue
-            if ($connected -and !$Now) { return $false }
-            $null = $p.CloseMainWindow()
-        }
-        if (!$p.WaitForExit(10000)) { Stop-Process -InputObject $p -Force; $null = $p.WaitForExit(5000) }
+        $p = $running[0]
+        if (!(Send-Request $verb $p) -or !$p.WaitForExit(10000)) { return $false }
     }
-    $true
-}
-# True if the new app still runs and answers after half a minute.
-function Test-App {
-    $p = Get-Switchboard | Select-Object -First 1
-    if (!$p) { $p = Start-App }
-    if (!$p) { return $false }
-    Start-Sleep -Seconds 3
-    $alive = Join-Path $requests "alive.$($p.Id)"
-    if (!$p.HasExited) { New-Item -ItemType File -Force -Path $alive | Out-Null } else { return $false }
-    if ($p.WaitForExit(27000)) {
-        # The app removes the file when the user quits it.
-        if (!(Test-Path -LiteralPath $alive)) { return $true }
-        Remove-Item -LiteralPath $alive -Force
-        return $false
-    }
-    Remove-Item -LiteralPath $alive -Force -ErrorAction SilentlyContinue
-    $p.Refresh()
-    $p.Responding -and (Send-Request 'check' $p)
-}
-# Keeps the new app if it works. Otherwise goes back to the previous one.
-function Confirm-Build([string]$commit) {
-    $short = $commit.Substring(0, 7)
-    if (Test-App) {
-        Write-State 'installed' $commit
-        Remove-State 'installing'
-        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
-        Clear-Build
-        Write-Log "Installed and launched $short."
-        return
-    }
-    Write-State 'failed' $commit
-    foreach ($p in @(Get-Switchboard)) { Stop-Process -InputObject $p -Force; $null = $p.WaitForExit(5000) }
-    if (!(Test-Path -LiteralPath $old)) {
-        Remove-State 'installing'
-        Write-Log "Update $short did not work, and there is no previous app."
-        return
-    }
-    Move-Item -LiteralPath $old -Destination $app -Force
-    $started = Start-App
-    Remove-State 'installing'
-    if ($started) { Write-Log "Update $short did not work; went back to the previous app." }
-    else { Write-Log "Update $short did not work; the previous app is back but did not start." }
-}
-# Finishes or undoes an install that was cut short. `installing` holds its commit
-# from before the app is asked to quit until the new one is confirmed.
-function Restore-App {
-    if (!(Test-Path -LiteralPath $staged)) { Remove-State 'staged' }
-    $restored = !(Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $old)
-    if ($restored) {
-        Move-Item -LiteralPath $old -Destination $app
-        Write-Log 'Put the previous app back after an interrupted update.'
-    }
-    $commit = Read-State 'installing'
-    if (!$commit) { return }
-    if (!(Test-Path -LiteralPath $app)) { Remove-State 'installing'; return }
-    if (!(Test-Path -LiteralPath $staged)) {
-        # Without a previous copy, a failed commit has already been undone.
-        $undone = $restored -or ((Read-State 'failed') -eq $commit -and !(Test-Path -LiteralPath $old))
-        if (!$undone) { Confirm-Build $commit; return }
-        Write-State 'failed' $commit
-    }
-    if (!(Get-Switchboard)) { $null = Start-App }
-    Remove-State 'installing'
+    Test-Empty
 }
 
-function Install-Build {
-    $commit = Read-State 'staged'
-    if (!$commit -or !(Test-Path -LiteralPath $staged)) { return }
-    $short = $commit.Substring(0, 7)
-    $other = Get-Switchboard -Elsewhere | Select-Object -First 1
-    if ($other) { Write-Log "Update $short is ready. It installs once you quit the copy running from $($other.Path)."; return }
-    # From here on, `failed` means that this install was given up.
-    Remove-State 'failed'
-    Write-State 'installing' $commit
-    if (!(Stop-App)) {
-        Remove-State 'installing'
-        Write-Log "Update $short is ready. It installs when Switchboard is not in use."
-        return
+# Explorer starts the app, so it outlives this script and its scheduled task.
+function Start-App {
+    if (!(Test-Empty)) { return 'defer' }
+    try { Start-Process -FilePath explorer.exe -ArgumentList "`"$app`"" }
+    catch { return }
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 250
+        $running = @(Get-Switchboard)
+        if ($running.Count -gt 1 -or (Get-Switchboard -Elsewhere)) { return 'defer' }
+        if ($running.Count) { return $running[0] }
     }
-    for ($try = 1; ; $try++) {
-        try {
-            # The previous copy is only replaced while there is an app to take its place.
-            if (Test-Path -LiteralPath $app) { Move-Item -LiteralPath $app -Destination $old -Force }
-            Move-Item -LiteralPath $staged -Destination $app
-            break
-        } catch {
-            $problem = $_.Exception.Message
-            if (!(Test-Path -LiteralPath $app) -and (Test-Path -LiteralPath $old)) { Move-Item -LiteralPath $old -Destination $app }
-            # A virus scanner can hold a file for a moment.
-            if ($try -lt 5) { Start-Sleep -Seconds 1; continue }
-            Write-State 'failed' $commit
-            Remove-State 'staged'
-            if (Test-Path -LiteralPath $app) { $null = Start-App }
-            Remove-State 'installing'
-            Write-Log "Update $short could not be installed; the current app stays. $problem"
+}
+# True for a healthy app or deliberate exit, false for confirmed failure,
+# no result for an ambiguous observation. Keep alive armed during the IPC too.
+function Test-App {
+    $running = @(Get-Switchboard)
+    if ($running.Count -gt 1 -or (Get-Switchboard -Elsewhere)) { return }
+    $p = $running[0]
+    if (!$p) { $p = Start-App }
+    if ($p -is [string] -and $p -eq 'defer') { return }
+    if (!$p) { return $false }
+    $alive = Join-Path $requests "alive.$($p.Id)"
+    New-Item -ItemType File -Force -Path $alive | Out-Null
+    try {
+        if ($p.WaitForExit(30000)) { return !(Test-Path -LiteralPath $alive) }
+        $running = @(Get-Switchboard)
+        if ($running.Count -ne 1 -or $running[0].Id -ne $p.Id -or (Get-Switchboard -Elsewhere)) { return }
+        $answered = Send-Request 'check' $p
+        if ($p.HasExited) { return !(Test-Path -LiteralPath $alive) }
+        $running = @(Get-Switchboard)
+        if ($running.Count -ne 1 -or $running[0].Id -ne $p.Id -or (Get-Switchboard -Elsewhere)) { return }
+        $answered
+    } finally {
+        [IO.File]::Delete($alive)
+    }
+}
+
+function Get-LoginTarget([string]$value) {
+    $prefix = (Join-Path $repo 'target') + '\'
+    if ($value -match '^"([^"]+\\switchboard\.exe)" --minimized$' -and
+        [IO.Path]::GetFullPath($Matches[1]).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        '"{0}" --minimized' -f $app
+    }
+}
+function Repair-Login {
+    if (![IO.File]::Exists($app)) { return }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if (!$key) { return }
+    try {
+        $value = $key.GetValue('Switchboard')
+        $replacement = Get-LoginTarget $value
+        if ($replacement -and $key.GetValue('Switchboard') -eq $value) {
+            $key.SetValue('Switchboard', $replacement)
+        }
+    } finally { $key.Close() }
+}
+
+# 'rollback' is durable before the failed copy moves. Once previous.exe is
+# gone, the original app is back in place and only its health check remains.
+function Resume-Rollback([string]$commit) {
+    $short = $commit.Substring(0,7)
+    $mode = Read-State rollback
+    if (![IO.File]::Exists($app) -and ![IO.File]::Exists($old)) { $mode = 'first' }
+    Write-State failed $commit
+    if ([IO.File]::Exists($old) -or $mode -eq 'first') {
+        if (!(Stop-App)) { Write-Log "Recovery required for $short. Quit Switchboard to finish rollback."; return }
+        if ([IO.File]::Exists($app)) {
+            [IO.File]::Delete("$app.rejected")
+            [IO.File]::Move($app, "$app.rejected")
+        }
+        if ($mode -eq 'first') {
+            Remove-State installed
+            Remove-State installing
+            Remove-State rollback
+            Write-Log "Recovery required. $short failed and no previous app exists."
             return
         }
+        [IO.File]::Move($old, $app)
     }
-    Remove-State 'staged'
+    if (![IO.File]::Exists($app) -or !(Test-App)) {
+        Write-Log "Recovery required after $short. Check the previous app before retrying."
+        return
+    }
+    Remove-State installing
+    Remove-State rollback
+    Write-Log "Rolled back $short. The previous app passed its health check."
+}
+function Confirm-Build([string]$commit) {
+    $short = $commit.Substring(0,7)
+    $health = Test-App
+    if ($null -eq $health) {
+        Write-Log "Verification of $short deferred. Waiting for a single installed copy."
+        return
+    }
+    if ($health) {
+        Write-State installed $commit
+        if ((Read-State failed) -eq $commit) { Remove-State failed }
+        Remove-State installing
+        Write-Log "Installed $short and verified startup."
+        Repair-Login
+        return
+    }
+    $mode = if ([IO.File]::Exists($old)) { 'restore' } else { 'first' }
+    Write-State rollback $mode
+    Resume-Rollback $commit
+}
+
+function Restore-App {
+    $commit = Read-State installing
+    if (!$commit) {
+        Remove-State preparing
+        Remove-State rollback
+        if (![IO.File]::Exists($app) -and [IO.File]::Exists($old)) {
+            if (!(Test-Empty)) { throw 'Recovery required. Quit all copies of Switchboard.' }
+            [IO.File]::Move($old, $app)
+            Remove-State installed
+            Write-Log 'Restored a previous app after finding an empty install directory.'
+        }
+        return
+    }
+    if (Read-State rollback) { Resume-Rollback $commit; return }
+    if ((Read-State preparing) -eq $commit -or [IO.File]::Exists($staged)) {
+        # The candidate never reached the install path. Undo a partial swap.
+        if (![IO.File]::Exists($app) -and [IO.File]::Exists($old)) {
+            if (!(Test-Empty)) { throw 'Recovery required. Quit all copies of Switchboard.' }
+            [IO.File]::Move($old, $app)
+        }
+        if ([IO.File]::Exists($app)) {
+            $health = Test-App
+            if ($null -eq $health) { Write-Log 'Restored app verification deferred. Quit other copies of Switchboard.'; return }
+            if (!$health) { Write-Log 'Recovery required. Restored app did not respond.'; return }
+        }
+        if (![IO.File]::Exists($staged)) {
+            Remove-State staged
+            Remove-State staged.sha256
+        }
+        Remove-State installing
+        Remove-State preparing
+        Write-Log "Interrupted before installing $($commit.Substring(0,7)). Source will be checked again."
+        return
+    }
+    Remove-State staged
+    Remove-State staged.sha256
+    if ([IO.File]::Exists($app) -and (Read-State installed) -eq $commit) {
+        Remove-State installing
+        Write-Log "Finished recording verified install $($commit.Substring(0,7))."
+        return
+    }
+    if (![IO.File]::Exists($app) -or (Read-State failed) -eq $commit) {
+        # Also handles the old updater's interrupted rollback.
+        $mode = if (![IO.File]::Exists($app) -and ![IO.File]::Exists($old)) { 'first' } else { 'restore' }
+        Write-State rollback $mode
+        Resume-Rollback $commit
+        return
+    }
     Confirm-Build $commit
 }
 
-$mutex = New-Object Threading.Mutex($false, 'Local\SwitchboardUpdate')
-try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
-if (!$owned) { Write-Output 'An update is already running.'; return }
+function Install-Build([string]$commit) {
+    if (!(Test-Staged $commit)) { return }
+    $short = $commit.Substring(0,7)
+    if (!(Test-Current $commit)) { Write-Log "Staged $short is waiting for clean, matching main."; return }
+    if ((Get-Switchboard -Elsewhere) -or @(Get-Switchboard).Count -gt 1) {
+        Write-Log "Staged $short is waiting for other Switchboard copies to quit."
+        return
+    }
+    # Until the backup move finishes, a vanished stage must not be mistaken
+    # for a successful replacement and recorded against the old executable.
+    Write-State preparing $commit
+    Write-State installing $commit
+    if (!(Stop-App)) {
+        Remove-State installing
+        Remove-State preparing
+        Write-Log "Staged $short is waiting for Switchboard to acknowledge quit and exit."
+        return
+    }
+    try {
+        if (!(Test-Current $commit) -or !(Test-Staged $commit) -or !(Test-Empty)) { throw 'Checkout, stage or running app changed.' }
+        if ((Read-State failed) -eq $commit) { Remove-State failed }
+        if ([IO.File]::Exists($app)) {
+            [IO.File]::Delete($old)
+            [IO.File]::Move($app, $old)
+        }
+        Remove-State preparing
+        if (!(Test-Empty)) { throw 'Another copy started.' }
+        [IO.File]::Move($staged, $app)
+    } catch {
+        # The original must be restored even when the log cannot be written.
+        try { Write-Log "Interrupted while installing $short. $($_.Exception.Message)" }
+        finally { Restore-App }
+        return
+    }
+    Remove-State staged
+    Remove-State staged.sha256
+    Confirm-Build $commit
+}
+
+# One updater per user, even across simultaneous desktop sessions. Closing
+# the handle (including on process termination) releases the exclusive lock.
+function Enter-UpdateLock {
+    $path = Join-Path $state 'update.lock'
+    try {
+        [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        if (($_.Exception.HResult -band 0xffff) -ne 32) { throw }
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+$lock = Enter-UpdateLock
+if (!$lock) { Write-Output 'An update is already running.'; return }
 try {
+    if (Test-Path -LiteralPath (Join-Path $state 'installing')) {
+        if ((Read-State installing) -notmatch '^[a-f0-9]{40}$') { throw 'Recovery required. Invalid installation record.' }
+        Restore-App
+        return
+    }
     Restore-App
+    Repair-Login
     Update-Source
-    Install-Build
 } catch {
     Write-Log "Update stopped: $($_.Exception.Message)"
     exit 1
 } finally {
-    $mutex.ReleaseMutex()
+    $lock.Dispose()
 }

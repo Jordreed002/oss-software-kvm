@@ -1,11 +1,11 @@
 //! macOS: one active `CGEventTap` on its own run-loop thread sees all local
 //! input. While sharing it swallows the shared devices' events and forwards
-//! them; otherwise it only handles the F8 hotkey. The local pointer is frozen
+//! them; otherwise it only handles the share shortcut. The local pointer is frozen
 //! with `CGAssociateMouseAndMouseCursorPosition` and hidden while the mouse is
 //! shared. Injection posts tagged Quartz events at the HID tap so this machine
 //! never forwards its own input.
 
-use super::{CaptureError, Captured, Platform, Sink};
+use super::{shortcut::Shortcut, CaptureError, Captured, Platform, Sink};
 use crate::core::{
     keymap,
     proto::{Display, Inputs, REMOTE_TAG},
@@ -29,7 +29,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const PERMISSION_HINT: &str = "Switchboard needs Accessibility access to share and receive input. \
+pub const PERMISSION_HINT: &str =
+    "Switchboard needs Accessibility access to share and receive input. \
 Allow Switchboard in System Settings → Privacy & Security → Accessibility, then return here.";
 
 // ------------------------------------------------------------------ FFI
@@ -55,7 +56,12 @@ extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, key: u16, down: bool) -> CGEventRef;
-    fn CGEventCreateMouseEvent(source: CGEventSourceRef, kind: u32, at: CGPoint, button: u32) -> CGEventRef;
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        kind: u32,
+        at: CGPoint,
+        button: u32,
+    ) -> CGEventRef;
     fn CGEventCreateScrollWheelEvent2(
         source: CGEventSourceRef,
         units: u32,
@@ -89,7 +95,11 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: CFTypeRef);
-    fn CFMachPortCreateRunLoopSource(alloc: *const c_void, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
+    fn CFMachPortCreateRunLoopSource(
+        alloc: *const c_void,
+        port: CFMachPortRef,
+        order: isize,
+    ) -> CFRunLoopSourceRef;
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -170,12 +180,24 @@ const EVENT_MASK: u64 = {
 
 const KEY_ESCAPE: u16 = 53;
 const KEY_CAPS_LOCK: u16 = 57;
-const KEY_F8: u16 = 100;
+const KEY_COMMAND: u16 = 55;
+const KEY_CONTROL: u16 = 59;
+const KEY_Q: u16 = 12;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 // ------------------------------------------------------------------ keyboard
 
 // Key tables live in `core::keymap`, shared with the other platforms.
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    /// Counts as local user activity: wakes the display, resets idle timers.
+    fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut u32) -> i32;
+}
+
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
+}
 
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
@@ -262,11 +284,16 @@ fn allow_background_cursor_hiding() {
         let set: SetProperty = std::mem::transmute::<*mut c_void, SetProperty>(set);
         let id = conn();
         let key = CFString::from_static_string("SetsCursorInBackground");
-        set(id, id, key.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
+        set(
+            id,
+            id,
+            key.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        );
     }
 }
 
-fn open_url(url: &str) -> bool {
+pub(super) fn open_url(url: &str) -> bool {
     Command::new("/usr/bin/open")
         .arg(url)
         .status()
@@ -286,8 +313,16 @@ pub fn machine_name() -> String {
     // SAFETY: the buffer is writable for its full length.
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut c_char, buf.len()) } == 0;
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { String::new() };
-    let name = name.strip_suffix(".local").unwrap_or(&name).trim().to_string();
+    let name = if ok {
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    } else {
+        String::new()
+    };
+    let name = name
+        .strip_suffix(".local")
+        .unwrap_or(&name)
+        .trim()
+        .to_string();
     if name.is_empty() {
         "Mac".into()
     } else {
@@ -314,7 +349,7 @@ struct Shared {
     sink: Sink,
     /// 0 while idle, else `Inputs as u8 + 1`.
     inputs: AtomicU8,
-    hotkey: AtomicBool,
+    hotkey: Shortcut,
     lost: AtomicBool,
     quit: AtomicBool,
     /// The installed tap (CFMachPortRef), null until permission allowed it.
@@ -336,14 +371,11 @@ impl Shared {
     /// Handles one tapped event; true when it must be swallowed.
     unsafe fn handle(&self, kind: u32, event: CGEventRef) -> bool {
         let mode = self.inputs.load(Ordering::Acquire);
-        let hotkey = self.hotkey.load(Ordering::Relaxed);
         if matches!(kind, KEY_DOWN | KEY_UP | FLAGS_CHANGED) {
             let key = CGEventGetIntegerValueField(event, FIELD_KEYCODE) as u16;
-            let fresh_down = kind == KEY_DOWN && CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) == 0;
-            if hotkey && key == KEY_F8 && kind != FLAGS_CHANGED {
-                if fresh_down {
-                    (self.sink)(Captured::Hotkey);
-                }
+            let fresh_down =
+                kind == KEY_DOWN && CGEventGetIntegerValueField(event, FIELD_AUTOREPEAT) == 0;
+            if kind != FLAGS_CHANGED && self.hotkey.handle(key, fresh_down, &self.sink) {
                 return true;
             }
             if mode == 0 {
@@ -462,7 +494,12 @@ impl Shared {
     }
 }
 
-unsafe extern "C" fn tap_callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, info: *mut c_void) -> CGEventRef {
+unsafe extern "C" fn tap_callback(
+    _proxy: *mut c_void,
+    kind: u32,
+    event: CGEventRef,
+    info: *mut c_void,
+) -> CGEventRef {
     let shared = &*(info as *const Shared);
     if kind == DISABLED_BY_TIMEOUT || kind == DISABLED_BY_USER {
         let tap = shared.tap.load(Ordering::Acquire);
@@ -493,7 +530,16 @@ fn tap_thread(shared: Arc<Shared>) {
         }
         if trusted() {
             // SAFETY: `info` stays valid while this thread holds `shared`.
-            let port = unsafe { CGEventTapCreate(TAP_HID, HEAD_INSERT, TAP_DEFAULT, EVENT_MASK, tap_callback, info) };
+            let port = unsafe {
+                CGEventTapCreate(
+                    TAP_HID,
+                    HEAD_INSERT,
+                    TAP_DEFAULT,
+                    EVENT_MASK,
+                    tap_callback,
+                    info,
+                )
+            };
             if !port.is_null() {
                 break port;
             }
@@ -542,6 +588,8 @@ pub struct Mac {
     wheel: (i32, i32),
     frozen: bool,
     hidden: bool,
+    /// Reused by every user-activity declaration; 0 until the first.
+    activity: u32,
 }
 
 pub fn create(sink: Sink) -> Box<dyn Platform> {
@@ -553,7 +601,7 @@ pub fn create(sink: Sink) -> Box<dyn Platform> {
     let shared = Arc::new(Shared {
         sink,
         inputs: AtomicU8::new(0),
-        hotkey: AtomicBool::new(false),
+        hotkey: Shortcut::default(),
         lost: AtomicBool::new(false),
         quit: AtomicBool::new(false),
         tap: AtomicPtr::new(null_mut()),
@@ -580,6 +628,7 @@ pub fn create(sink: Sink) -> Box<dyn Platform> {
         wheel: (0, 0),
         frozen: false,
         hidden: false,
+        activity: 0,
     })
 }
 
@@ -708,16 +757,17 @@ impl Platform for Mac {
     }
 
     fn capture(&mut self, inputs: Inputs) -> Result<(), CaptureError> {
+        if !trusted() {
+            return Err(PERMISSION_HINT);
+        }
         if self.shared.tap.load(Ordering::Acquire).is_null() {
-            return Err(if trusted() {
-                "Input capture is still starting. Try again in a moment."
-            } else {
-                "Allow Switchboard in System Settings → Privacy & Security → Accessibility."
-            });
+            return Err("Input capture isn’t ready. Try again shortly. If it persists, restart Switchboard.");
         }
         *self.shared.state() = TapState::default();
         self.shared.lost.store(false, Ordering::Release);
-        self.shared.inputs.store(inputs as u8 + 1, Ordering::Release);
+        self.shared
+            .inputs
+            .store(inputs as u8 + 1, Ordering::Release);
         if inputs.mouse() {
             if CGDisplay::associate_mouse_and_mouse_cursor_position(false).is_err() {
                 self.shared.inputs.store(0, Ordering::Release);
@@ -745,8 +795,10 @@ impl Platform for Mac {
         *self.shared.state() = TapState::default();
     }
 
-    fn set_hotkey(&mut self, enabled: bool) {
-        self.shared.hotkey.store(enabled, Ordering::Relaxed);
+    fn set_hotkey(&mut self, key: Option<u8>) -> bool {
+        // The tap starts asynchronously, including after Accessibility is
+        // granted. Store the binding now so its first event sees the key.
+        self.shared.hotkey.set(key, key_of, |_| trusted())
     }
 
     fn warp(&mut self, at: (i32, i32)) {
@@ -837,7 +889,9 @@ impl Platform for Mac {
     }
 
     fn release_injected(&mut self) {
-        let held: Vec<u16> = (0..128u16).filter(|&k| self.held & (1u128 << k) != 0).collect();
+        let held: Vec<u16> = (0..128u16)
+            .filter(|&k| self.held & (1u128 << k) != 0)
+            .collect();
         for &key in held.iter().filter(|&&k| modifier(k).is_none()) {
             self.post_key(key, false);
         }
@@ -855,6 +909,53 @@ impl Platform for Mac {
 
     fn permitted(&mut self) -> bool {
         trusted()
+    }
+
+    fn startup_ready(&mut self) -> bool {
+        // A new installation can legitimately be waiting for Accessibility.
+        // Once granted, the event tap must actually have started.
+        !trusted() || !self.shared.tap.load(Ordering::Acquire).is_null()
+    }
+
+    fn user_active(&mut self) {
+        let name = CFString::from_static_string("Switchboard");
+        // SAFETY: a valid CFString; `activity` is ours to update.
+        unsafe {
+            IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef(), 0, &mut self.activity);
+        }
+    }
+
+    fn locked(&mut self) -> Option<bool> {
+        // SAFETY: a Copy-rule dictionary, owned by the wrapper once non-null.
+        let session: CFDictionary<CFString, core_foundation::base::CFType> = unsafe {
+            let raw = CGSessionCopyCurrentDictionary();
+            if raw.is_null() {
+                return None;
+            }
+            CFDictionary::wrap_under_create_rule(raw)
+        };
+        let key = CFString::from_static_string("CGSSessionScreenIsLocked");
+        Some(
+            session
+                .find(&key)
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .is_some_and(bool::from),
+        )
+    }
+
+    fn lock_screen(&mut self) -> bool {
+        if !trusted() {
+            return false;
+        }
+        // Control-Command-Q, the system's Lock Screen shortcut.
+        // Never post Q after a failed modifier, and always attempt every release.
+        let mut issued = self.post_key(KEY_CONTROL, true)
+            && self.post_key(KEY_COMMAND, true)
+            && self.post_key(KEY_Q, true);
+        for key in [KEY_Q, KEY_COMMAND, KEY_CONTROL] {
+            issued &= self.post_key(key, false);
+        }
+        issued
     }
 }
 

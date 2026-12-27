@@ -5,5 +5,6 @@ mod platform;
 mod ui;
 
 fn main() -> eframe::Result {
+    core::requests::begin_launch();
     ui::run()
 }

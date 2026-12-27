@@ -1,167 +1,195 @@
 # Switchboard
 
-Share a mouse and keyboard between Windows, macOS and Linux computers on a
-private LAN. Every computer runs the same app. Either computer can send input
-over the same connection, and either can edit the display arrangement.
-Install the same version on both. Older builds cannot connect to this version;
-pair again after updating.
+Use one keyboard and mouse across **two computers** on a private LAN. Windows,
+macOS and Linux run the same app. Either computer can take control, and both
+show the same display map. The screen image stays on each computer.
 
-## Choose what to share
+## Connect for the first time
 
-Choose the input under **Send** on the computer whose hardware you want to use.
+1. Open Switchboard on both computers. Use a network you trust. On the first
+   computer select **Make visible**. Its name is announced on the selected
+   network for up to two minutes.
+2. On the second computer, select **Connect** beside the first computer under
+   **Nearby computers**. If nothing appears, use **Manual setup** and enter the
+   private IPv4 address shown on the first screen.
+3. Compare all six digits on the two screens in person. Nearby names are
+   unverified. If the codes differ, cancel pairing. Choose a clipboard setting
+   on each computer, then select **Codes match** on both.
+4. Drag the other computer on the map to match your desk. Move through an orange
+   edge to switch. **Press Esc on the sending keyboard to return.**
 
-| Selection | How to use it |
+Each computer remembers one pairing. **Disconnect** ends the connection and
+stops automatic retries on that computer. It keeps the pairing for later.
+To replace a paired computer, disconnect, then choose **Forget paired
+computer…** and confirm. If a pairing has been lost on one side, clear the
+old pairing on the other computer before comparing a fresh code.
+
+### Permissions and platforms
+
+- **Windows** uses a small capture window while sending. Use local controls
+  for administrator prompts, sign-in screens and applications that block
+  injected input.
+- **macOS** needs **System Settings → Privacy & Security → Accessibility**
+  for input control. Allow local network access if prompted. Recheck the
+  selected app after switching installation locations or signing identities.
+- **Linux** requires access to `/dev/input` and `/dev/uinput`. Review the
+  [setup guide and access implications](linux/README.md) before enabling it.
+  On native Wayland use **Share input** or the shortcut. Edge crossing is
+  unavailable there and unreliable under XWayland.
+
+## Control the other computer
+
+Choose the devices under **Send to the other computer** or **Settings → Input**.
+
+| Selection | What moves |
 | --- | --- |
-| Keyboard + mouse | Move the pointer through an orange edge. Typing follows the pointer. |
-| Keyboard only | Select **Share input** or press F8. The other computer's own mouse still controls its desktop. |
-| Mouse only | Cross an orange edge with the mouse or trackpad. Type on the destination computer's own keyboard. |
+| Keyboard + mouse | Typing follows the pointer when you cross an edge. |
+| Keyboard only | Use **Share input** or the shortcut. Each mouse stays local. |
+| Mouse only | The pointer crosses an edge. Each keyboard stays local. |
 
-Press **Esc** on the sending computer to return. Either computer can start
-the next handoff. Only one direction can be active at a time; if both
-computers start at the same moment, both cancel and you try again.
+**F8** shares or returns control. Change it to F1–F12 or disable it under
+**Settings → Shortcuts**. **Esc** remains the return key. Windows reports
+registration conflicts. macOS and Linux can check input availability but may
+not detect a competing application shortcut. On Linux, a shortcut can also
+reach the focused app. Between Mac and PC, Cmd and Ctrl swap for common
+shortcuts. Some system shortcuts stay local.
 
-**Pointer speed** scales the motion a computer sends. It defaults to 1.5× on a
-Mac (trackpad gestures are short) and 1× elsewhere, and remembers the last
-setting. A Windows PC also applies its own pointer speed and **Enhance pointer
-precision** setting to the motion it sends, so its mouse feels the same on the
-other computer.
+One handoff can be active at a time. Simultaneous crossings cancel each
+other. Try again from one side. A lost session releases local capture and
+the keys and buttons Switchboard was injecting.
 
-## Shared clipboard
+### Arrange and test displays
 
-Copy text or an image on one computer, move to the other and paste. The
-clipboard travels when control moves: when you cross to the other computer, or
-come back from it, the computer you were using sends what you copied, if it
-changed. Large copies take a moment (about a second for 6 MB on a typical
-LAN) and never hold up the mouse or keyboard.
+Each computer's monitors move as a group. Drag the other group to a free
+edge and scroll over it to resize it on the map. **Undo last move** reverses
+the most recent local edit. **Reset layout** restores a side-by-side layout.
+Changes are shared and saved for the pair. Use **Arrange displays** to change
+monitor positions within one computer's operating system.
 
-Text is sent up to 8 MB and images up to about 66 megapixels. Anything a
-password manager marks as private (the `ExcludeClipboardContentFromMonitorProcessing`
-format on Windows, `org.nspasteboard.ConcealedType` on macOS) is never sent.
-Turn sharing off under **Settings → Clipboard** on either computer; each
-computer only sends and accepts while its own setting is on. On Linux the
-clipboard works through X11 (XWayland on Wayland).
+- **Identify displays** shows temporary numbers on this computer's monitors.
+  On Wayland or when overlays are unavailable, use the map and resolutions.
+- **Test edge** previews where the pointer would land. Hover a marked edge,
+  then use **End test** or Esc. The preview does not send input.
+- **Settings → Input** offers **At the edge**, **Pause at edge** (a quarter
+  second) or **Push twice** (within half a second). **Stay on this computer**
+  pauses outgoing edge crossings until you untick it or restart. Manual
+  sharing still works.
+- **Pointer speed** adjusts outgoing motion. The default is 1.5× on macOS
+  and 1× elsewhere. Double-click the slider for 1×. Windows also applies its
+  pointer speed and Enhance pointer precision settings.
 
-## Arrange the displays
+### Sharing and locking
 
-Both computers show the same map: this computer's displays as its OS arranges
-them, and the other computer's displays as one group. Drag the other computer
-to any free edge of any of your displays. Scroll over it to change its size
-relative to yours. Every place where a display of one computer touches a
-display of the other becomes an orange edge that works in both directions.
-When a single contact covers part of a free edge, the whole free edge hands
-over.
+New pairings start with the clipboard **Off**. Choose **Text only** or
+**Text & images** on both computers to share copies. The more restrictive
+choice applies. Change it under **Settings → Sharing**. Existing pairings keep
+their previous setting. Turning sharing off or disconnecting cancels pending
+transfers. A copy already delivered to the operating system stays there.
 
-Changes made on either computer apply to both and are saved per user for that
-pair of computers. **Arrange displays** opens the OS display settings to
-rearrange a computer's own monitors; Switchboard follows the new layout.
+The clipboard travels when control changes hands. Text takes priority over
+images. Limits are 8 MiB of text, 66,355,200 image pixels and 32 MiB of
+encoded PNG data. A skipped copy is reported in the window. Windows and
+macOS skip recognised private clipboard markers. **Unmarked copies can
+include passwords.** Linux uses X11 or XWayland and has no equivalent marker
+check. Leave sharing off for sensitive work.
 
-## Connect
+During a handoff Switchboard asks Windows and macOS to keep the displays
+awake. A detected lock stops sharing even when linked locking is off.
+**Lock both computers together** requires support, input permission and
+agreement on both computers. A failed request or lost connection can leave
+the other computer unlocked. Check it directly. Linked locking is unavailable
+on Linux. [Unlock locally and handle protected prompts locally](docs/lock-screen.md).
 
-1. On either computer, under **Wait for the other computer**, choose its local
-   Wi-Fi or Ethernet address and select **Wait for connection**. Its address is
-   then shown large, with a **Copy** button.
-2. On the other computer, under **Connect to the other computer**, wait for the
-   address to appear or type it, and select **Connect**.
-3. On first use compare the six digits shown on both screens. Select **Match**
-   on both only if they agree. A computer remembers one peer.
-4. **Disconnect** ends the session. **Forget paired computer** clears the saved
-   pairing.
+### Run in the background
 
-The address list offers only Wi-Fi and Ethernet. Addresses from VPNs, WSL,
-Docker and virtual machines are hidden, because the other computer usually
-cannot reach them; turn on **Show VPN and virtual networks** in the list or in
-Settings to see them.
+Under **Settings → General**, choose the appearance and optionally start
+minimised at login. Closing the window quits by default. With a working tray
+icon, you can enable **Close to the system tray** on Windows or **Close to
+the menu bar** on macOS. On Linux, **Minimise on close** keeps the window
+available in the window switcher even if the panel hides the icon.
+Sharing then stays active after closing. The icon shows the peer,
+control direction, paused crossings and latest local updater message. Use
+**Open Switchboard** to return or **Quit Switchboard** to exit.
 
-The tray (menu bar on macOS) icon shows the state: two separate screens when
-not connected, joined screens when connected, an arrow towards the computer
-being controlled while input is shared, and **!** when something needs
-attention. Its menu shows the current state and has Open Switchboard, Share
-input, Disconnect and Quit Switchboard. Closing the window quits the app.
+## Recover a connection
 
-**Settings** (above the map) has **Start Switchboard when I log in**, which
-starts the installed copy minimised so it reconnects on its own, the
-appearance (match the system, light or dark), the network option and the
-keyboard shortcuts.
+A connection that was active at exit resumes on the next launch. After a
+network failure, retries wait 2, 5, 10, 30 and then 60 seconds. Incompatible
+versions wait a minute. **Retry now** skips a wait. **Change network** stops
+retries and opens manual setup. **Disconnect** cancels automatic reconnection.
 
-Switchboard reconnects by itself after a lost connection, or when it is opened
-again after closing while connected. **Disconnect**, **Cancel** or **Stop waiting** stops that on
-the computer where you choose it.
+Switchboard follows the selected adapter when its address changes. A waiting
+paired computer advertises availability without its name during automatic
+reconnect. Nearby addresses are hints. The stored pairing must authenticate
+before a replacement address is remembered. When multiple networks are
+possible, use **Manual setup** to select the right one. **Show VPN and virtual
+networks** reveals adapters hidden from the default list.
 
-Discovery uses UDP port 42682 while a computer listens. If broadcasts are
-blocked, type the other computer's private IPv4 address. Both computers need
-to reach each other over TCP port 42681. Use Switchboard only on trusted
-networks. Pairing credentials, settings and layouts are stored in the
-per-user Switchboard folder (`%APPDATA%\Switchboard`,
-`~/Library/Application Support/Switchboard`, or `~/.config/Switchboard`).
-Input events are never saved.
+- **Connection health** or **Settings → Updates & diagnostics** shows build
+  versions when available, the last interruption, connection time,
+  round-trip latency, sharing state and local update history. A peer that
+  cannot complete pairing may have an unknown version. **Copy diagnostics**
+  omits names, IP addresses, pairing codes, logs and clipboard contents.
+- If settings cannot be saved, keep the app open while correcting access.
+  Failed writes are retried. If the existing file cannot be loaded, fix it
+  and restart. Switchboard leaves the unreadable file alone.
+- Per-user settings, layouts and the pairing credential are in
+  `%APPDATA%\Switchboard`, `~/Library/Application Support/Switchboard` or
+  `$XDG_CONFIG_HOME/Switchboard` (usually `~/.config/Switchboard`). Keep
+  this folder private. Input events are not saved.
 
-## Permissions
+### Firewall and discovery
 
-- **Windows**: while sending, Switchboard shows a small window that holds the
-  focus and the pointer. Windows may block input into elevated windows; run
-  Switchboard elevated only if you need to control elevated apps.
-- **macOS**: allow Switchboard in **System Settings → Privacy & Security →
-  Accessibility** (needed to capture and inject input), and allow local
-  network access if asked. The signed build keeps the same identity, so the
-  permission survives updates.
-- **Linux**: Switchboard reads `/dev/input` and writes `/dev/uinput`. See
-  [linux/README.md](linux/README.md) for the one-time udev rule and `input`
-  group setup, and for X11 versus Wayland behaviour.
+The listening computer needs inbound **TCP 42681**. **UDP 42682** is used
+for local discovery. If only discovery is blocked, connect by IP. Review
+incoming connections under **Settings → Connection**.
 
-System shortcuts may stay local. Between a Mac and a PC, Cmd and Ctrl are
-swapped so shortcuts follow the keyboard you type on.
+On Windows, **Allow Switchboard…** previews the running executable, network
+address, profile and ports. After approval it rechecks policy and adds only
+missing inbound rules on the selected adapter's **Private** profile for the
+local subnet. It preserves custom rules and blocks. If a block, restricted
+policy, unknown state or Public profile prevents repair, review the matching
+rules in Windows Firewall or connect from that computer. Keep unrelated rules
+intact. On macOS, review incoming connections for the current app bundle in
+Firewall settings.
 
-## Automatic updates
+## Updating Switchboard
 
-From a clone of this repository with signing set up (see Build), turn updates
-on once per computer:
+Use matching builds for all features. The previous SWB5 build can still
+pair and share input with 0.4.0. Clipboard transfer and linked locking wait
+until both machines support the new preferences. Keep the existing pairing
+when updating. A different protocol requires updating both computers.
 
-- **Windows**: `powershell -ExecutionPolicy Bypass -File update.ps1 -Install`
-- **macOS**: `bash macos/update.sh --install`
+**Packaged installations** use the [verification, installation and rollback
+guide](docs/distribution.md). The packaging workflow prepares files for
+review. It does not publish them or enable automatic updates.
 
-On a Windows PC that listens, Windows Firewall also has to allow the installed
-app; permission for a copy in another folder does not count. Choose **Allow** if
-Windows asks. If the other computer still cannot connect, run this once in
-PowerShell as administrator, from the same Windows account:
+**Source installations** on Windows and macOS can opt into checks every five
+minutes. Use a trusted clone with the signing setup below. The updater runs
+code from `main`. For the first upgrade from an older updater, finish sharing,
+quit both copies and update the checkout before running the new scripts.
 
-```powershell
-Get-NetFirewallApplicationFilter | Where-Object Program -like '*\switchboard.exe' |
-    Get-NetFirewallRule | Where-Object Action -eq Block | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName Switchboard -Direction Inbound -Action Allow -RemoteAddress LocalSubnet `
-    -Program "$env:LOCALAPPDATA\Switchboard\app\switchboard.exe"
-```
+| Action from the repository root | Windows PowerShell | macOS |
+| --- | --- | --- |
+| Check once | `.\update.ps1` | `bash macos/update.sh` |
+| Enable periodic checks | `.\update.ps1 -Install` | `bash macos/update.sh --install` |
+| Disable checks | `.\update.ps1 -Uninstall` | `bash macos/update.sh --uninstall` |
 
-Every five minutes the updater checks `main` on GitHub. When there is new app
-code it pulls, wipes `target/`, makes a signed build, installs and launches it,
-then wipes `target/` again. The installed app is
+A clean, freshly fetched `main` is required even for a staged build. The
+updater builds in a temporary clone. The installed copy lives at
 `%LOCALAPPDATA%\Switchboard\app\switchboard.exe` or
-`~/Applications/Switchboard.app`.
-
-- An update is built straight away and installs when no input is being shared:
-  the updater asks Switchboard to quit, and it only agrees between handoffs.
-  The two computers then reconnect by themselves.
-- It waits while the clone has uncommitted changes or unpushed commits, or is
-  not on `main`. A build that is already finished came from `main` and still
-  installs.
-- If a build fails, or the new app does not still run and respond after 30
-  seconds, the previous app stays. That commit is not tried again by itself.
-- An install that is cut short, for example by a restart, is finished or undone
-  at the next check.
-- Only the installed app is replaced. While a copy from another folder runs, the
-  update waits until you quit it.
-
-Run the script without options to check at once, with `-Now` / `--now` to
-retry a failed build or replace an app in use, and with `-Uninstall` /
-`--uninstall` to stop. The log is `update/update.log` in
-`%LOCALAPPDATA%\Switchboard` or `~/Library/Application Support/Switchboard`.
-
-Updates run whatever is on `main`, so keep push access to people you trust.
+`~/Applications/Switchboard.app`. Automatic updates wait for the engine to
+agree to quit between handoffs, verify exit, then check startup and keep the
+previous copy. An unresponsive app or another copy defers the swap.
+**Explicit** `-Now` or `--now` can interrupt a handoff and retry a failed
+build. See [recovery instructions and log locations](docs/updater.md) if
+installation is interrupted. Linux updates are manual.
 
 ## Build
 
 The release scripts stage builds in `target/release/signed/` (Windows, macOS) or
-`target/linux/` (Linux). To install one by hand, quit Switchboard and copy it out
-of `target/`, which the updater wipes.
+`target/linux/release/stage/` (Linux). Quit Switchboard and copy the build to
+its intended location before setting up login or firewall rules.
 
 - **Windows** (Rust + MSVC): `.\build.ps1`. Store the code signing certificate
   thumbprint from `Cert:\CurrentUser\My` in `%LOCALAPPDATA%\Switchboard\signing.sha1`
@@ -172,8 +200,8 @@ of `target/`, which the updater wipes.
   `security find-identity -v -p codesigning` in
   `~/Library/Application Support/Switchboard/signing.sha1`. The first signed
   build records its designated requirement beside it in `signing.requirement`.
-  Later builds stop if that requirement changes, which keeps the Accessibility
-  approval valid across updates.
+  Later builds stop if that requirement changes. Check Accessibility again
+  after replacing the signing identity.
 - **Linux** (Rust, plus the X11/Wayland development packages listed in
   `linux/README.md`): `bash linux/build.sh`.
 
@@ -190,3 +218,5 @@ Neither signing script switches signers automatically.
 - `src/ui/` — the egui window and tray icon, the same on every OS.
 - `assets/tray/` — tray icon artwork (SVG masters and PNG exports).
 - `legacy/` — the previous Win32 widget and Swift app, kept for reference.
+- [Implementation roadmap and release checks](docs/roadmap.md) — current scope,
+  automated coverage and remaining native-device validation.

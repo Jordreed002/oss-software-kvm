@@ -184,7 +184,12 @@ fn exposed(displays: &[Display], i: usize, side: Side) -> Vec<(i32, i32)> {
 }
 
 /// Clip a span to the exposed run of a side it overlaps most.
-fn clip_exposed(displays: &[Display], i: usize, side: Side, span: (i32, i32)) -> Option<(i32, i32)> {
+fn clip_exposed(
+    displays: &[Display],
+    i: usize,
+    side: Side,
+    span: (i32, i32),
+) -> Option<(i32, i32)> {
     exposed(displays, i, side)
         .into_iter()
         .map(|(a, z)| (a.max(span.0), z.min(span.1)))
@@ -305,7 +310,13 @@ pub fn seams(doc: &Doc, local: &Machine, remote: &Machine) -> Vec<Seam> {
                 side: c.side,
                 local_range: widen(&local.displays, c.local, c.side, c.local_span, local_alone),
                 remote: c.remote,
-                remote_range: widen(&remote.displays, c.remote, rside, c.remote_span, remote_alone),
+                remote_range: widen(
+                    &remote.displays,
+                    c.remote,
+                    rside,
+                    c.remote_span,
+                    remote_alone,
+                ),
             }
         })
         .collect()
@@ -353,7 +364,11 @@ pub fn default_placement(machine: &Machine) -> Placement {
 
 /// World rectangles of a machine under a placement.
 pub fn world(machine: &Machine, p: &Placement) -> Vec<WorldRect> {
-    machine.displays.iter().map(|d| WorldRect::of(d, p)).collect()
+    machine
+        .displays
+        .iter()
+        .map(|d| WorldRect::of(d, p))
+        .collect()
 }
 
 /// Snap `mover` so that it touches `fixed` as close as possible to the
@@ -432,9 +447,7 @@ pub fn snap(
 pub fn initial_doc(local: &Machine, remote: &Machine, author: u64) -> Doc {
     let lp = default_placement(local);
     let scale = remote.scale_hint;
-    let right = world(local, &lp)
-        .iter()
-        .fold(f64::MIN, |m, r| m.max(r.x1));
+    let right = world(local, &lp).iter().fold(f64::MIN, |m, r| m.max(r.x1));
     let mid = world(local, &lp)
         .iter()
         .find(|_| true)

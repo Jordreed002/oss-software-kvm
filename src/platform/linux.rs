@@ -1,15 +1,15 @@
 //! Linux: evdev reader threads watch every keyboard, mouse and touchpad
-//! (non-grabbed, so the F8 hotkey works at any time) and `EVIOCGRAB` the
+//! (non-grabbed, so the share shortcut works at any time) and `EVIOCGRAB` the
 //! shared devices while sharing. Injection goes through two uinput devices:
 //! a keyboard and an absolute pointer whose range spans the desktop, so the
 //! engine's cursor position is authoritative on Wayland as well as X11.
 //! Displays and the cursor come from X11 (RandR, QueryPointer) when an X
 //! server is reachable; Wayland-only sessions fall back to one display and no
-//! cursor (edge crossing off, F8 / Share input still work).
+//! cursor (edge crossing off, shortcut and Share input still work).
 //!
 //! Setup (udev rule for /dev/uinput, `input` group): see linux/README.md.
 
-use super::{CaptureError, Captured, Platform, Sink};
+use super::{shortcut, CaptureError, Captured, Platform, Sink};
 use crate::core::proto::{Display, Inputs};
 use evdev::{
     raw_stream::RawDevice, uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType,
@@ -57,7 +57,6 @@ const EV_ABS: u16 = 3;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 const KEY_ESC: u16 = 1;
-const KEY_F8: u16 = 66;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
@@ -107,7 +106,7 @@ pub fn machine_name() -> String {
 }
 
 /// Starts a program without waiting for it (reaped on a helper thread).
-fn spawn_detached(program: &str, args: &[&str]) -> bool {
+pub(super) fn spawn_detached(program: &str, args: &[&str]) -> bool {
     match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -195,6 +194,27 @@ impl Kind {
     }
 }
 
+// Even pointer-only capture needs an ungrabbed keyboard reader for Esc.
+// classify() only marks keyboards that advertise KEY_ESC.
+fn capture_devices(
+    inputs: Inputs,
+    devices: impl Iterator<Item = Kind>,
+) -> Result<(), CaptureError> {
+    let mut keyboard = false;
+    let mut pointer = false;
+    for kind in devices {
+        keyboard |= kind.keyboard;
+        pointer |= kind.pointer();
+    }
+    if !keyboard {
+        return Err("Connect a readable keyboard with Esc so you can return control.");
+    }
+    if inputs.mouse() && !pointer {
+        return Err("No mouse or touchpad was found.");
+    }
+    Ok(())
+}
+
 struct Ctl {
     /// Second handle on the reader's open file description (grab is per description).
     file: File,
@@ -204,6 +224,8 @@ struct Ctl {
 
 struct Dev {
     kind: Kind,
+    /// Native F1 through F12 codes advertised by this keyboard.
+    hotkeys: Vec<u16>,
     ino: u64,
     ctl: Mutex<Ctl>,
     /// A grab is wanted but waits for every key/button on the device to be released.
@@ -216,7 +238,7 @@ struct Shared {
     sink: Sink,
     /// 0 = not capturing, otherwise `Inputs as u8 + 1`.
     mode: AtomicU8,
-    hotkey: AtomicBool,
+    hotkey: shortcut::Shortcut,
     lost: AtomicBool,
     devices: Mutex<HashMap<PathBuf, Arc<Dev>>>,
     /// Event nodes skipped as irrelevant, keyed by inode to notice replacements.
@@ -236,6 +258,14 @@ impl Shared {
     fn lose(&self) {
         if self.inputs().is_some() && !self.lost.swap(true, Relaxed) {
             (self.sink)(Captured::Lost);
+        }
+    }
+
+    fn check_readers(&self, devices: impl Iterator<Item = Kind>) {
+        if let Some(inputs) = self.inputs() {
+            if capture_devices(inputs, devices).is_err() {
+                self.lose();
+            }
         }
     }
 }
@@ -351,15 +381,28 @@ fn rescan(shared: &Arc<Shared>) {
         if !entry.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         let ino = meta.ino();
-        if let Some(dev) = shared.devices.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        if let Some(dev) = shared
+            .devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+        {
             if dev.ino == ino {
                 readable = true;
                 continue;
             }
         }
-        if shared.ignored.lock().unwrap_or_else(|e| e.into_inner()).get(&path) == Some(&ino) {
+        if shared
+            .ignored
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            == Some(&ino)
+        {
             readable = true;
             continue;
         }
@@ -370,11 +413,22 @@ fn rescan(shared: &Arc<Shared>) {
         let opened = file.try_clone().and_then(|f| RawDevice::from_fd(f.into()));
         let Ok(raw) = opened else { continue };
         let Some(kind) = classify(&raw) else {
-            shared.ignored.lock().unwrap_or_else(|e| e.into_inner()).insert(path, ino);
+            shared
+                .ignored
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path, ino);
             continue;
         };
+        let keys = raw.supported_keys().filter(|_| kind.keyboard);
+        let hotkeys = (1..=12)
+            .filter_map(shortcut::scan)
+            .filter_map(code_of)
+            .filter(|&code| keys.is_some_and(|k| k.contains(KeyCode(code))))
+            .collect();
         let dev = Arc::new(Dev {
             kind,
+            hotkeys,
             ino,
             ctl: Mutex::new(Ctl {
                 file,
@@ -384,7 +438,9 @@ fn rescan(shared: &Arc<Shared>) {
             pending: AtomicBool::new(false),
             buttons: AtomicU8::new(0),
         });
-        shared.devices.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone(), dev.clone());
+        // Publish the device only once a reader has actually started.
+        let mut devices = shared.devices.lock().unwrap_or_else(|e| e.into_inner());
+        devices.insert(path.clone(), dev.clone());
         // A device plugged in while sharing joins the capture.
         if let Some(inputs) = shared.inputs() {
             if kind.wanted(inputs) {
@@ -395,13 +451,16 @@ fn rescan(shared: &Arc<Shared>) {
             }
         }
         let s = shared.clone();
+        let reader_path = path.clone();
         let spawned = thread::Builder::new()
             .name("evdev".into())
             .stack_size(128 * 1024)
-            .spawn(move || reader(s, path, dev, raw));
+            .spawn(move || reader(s, reader_path, dev, raw));
         if spawned.is_err() {
-            continue;
+            // A device without a reader cannot provide a global shortcut.
+            devices.remove(&path);
         }
+        shared.check_readers(devices.values().map(|dev| dev.kind));
     }
     shared.readable.store(readable, Relaxed);
 }
@@ -442,6 +501,7 @@ fn reader(shared: Arc<Shared>, path: PathBuf, dev: Arc<Dev>, mut raw: RawDevice)
         let mut devices = shared.devices.lock().unwrap_or_else(|e| e.into_inner());
         if devices.get(&path).is_some_and(|d| Arc::ptr_eq(d, &dev)) {
             devices.remove(&path);
+            shared.check_readers(devices.values().map(|dev| dev.kind));
         }
     }
     dev.buttons.store(0, Relaxed);
@@ -462,6 +522,9 @@ fn handle(shared: &Shared, dev: &Dev, st: &mut ReadState, ev: InputEvent) {
     let send = |c: Captured| (shared.sink)(c);
     match ev.event_type().0 {
         EV_KEY => {
+            if kind.keyboard && shared.hotkey.handle(code, value == 1, &shared.sink) {
+                return;
+            }
             if let Some(b) = button_index(code) {
                 let bit = 1u8 << b;
                 if value != 0 {
@@ -483,11 +546,6 @@ fn handle(shared: &Shared, dev: &Dev, st: &mut ReadState, ev: InputEvent) {
                 BTN_TOOL_DOUBLETAP if value != 0 => st.fingers = 2,
                 BTN_TOOL_TRIPLETAP | BTN_TOOL_QUADTAP if value != 0 => st.fingers = 3,
                 BTN_TOOL_FINGER..=BTN_TOOL_QUADTAP => {}
-                KEY_F8 if kind.keyboard && shared.hotkey.load(Relaxed) => {
-                    if value == 1 {
-                        send(Captured::Hotkey);
-                    }
-                }
                 KEY_ESC if kind.keyboard && inputs.is_some() => {
                     if value == 1 {
                         send(Captured::Escape);
@@ -495,7 +553,10 @@ fn handle(shared: &Shared, dev: &Dev, st: &mut ReadState, ev: InputEvent) {
                 }
                 _ if kind.keyboard && inputs.is_some_and(|i| i.keys()) => {
                     if let Some(scan) = scan_of(code) {
-                        send(Captured::Key { scan, down: value != 0 });
+                        send(Captured::Key {
+                            scan,
+                            down: value != 0,
+                        });
                     }
                 }
                 _ => {}
@@ -552,7 +613,9 @@ fn touchpad_frame(st: &mut ReadState, kind: Kind) {
         st.pad_rest = (0.0, 0.0);
         return;
     }
-    let Some((lx, ly)) = st.pad_last.replace((x, y)) else { return };
+    let Some((lx, ly)) = st.pad_last.replace((x, y)) else {
+        return;
+    };
     let px = f64::from(x - lx) * kind.pad_scale.0 + st.pad_rest.0;
     let py = f64::from(y - ly) * kind.pad_scale.1 + st.pad_rest.1;
     match st.fingers {
@@ -565,7 +628,10 @@ fn touchpad_frame(st: &mut ReadState, kind: Kind) {
         2 => {
             let (wx, wy) = (px * TOUCHPAD_WHEEL_PER_PX, py * TOUCHPAD_WHEEL_PER_PX);
             let (tx, ty) = (wx.trunc(), wy.trunc());
-            st.pad_rest = ((wx - tx) / TOUCHPAD_WHEEL_PER_PX, (wy - ty) / TOUCHPAD_WHEEL_PER_PX);
+            st.pad_rest = (
+                (wx - tx) / TOUCHPAD_WHEEL_PER_PX,
+                (wy - ty) / TOUCHPAD_WHEEL_PER_PX,
+            );
             // Natural scrolling: content follows the fingers.
             st.wheel.0 -= tx as i32;
             st.wheel.1 += ty as i32;
@@ -614,7 +680,8 @@ fn drm_display() -> Display {
         let mut entries: Vec<_> = dir.flatten().map(|e| e.path()).collect();
         entries.sort();
         for p in entries {
-            let connected = fs::read_to_string(p.join("status")).is_ok_and(|s| s.trim() == "connected");
+            let connected =
+                fs::read_to_string(p.join("status")).is_ok_and(|s| s.trim() == "connected");
             if !connected {
                 continue;
             }
@@ -674,12 +741,16 @@ fn build_keyboard() -> io::Result<VirtualDevice> {
 
 fn build_pointer(r: Rect) -> io::Result<VirtualDevice> {
     let buttons: AttributeSet<KeyCode> = (BTN_LEFT..=BTN_EXTRA).map(KeyCode).collect();
-    let rel: AttributeSet<RelativeAxisCode> = [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]
-        .into_iter()
-        .map(RelativeAxisCode)
-        .collect();
+    let rel: AttributeSet<RelativeAxisCode> =
+        [REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]
+            .into_iter()
+            .map(RelativeAxisCode)
+            .collect();
     let axis = |code: u16, len: i32| {
-        UinputAbsSetup::new(AbsoluteAxisCode(code), AbsInfo::new(0, 0, (len - 1).max(1), 0, 0, 0))
+        UinputAbsSetup::new(
+            AbsoluteAxisCode(code),
+            AbsInfo::new(0, 0, (len - 1).max(1), 0, 0, 0),
+        )
     };
     VirtualDevice::builder()?
         .name(POINTER_NAME)
@@ -718,7 +789,7 @@ pub fn create(sink: Sink) -> Box<dyn Platform> {
     let shared = Arc::new(Shared {
         sink,
         mode: AtomicU8::new(0),
-        hotkey: AtomicBool::new(false),
+        hotkey: shortcut::Shortcut::default(),
         lost: AtomicBool::new(false),
         devices: Mutex::new(HashMap::new()),
         ignored: Mutex::new(HashMap::new()),
@@ -726,10 +797,12 @@ pub fn create(sink: Sink) -> Box<dyn Platform> {
     });
     rescan(&shared);
     let s = shared.clone();
-    let _ = thread::Builder::new().name("evdev-scan".into()).spawn(move || loop {
-        thread::sleep(RESCAN);
-        rescan(&s);
-    });
+    let _ = thread::Builder::new()
+        .name("evdev-scan".into())
+        .spawn(move || loop {
+            thread::sleep(RESCAN);
+            rescan(&s);
+        });
     let now = Instant::now();
     let mut me = Linux {
         shared,
@@ -809,7 +882,12 @@ impl Linux {
         if v.is_empty() {
             // No RandR 1.5: the root window is one display. Check the link.
             let (w, h) = x.size;
-            if x.conn.get_input_focus().ok().and_then(|c| c.reply().ok()).is_none() {
+            if x.conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_none()
+            {
                 self.x_failed();
                 return None;
             }
@@ -893,7 +971,9 @@ impl Linux {
     /// if a physical mouse moved the pointer since.
     fn abs_move(&mut self, (x, y): (i32, i32)) -> bool {
         self.ensure_devices();
-        let Some((_, r)) = self.pointer else { return false };
+        let Some((_, r)) = self.pointer else {
+            return false;
+        };
         let ax = (x - r.x).clamp(0, r.w - 1);
         let ay = (y - r.y).clamp(0, r.h - 1);
         if self.last_abs == Some((ax, ay)) {
@@ -906,8 +986,13 @@ impl Linux {
     }
 
     fn x_warp(&mut self, (x, y): (i32, i32)) -> bool {
-        let Some(xc) = self.x11().filter(|x| x.native) else { return false };
-        let (cx, cy) = (x.clamp(0, i32::from(xc.size.0) - 1), y.clamp(0, i32::from(xc.size.1) - 1));
+        let Some(xc) = self.x11().filter(|x| x.native) else {
+            return false;
+        };
+        let (cx, cy) = (
+            x.clamp(0, i32::from(xc.size.0) - 1),
+            y.clamp(0, i32::from(xc.size.1) - 1),
+        );
         let ok = xc
             .conn
             .warp_pointer(x11rb::NONE, xc.root, 0, 0, 0, 0, cx as i16, cy as i16)
@@ -983,6 +1068,10 @@ impl Platform for Linux {
         self.query_pointer().map(|(x, y, _)| (x, y))
     }
 
+    fn supports_edges(&self) -> bool {
+        self.x.is_some()
+    }
+
     fn buttons_down(&mut self) -> bool {
         let physical = self
             .shared
@@ -992,36 +1081,28 @@ impl Platform for Linux {
             .values()
             .any(|d| d.buttons.load(Relaxed) != 0);
         // X11 mask: Button1..Button3 (4/5 are wheel clicks).
-        physical || self.query_pointer().is_some_and(|(_, _, mask)| mask & 0x0700 != 0)
+        physical
+            || self
+                .query_pointer()
+                .is_some_and(|(_, _, mask)| mask & 0x0700 != 0)
     }
 
     fn capture(&mut self, inputs: Inputs) -> Result<(), CaptureError> {
-        let devices: Vec<Kind> = self
-            .shared
-            .devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|d| d.kind)
-            .collect();
-        if devices.is_empty() {
-            return Err(if self.shared.readable.load(Relaxed) {
-                "No keyboard or mouse was found."
-            } else {
-                PERMISSION_HINT
-            });
+        {
+            // A reader disappearing between validation and mode activation
+            // must see the active mode and report capture loss.
+            let devices = self
+                .shared
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if devices.is_empty() && !self.shared.readable.load(Relaxed) {
+                return Err(PERMISSION_HINT);
+            }
+            capture_devices(inputs, devices.values().map(|dev| dev.kind))?;
+            self.shared.lost.store(false, Relaxed);
+            self.shared.mode.store(inputs as u8 + 1, Relaxed);
         }
-        if !devices.iter().any(|k| k.wanted(inputs)) {
-            return Err(if inputs.mouse() && !inputs.keys() {
-                "No mouse or touchpad was found."
-            } else if !inputs.mouse() {
-                "No keyboard was found."
-            } else {
-                "No keyboard or mouse was found."
-            });
-        }
-        self.shared.lost.store(false, Relaxed);
-        self.shared.mode.store(inputs as u8 + 1, Relaxed);
         if let Err(why) = self.set_grabs(Some(inputs)) {
             self.shared.mode.store(0, Relaxed);
             let _ = self.set_grabs(None);
@@ -1038,8 +1119,15 @@ impl Platform for Linux {
         }
     }
 
-    fn set_hotkey(&mut self, enabled: bool) {
-        self.shared.hotkey.store(enabled, Relaxed);
+    fn set_hotkey(&mut self, key: Option<u8>) -> bool {
+        self.shared.hotkey.set(key, code_of, |code| {
+            self.shared
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|dev| dev.hotkeys.contains(&code))
+        })
     }
 
     fn warp(&mut self, at: (i32, i32)) {
@@ -1051,7 +1139,9 @@ impl Platform for Linux {
     }
 
     fn button(&mut self, _at: (i32, i32), button: u8, down: bool) {
-        let Some(code) = button_code(button) else { return };
+        let Some(code) = button_code(button) else {
+            return;
+        };
         let bit = 1u8 << button;
         if down == (self.buttons & bit != 0) {
             return;
@@ -1089,7 +1179,9 @@ impl Platform for Linux {
     /// A repeated make is sent as autorepeat so held keys repeat. A break for
     /// a key this machine did not press is ignored.
     fn key(&mut self, scan: u16, down: bool) -> bool {
-        let Some(code) = code_of(scan) else { return true };
+        let Some(code) = code_of(scan) else {
+            return true;
+        };
         let (slot, bit) = (usize::from(code >= 128), 1u128 << (code % 128));
         let held = self.held[slot] & bit != 0;
         if !down && !held {
@@ -1142,5 +1234,64 @@ impl Drop for Linux {
         self.release_injected();
         self.shared.mode.store(0, Relaxed);
         let _ = self.set_grabs(None);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_requires_escape_and_each_requested_device() {
+        let keys = Kind {
+            keyboard: true,
+            ..Kind::default()
+        };
+        let mouse = Kind {
+            mouse: true,
+            ..Kind::default()
+        };
+        let pad = Kind {
+            touchpad: true,
+            ..Kind::default()
+        };
+        assert!(capture_devices(Inputs::Keyboard, [keys].into_iter()).is_ok());
+        for mode in [Inputs::Keyboard, Inputs::Pointer, Inputs::Both] {
+            assert!(capture_devices(mode, [mouse].into_iter()).is_err());
+            assert!(capture_devices(mode, [keys, mouse].into_iter()).is_ok());
+            assert!(capture_devices(mode, [keys, pad].into_iter()).is_ok());
+            if mode.mouse() {
+                assert!(capture_devices(mode, [keys].into_iter()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn losing_last_escape_reader_ends_pointer_capture_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Shared {
+            sink: Arc::new(move |event| tx.send(event).unwrap()),
+            mode: AtomicU8::new(Inputs::Pointer as u8 + 1),
+            hotkey: shortcut::Shortcut::default(),
+            lost: AtomicBool::new(false),
+            devices: Mutex::new(HashMap::new()),
+            ignored: Mutex::new(HashMap::new()),
+            readable: AtomicBool::new(true),
+        };
+        let keys = Kind {
+            keyboard: true,
+            ..Kind::default()
+        };
+        let mouse = Kind {
+            mouse: true,
+            ..Kind::default()
+        };
+        assert!(!keys.wanted(Inputs::Pointer));
+        shared.check_readers([keys, mouse].into_iter());
+        assert!(rx.try_recv().is_err());
+        shared.check_readers([mouse].into_iter());
+        shared.check_readers([mouse].into_iter());
+        assert_eq!(rx.try_recv(), Ok(Captured::Lost));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -1,6 +1,6 @@
-//! Windows: a small capture window on its own thread takes the foreground
-//! while sharing, clips and hides the cursor inside itself and reads
-//! foreground raw mouse input (no global hooks). Injection uses `SendInput`
+//! Windows: a small capture window takes focus only for shared keyboards.
+//! Pointer-only mode leaves the typing app in front and reserves Esc for
+//! the duration of capture. Injection uses `SendInput`
 //! and `SetCursorPos`, tagged so this machine never forwards its own input.
 
 use super::{CaptureError, Captured, Platform, Sink};
@@ -8,7 +8,7 @@ use crate::core::proto::{Display, Inputs, REMOTE_TAG};
 use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread,
     time::Duration,
 };
@@ -17,10 +17,17 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Media::timeBeginPeriod,
     System::LibraryLoader::GetModuleHandleW,
+    System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED},
+    System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTS_SESSIONSTATE_UNLOCK,
+    },
+    System::Shutdown::LockWorkStation,
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
         Input::{
-            GetRawInputData, RegisterRawInputDevices, KeyboardAndMouse::*, MOUSE_MOVE_ABSOLUTE,
+            GetRawInputData, KeyboardAndMouse::*, RegisterRawInputDevices, MOUSE_MOVE_ABSOLUTE,
             RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
         },
         Shell::ShellExecuteW,
@@ -29,10 +36,11 @@ use windows_sys::Win32::{
 };
 
 pub const PERMISSION_HINT: &str =
-    "Windows blocked input. Run Switchboard at the same privilege level as the apps you control.";
+    "Windows input is unavailable. Restart Switchboard and check the apps run at the same privilege level.";
 
 const REQUEST: u32 = WM_APP + 7;
 const HOTKEY_ID: i32 = 1;
+const RETURN_ID: i32 = 2;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -42,7 +50,7 @@ pub fn machine_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
 }
 
-fn shell_open(target: &str) -> bool {
+pub(super) fn shell_open(target: &str) -> bool {
     // SAFETY: valid null-terminated wide strings; no parent window.
     unsafe {
         ShellExecuteW(
@@ -115,7 +123,11 @@ impl Ballistics {
         let x = mouse_curve("SmoothMouseXCurve").unwrap_or(Self::X);
         let y = mouse_curve("SmoothMouseYCurve").unwrap_or(Self::Y);
         // Interpolation needs strictly rising inputs.
-        let (x, y) = if x.windows(2).all(|w| w[1] > w[0]) { (x, y) } else { (Self::X, Self::Y) };
+        let (x, y) = if x.windows(2).all(|w| w[1] > w[0]) {
+            (x, y)
+        } else {
+            (Self::X, Self::Y)
+        };
         Ballistics {
             curve: Some(std::array::from_fn(|i| {
                 (x[i] * Self::COUNTS, y[i] * dpi / Self::CURVE_DPI)
@@ -145,7 +157,9 @@ impl Ballistics {
 /// A pointer curve from the registry: five little-endian 16.16 values, each
 /// padded to eight bytes.
 fn mouse_curve(name: &str) -> Option<[f64; 5]> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY,
+    };
     let mut data = [0u8; 40];
     let mut len = data.len() as u32;
     // SAFETY: valid null-terminated strings; `len` is the size of `data`.
@@ -169,9 +183,19 @@ fn mouse_curve(name: &str) -> Option<[f64; 5]> {
 }
 
 enum Request {
-    Capture(Inputs, Sender<Result<(), CaptureError>>),
+    Check(Sender<()>),
+    Capture(Inputs, SyncSender<Result<(), CaptureError>>),
     Release(Option<(i32, i32)>, Sender<()>),
-    Hotkey(bool),
+    Hotkey(Option<u8>, Sender<bool>),
+}
+
+/// Capture survives only if the engine actually received the success before
+/// its deadline. A buffered send could succeed just as the receiver timed out.
+fn confirm_capture(
+    reply: SyncSender<Result<(), CaptureError>>,
+    result: Result<(), CaptureError>,
+) -> bool {
+    reply.send(result).is_ok() && result.is_ok()
 }
 
 pub struct Windows {
@@ -301,7 +325,12 @@ impl Platform for Windows {
         let mut v: Vec<Display> = Vec::new();
         // SAFETY: the callback only writes into `v`, which outlives the call.
         unsafe {
-            EnumDisplayMonitors(null_mut(), null(), Some(monitor_proc), &mut v as *mut _ as LPARAM);
+            EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                Some(monitor_proc),
+                &mut v as *mut _ as LPARAM,
+            );
         }
         v.sort_by_key(|d| (d.x, d.y));
         v.dedup();
@@ -328,7 +357,7 @@ impl Platform for Windows {
     }
 
     fn capture(&mut self, inputs: Inputs) -> Result<(), CaptureError> {
-        let (reply, answer) = mpsc::channel();
+        let (reply, answer) = mpsc::sync_channel(0);
         if !self.post(Request::Capture(inputs, reply)) {
             return Err("The capture window is unavailable. Restart Switchboard.");
         }
@@ -344,8 +373,10 @@ impl Platform for Windows {
         }
     }
 
-    fn set_hotkey(&mut self, enabled: bool) {
-        self.post(Request::Hotkey(enabled));
+    fn set_hotkey(&mut self, key: Option<u8>) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.post(Request::Hotkey(key, reply))
+            && answer.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
     }
 
     fn warp(&mut self, (x, y): (i32, i32)) {
@@ -422,7 +453,55 @@ impl Platform for Windows {
     }
 
     fn permitted(&mut self) -> bool {
-        true
+        self.hwnd != 0
+    }
+
+    fn startup_ready(&mut self) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.post(Request::Check(reply)) && answer.recv_timeout(Duration::from_millis(50)).is_ok()
+    }
+
+    fn user_active(&mut self) {
+        // SAFETY: takes flags only. Without ES_CONTINUOUS this resets the
+        // display and sleep idle timers once instead of holding them.
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    }
+
+    fn locked(&mut self) -> Option<bool> {
+        // The session's own lock flag. The input desktop would also change
+        // for a UAC prompt, which is not a lock.
+        let mut buffer = null_mut();
+        let mut len = 0u32;
+        // SAFETY: on success the buffer holds `len` bytes owned by WTS until
+        // freed; it is read only when large enough for a WTSINFOEXW.
+        unsafe {
+            if WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut len,
+            ) == 0
+                || buffer.is_null()
+            {
+                return None;
+            }
+            let flags = (len as usize >= size_of::<WTSINFOEXW>())
+                .then(|| *(buffer as *const WTSINFOEXW))
+                .filter(|info| info.Level == 1)
+                .map(|info| info.Data.WTSInfoExLevel1.SessionFlags);
+            WTSFreeMemory(buffer.cast());
+            match flags? as u32 {
+                WTS_SESSIONSTATE_LOCK => Some(true),
+                WTS_SESSIONSTATE_UNLOCK => Some(false),
+                _ => None,
+            }
+        }
+    }
+
+    fn lock_screen(&mut self) -> bool {
+        // SAFETY: no arguments; fails harmlessly if already locked.
+        unsafe { LockWorkStation() != 0 }
     }
 }
 
@@ -450,7 +529,7 @@ struct Capture {
     hidden: bool,
     center: (i32, i32),
     previous: HWND,
-    hotkey: bool,
+    hotkey: Option<u16>,
     lost: bool,
 }
 
@@ -524,13 +603,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             let mut r = rc;
             r.left += 16;
             r.right -= 16;
-            DrawTextW(hdc, text.as_mut_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+            DrawTextW(
+                hdc,
+                text.as_mut_ptr(),
+                -1,
+                &mut r,
+                DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+            );
             SelectObject(hdc, old);
             DeleteObject(font as HGDIOBJ);
             EndPaint(hwnd, &ps);
             0
         }
-        WM_MOUSEACTIVATE => MA_ACTIVATE as LRESULT,
+        // A click inside the clipped area must never steal local typing
+        // focus in pointer-only mode. Keyboard capture activates explicitly.
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_SETCURSOR => {
             SetCursor(null_mut());
             1
@@ -593,7 +680,7 @@ fn capture_thread(sink: Sink, inbox: Receiver<Request>, ready: Sender<usize>) {
             hidden: false,
             center: (0, 0),
             previous: null_mut(),
-            hotkey: false,
+            hotkey: None,
             lost: false,
         };
         let mut msg: MSG = zeroed();
@@ -611,39 +698,91 @@ fn capture_thread(sink: Sink, inbox: Receiver<Request>, ready: Sender<usize>) {
             DispatchMessageW(&msg);
         }
         c.uncapture(None);
-        if c.hotkey {
+        if c.hotkey.is_some() {
             UnregisterHotKey(hwnd, HOTKEY_ID);
         }
     }
 }
 
+/// Windows keeps the previous binding if the same ID is registered twice.
+/// Release it first, even when the new key turns out to be unavailable.
+fn rebind_hotkey(
+    active: &mut Option<u16>,
+    key: Option<u8>,
+    mut change: impl FnMut(Option<u16>) -> bool,
+) -> bool {
+    let vk = match key {
+        Some(n @ 1..=12) => Some(VK_F1 + u16::from(n - 1)),
+        _ => None,
+    };
+    if *active != vk {
+        if active.take().is_some() && !change(None) {
+            return false;
+        }
+        *active = vk.filter(|&vk| change(Some(vk)));
+    }
+    key.is_none() || active.is_some()
+}
+
+fn captured_key(
+    inputs: Inputs,
+    hotkey: Option<u16>,
+    vk: u16,
+    flags: LPARAM,
+    down: bool,
+) -> Option<Captured> {
+    if vk == VK_ESCAPE {
+        return down.then_some(Captured::Escape);
+    }
+    // WM_HOTKEY with MOD_NOREPEAT handles the press. Never forward it.
+    if hotkey == Some(vk) || !inputs.keys() {
+        return None;
+    }
+    let scan = ((flags >> 16) & 0x7f) as u16;
+    let extended = vk == VK_SNAPSHOT || flags & (1 << 24) != 0;
+    (scan != 0).then_some(Captured::Key {
+        scan: scan | if extended { 0x100 } else { 0 },
+        down,
+    })
+}
+
+fn capture_intact(inputs: Inputs, foreground: bool, owns_mouse: bool) -> bool {
+    inputs.keys() == foreground && (!inputs.mouse() || owns_mouse)
+}
+
 impl Capture {
     unsafe fn request(&mut self, r: Request) {
         match r {
+            Request::Check(reply) => {
+                let _ = reply.send(());
+            }
             Request::Capture(inputs, reply) => {
                 let result = self.begin(inputs);
-                if result.is_err() {
+                if !confirm_capture(reply, result) {
                     self.uncapture(None);
                 }
-                let _ = reply.send(result);
             }
             Request::Release(warp, reply) => {
                 self.uncapture(warp);
                 let _ = reply.send(());
             }
-            Request::Hotkey(on) => {
-                if on && !self.hotkey {
-                    self.hotkey = RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, u32::from(VK_F8)) != 0;
-                } else if !on && self.hotkey {
+            Request::Hotkey(key, reply) => {
+                let ok = rebind_hotkey(&mut self.hotkey, key, |vk| match vk {
+                    Some(vk) => {
+                        RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_NOREPEAT, u32::from(vk)) != 0
+                    }
+                    None => UnregisterHotKey(self.hwnd, HOTKEY_ID) != 0,
+                });
+                // A timed-out request must not leave an unseen binding behind.
+                if reply.send(ok).is_err() && self.hotkey.take().is_some() {
                     UnregisterHotKey(self.hwnd, HOTKEY_ID);
-                    self.hotkey = false;
                 }
             }
         }
     }
 
     /// Bring the capture window to the front on the monitor under the cursor.
-    unsafe fn activate(&mut self) -> bool {
+    unsafe fn activate(&mut self, inputs: Inputs) -> bool {
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -656,6 +795,20 @@ impl Capture {
         let x = work.left + (work.right - work.left - w) / 2;
         let y = work.top + (work.bottom - work.top - h) / 2;
         let foreground = GetForegroundWindow();
+        if !inputs.keys() {
+            // The pointer stays confined to this topmost window, while the
+            // user's current application keeps receiving the keyboard.
+            return SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            ) != 0
+                && GetForegroundWindow() != self.hwnd;
+        }
         if foreground != self.hwnd {
             self.previous = foreground;
         }
@@ -675,10 +828,17 @@ impl Capture {
     }
 
     unsafe fn begin(&mut self, inputs: Inputs) -> Result<(), CaptureError> {
-        if !self.activate() {
-            return Err("Windows kept another window in front. Open Switchboard and choose Share input.");
+        if !inputs.keys()
+            && RegisterHotKey(self.hwnd, RETURN_ID, MOD_NOREPEAT, u32::from(VK_ESCAPE)) == 0
+        {
+            return Err("Esc is unavailable for emergency return. Close the conflicting app before sharing the mouse.");
         }
         self.inputs = Some(inputs);
+        if !self.activate(inputs) {
+            return Err(
+                "Windows kept another window in front. Open Switchboard and choose Share input.",
+            );
+        }
         self.lost = false;
         if !inputs.mouse() {
             return Ok(());
@@ -687,8 +847,14 @@ impl Capture {
         if GetClientRect(self.hwnd, &mut client) == 0 || client.right <= client.left {
             return Err("Unable to capture the mouse. Try again.");
         }
-        let mut tl = POINT { x: client.left, y: client.top };
-        let mut br = POINT { x: client.right, y: client.bottom };
+        let mut tl = POINT {
+            x: client.left,
+            y: client.top,
+        };
+        let mut br = POINT {
+            x: client.right,
+            y: client.bottom,
+        };
         ClientToScreen(self.hwnd, &mut tl);
         ClientToScreen(self.hwnd, &mut br);
         let clip = RECT {
@@ -701,23 +867,29 @@ impl Capture {
         if ClipCursor(&clip) == 0 {
             return Err("Unable to capture the mouse. Try again.");
         }
+        // From here on, even a partial failure must undo ClipCursor.
+        self.mouse = true;
         SetCapture(self.hwnd);
         if GetCapture() != self.hwnd || SetCursorPos(cx, cy) == 0 {
             return Err("Unable to capture the mouse. Try again.");
         }
-        self.mouse = true;
         if !self.hidden {
             while ShowCursor(0) >= 0 {}
             self.hidden = true;
         }
         self.center = (cx, cy);
         self.ballistics = Ballistics::load();
-        self.raw = relative_mouse(self.hwnd);
+        // Without focus, use the existing recentered WM_MOUSEMOVE path.
+        // Foreground raw mouse input would never reach this window.
+        self.raw = inputs.keys() && relative_mouse(self.hwnd);
         Ok(())
     }
 
     unsafe fn uncapture(&mut self, warp: Option<(i32, i32)>) {
-        let was = self.inputs.take().is_some();
+        let was = self.inputs.take();
+        if was == Some(Inputs::Pointer) {
+            UnregisterHotKey(self.hwnd, RETURN_ID);
+        }
         if self.raw {
             relative_mouse(null_mut());
             self.raw = false;
@@ -736,7 +908,7 @@ impl Capture {
         if let Some((x, y)) = warp {
             SetCursorPos(x, y);
         }
-        if was || IsWindowVisible(self.hwnd) != 0 {
+        if was.is_some() || IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_HIDE);
             let previous = std::mem::replace(&mut self.previous, null_mut());
             if !previous.is_null() && IsWindow(previous) != 0 {
@@ -754,20 +926,48 @@ impl Capture {
 
     /// Handles a queued message; true when consumed.
     unsafe fn filter(&mut self, msg: &MSG) -> bool {
+        if msg.message == WM_HOTKEY && msg.wParam == RETURN_ID as usize {
+            if self.inputs == Some(Inputs::Pointer)
+                && msg.hwnd == self.hwnd
+                && (msg.lParam >> 16) as u16 == VK_ESCAPE
+                && GetMessageExtraInfo() as usize != REMOTE_TAG
+            {
+                (self.sink)(Captured::Escape);
+            }
+            return true;
+        }
         if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
-            (self.sink)(Captured::Hotkey);
+            // Ignore queued notifications from a previous binding.
+            if msg.hwnd == self.hwnd
+                && self.hotkey == Some((msg.lParam >> 16) as u16)
+                && GetMessageExtraInfo() as usize != REMOTE_TAG
+            {
+                (self.sink)(Captured::Hotkey);
+            }
             return true;
         }
         let Some(inputs) = self.inputs else {
             return false;
         };
-        let input_message = matches!(msg.message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
-            || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message);
+        let input_message = matches!(
+            msg.message,
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+        ) || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message);
         // Never forward input this machine injected itself.
         if input_message && GetMessageExtraInfo() as usize == REMOTE_TAG {
             return true;
         }
         if msg.hwnd != self.hwnd {
+            return false;
+        }
+        // Focus and capture changes can arrive synchronously, without
+        // appearing in GetMessage. Recheck them even on a busy mouse stream.
+        if !capture_intact(
+            inputs,
+            GetForegroundWindow() == self.hwnd,
+            GetCapture() == self.hwnd,
+        ) {
+            self.lose();
             return false;
         }
         let send = |c: Captured| (self.sink)(c);
@@ -814,7 +1014,9 @@ impl Capture {
             WM_RBUTTONUP => self.button(1, false),
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => self.button(2, true),
             WM_MBUTTONUP => self.button(2, false),
-            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => self.button(2 + ((msg.wParam >> 16) as u8 & 3), true),
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                self.button(2 + ((msg.wParam >> 16) as u8 & 3), true)
+            }
             WM_XBUTTONUP => self.button(2 + ((msg.wParam >> 16) as u8 & 3), false),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let delta = i32::from(((msg.wParam >> 16) as u16) as i16);
@@ -829,21 +1031,10 @@ impl Capture {
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                 let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if msg.wParam == VK_ESCAPE as usize {
-                    if down {
-                        send(Captured::Escape);
-                    }
-                } else if msg.wParam == VK_F8 as usize && self.hotkey {
-                    // WM_HOTKEY handles it.
-                } else if inputs.keys() {
-                    let scan = ((msg.lParam >> 16) & 0x7f) as u16;
-                    let extended = msg.wParam == VK_SNAPSHOT as usize || msg.lParam & (1 << 24) != 0;
-                    if scan != 0 {
-                        send(Captured::Key {
-                            scan: scan | if extended { 0x100 } else { 0 },
-                            down,
-                        });
-                    }
+                if let Some(event) =
+                    captured_key(inputs, self.hotkey, msg.wParam as u16, msg.lParam, down)
+                {
+                    send(event);
                 }
                 true
             }
@@ -851,21 +1042,15 @@ impl Capture {
                 self.lose();
                 false
             }
-            WM_ACTIVATE if (msg.wParam & 0xffff) as u32 == WA_INACTIVE => {
+            WM_ACTIVATE if inputs.keys() && (msg.wParam & 0xffff) as u32 == WA_INACTIVE => {
                 self.lose();
                 false
             }
-            WM_KILLFOCUS => {
+            WM_KILLFOCUS if inputs.keys() => {
                 self.lose();
                 false
             }
-            _ => {
-                // Focus loss arrives as a sent message; poll it here too.
-                if GetForegroundWindow() != self.hwnd || (self.mouse && GetCapture() != self.hwnd) {
-                    self.lose();
-                }
-                false
-            }
+            _ => false,
         }
     }
 
@@ -874,5 +1059,108 @@ impl Capture {
             (self.sink)(Captured::Button { button, down });
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_only_capture_keeps_keyboard_focus_in_the_local_application() {
+        assert!(capture_intact(Inputs::Pointer, false, true));
+        assert!(!capture_intact(Inputs::Pointer, true, true));
+        assert!(!capture_intact(Inputs::Pointer, false, false));
+        assert!(capture_intact(Inputs::Keyboard, true, false));
+        assert!(!capture_intact(Inputs::Keyboard, false, false));
+        assert!(capture_intact(Inputs::Both, true, true));
+        assert!(!capture_intact(Inputs::Both, false, true));
+        assert!(!capture_intact(Inputs::Both, true, false));
+    }
+
+    #[test]
+    fn a_late_or_failed_capture_is_released() {
+        let (reply, answer) = mpsc::sync_channel(0);
+        assert_eq!(
+            answer.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(answer);
+        assert!(!confirm_capture(reply, Ok(())));
+
+        for result in [Ok(()), Err("capture failed")] {
+            let (reply, answer) = mpsc::sync_channel(0);
+            let worker = thread::spawn(move || confirm_capture(reply, result));
+            assert_eq!(answer.recv().unwrap(), result);
+            assert_eq!(worker.join().unwrap(), result.is_ok());
+        }
+    }
+
+    #[test]
+    fn shortcut_never_reaches_the_peer_and_escape_always_works() {
+        let active = Some(VK_F11);
+        let scan = 0x57 << 16;
+        for (flags, down) in [(scan, true), (scan | (1 << 30), true), (scan, false)] {
+            assert_eq!(
+                captured_key(Inputs::Both, active, VK_F11, flags, down),
+                None
+            );
+        }
+        for inputs in Inputs::ALL {
+            assert_eq!(
+                captured_key(inputs, active, VK_ESCAPE, 1 << 16, true),
+                Some(Captured::Escape)
+            );
+            assert_eq!(
+                captured_key(inputs, active, VK_ESCAPE, 1 << 16, false),
+                None
+            );
+        }
+        assert_eq!(
+            captured_key(Inputs::Keyboard, active, VK_F8, 0x42 << 16, true),
+            Some(Captured::Key {
+                scan: 0x42,
+                down: true
+            })
+        );
+    }
+
+    #[test]
+    fn changing_hotkeys_unregisters_before_registering_and_disabling() {
+        let mut active = None;
+        let mut changes = Vec::new();
+        let mut change = |vk| {
+            changes.push(vk);
+            true
+        };
+        for key in [Some(1), Some(1), Some(8), Some(12), None, None] {
+            assert!(rebind_hotkey(&mut active, key, &mut change));
+        }
+        assert_eq!(active, None);
+        assert_eq!(
+            changes,
+            [Some(VK_F1), None, Some(VK_F8), None, Some(VK_F12), None]
+        );
+    }
+
+    #[test]
+    fn a_conflict_disables_the_old_hotkey_and_allows_retry() {
+        let mut active = Some(VK_F8);
+        let mut changes = Vec::new();
+        assert!(!rebind_hotkey(&mut active, Some(11), |vk| {
+            changes.push(vk);
+            vk.is_none()
+        }));
+        assert_eq!(changes, [None, Some(VK_F11)]);
+        assert_eq!(active, None);
+        assert!(rebind_hotkey(&mut active, Some(11), |_| true));
+        assert_eq!(active, Some(VK_F11));
+        for key in [0, 13, u8::MAX] {
+            assert!(!rebind_hotkey(&mut active, Some(key), |vk| {
+                assert!(vk.is_none());
+                true
+            }));
+            assert_eq!(active, None);
+        }
     }
 }

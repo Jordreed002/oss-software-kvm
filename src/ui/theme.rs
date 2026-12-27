@@ -107,7 +107,11 @@ pub fn tone(p: &Palette, tone: crate::core::engine::Tone) -> Color32 {
 }
 
 fn visuals(p: &Palette, dark: bool) -> Visuals {
-    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     let r = CornerRadius::same(3);
     v.override_text_color = Some(p.ink);
     v.panel_fill = p.canvas;
@@ -209,33 +213,48 @@ pub fn install(ctx: &egui::Context) {
             .insert("system".into(), Arc::new(FontData::from_owned(bytes)));
         {
             let family = FontFamily::Proportional;
-            fonts.families.entry(family).or_default().insert(0, "system".into());
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "system".into());
         }
     }
     let strong_name = if let Some(bytes) = strong {
-        fonts
-            .font_data
-            .insert("system-strong".into(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "system-strong".into(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         "system-strong"
     } else if fonts.font_data.contains_key("system") {
         "system"
     } else {
         // Fall back to egui's built-in proportional font.
-        fonts.families[&FontFamily::Proportional][0].as_str().to_owned().leak()
+        fonts.families[&FontFamily::Proportional][0]
+            .as_str()
+            .to_owned()
+            .leak()
     };
     let mut strong_list = vec![strong_name.to_owned()];
     strong_list.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
-    fonts.families.insert(FontFamily::Name("strong".into()), strong_list);
+    fonts
+        .families
+        .insert(FontFamily::Name("strong".into()), strong_list);
     ctx.set_fonts(fonts);
 
     for (theme, p) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
         ctx.set_visuals_of(theme, visuals(p, theme == Theme::Dark));
         ctx.style_mut_of(theme, |s| {
-            s.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
-            s.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
-            s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
             s.text_styles
-                .insert(TextStyle::Heading, FontId::new(15.0, FontFamily::Name("strong".into())));
+                .insert(TextStyle::Body, FontId::proportional(13.5));
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(13.5));
+            s.text_styles
+                .insert(TextStyle::Small, FontId::proportional(12.0));
+            s.text_styles.insert(
+                TextStyle::Heading,
+                FontId::new(15.0, FontFamily::Name("strong".into())),
+            );
             s.spacing.button_padding = egui::vec2(12.0, 5.0);
             s.spacing.item_spacing = egui::vec2(8.0, 8.0);
             s.spacing.interact_size.y = 28.0;

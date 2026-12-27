@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Test and Clippy on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
+      - name: Check Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo +stable fmt --all -- --check
+      - run: cargo +stable test --locked --all-targets
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Exercise Windows updater recovery in temporary directories
+        if: runner.os == 'Windows'
+        run: powershell.exe -NoProfile -NonInteractive -File tests/update.ps1
+      - name: Exercise macOS updater recovery in temporary directories
+        if: runner.os == 'macOS'
+        run: bash tests/update.sh
+      - name: Check package scripts and disposable release fixtures
+        if: runner.os == 'Linux'
+        run: |
+          bash -n packaging/macos.sh
+          sh -n packaging/linux.sh
+          python3 -B -m unittest discover -s packaging -v
+      - name: Parse the Windows packaging script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '[void][scriptblock]::Create((Get-Content -Raw -LiteralPath packaging/windows.ps1))'

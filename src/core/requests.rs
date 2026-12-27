@@ -44,7 +44,9 @@ impl Request {
 
     fn accept_in(self, dir: &Path) -> bool {
         let path = self.path(dir);
-        let age = fs::metadata(&path).and_then(|m| m.modified()).map(|t| t.elapsed());
+        let age = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed());
         let stale = matches!(age, Ok(Ok(age)) if age > STALE);
         fs::remove_file(path).is_ok() && !stale
     }
@@ -58,24 +60,33 @@ pub fn clean_exit() {
     }
 }
 
-/// Passes requests on until the process ends. A request the engine does not
-/// accept yet is passed on again.
-pub fn watch(send: impl Fn(Request) + Send + 'static) {
-    let _ = thread::Builder::new().name("requests".into()).spawn(move || {
-        let Ok(dir) = trust::dir() else { return };
-        // Meant for an earlier process that had the same id.
+/// Discard old requests for a reused PID before starting the UI. Doing this
+/// in the watcher after a slow startup could acknowledge a fresh health probe
+/// without the engine or UI ever seeing it.
+pub fn begin_launch() {
+    if let Ok(dir) = trust::dir() {
         for r in ALL {
             let _ = fs::remove_file(r.path(&dir));
         }
-        loop {
-            thread::sleep(POLL);
-            for r in ALL {
-                if r.path(&dir).exists() {
-                    send(r);
+    }
+}
+
+/// Passes requests on until the process ends. A request the engine does not
+/// accept yet is passed on again.
+pub fn watch(send: impl Fn(Request) + Send + 'static) {
+    let _ = thread::Builder::new()
+        .name("requests".into())
+        .spawn(move || {
+            let Ok(dir) = trust::dir() else { return };
+            loop {
+                thread::sleep(POLL);
+                for r in ALL {
+                    if r.path(&dir).exists() {
+                        send(r);
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 #[cfg(test)]
@@ -92,7 +103,10 @@ mod tests {
         fs::write(&path, "").unwrap();
         assert!(!Request::QuitNow.accept_in(&dir));
         assert!(Request::Quit.accept_in(&dir));
-        assert!(fs::remove_file(&path).is_err(), "the updater can no longer withdraw it");
+        assert!(
+            fs::remove_file(&path).is_err(),
+            "the updater can no longer withdraw it"
+        );
         assert!(!Request::Quit.accept_in(&dir));
 
         let file = fs::File::create(&path).unwrap();

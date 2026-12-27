@@ -62,7 +62,14 @@ pub mod scan {
     pub const fn is_modifier(scan: u16) -> bool {
         matches!(
             scan,
-            LEFT_CTRL | RIGHT_CTRL | LEFT_SHIFT | RIGHT_SHIFT | LEFT_ALT | RIGHT_ALT | LEFT_META | RIGHT_META
+            LEFT_CTRL
+                | RIGHT_CTRL
+                | LEFT_SHIFT
+                | RIGHT_SHIFT
+                | LEFT_ALT
+                | RIGHT_ALT
+                | LEFT_META
+                | RIGHT_META
         )
     }
 }
@@ -99,46 +106,139 @@ const SCAN_SPACE: usize = 0x200;
 ///   [`nx_keytype_to_scan`].
 const MAC_PAIRS: &[(u16, u16)] = &[
     // Number row: 1 2 3 4 5 6 7 8 9 0 - = Backspace
-    (18, 0x02), (19, 0x03), (20, 0x04), (21, 0x05), (23, 0x06), (22, 0x07),
-    (26, 0x08), (28, 0x09), (25, 0x0a), (29, 0x0b), (27, 0x0c), (24, 0x0d),
+    (18, 0x02),
+    (19, 0x03),
+    (20, 0x04),
+    (21, 0x05),
+    (23, 0x06),
+    (22, 0x07),
+    (26, 0x08),
+    (28, 0x09),
+    (25, 0x0a),
+    (29, 0x0b),
+    (27, 0x0c),
+    (24, 0x0d),
     (51, 0x0e),
     // Tab Q W E R T Y U I O P [ ] Return
-    (48, 0x0f), (12, 0x10), (13, 0x11), (14, 0x12), (15, 0x13), (17, 0x14),
-    (16, 0x15), (32, 0x16), (34, 0x17), (31, 0x18), (35, 0x19), (33, 0x1a),
-    (30, 0x1b), (36, 0x1c),
+    (48, 0x0f),
+    (12, 0x10),
+    (13, 0x11),
+    (14, 0x12),
+    (15, 0x13),
+    (17, 0x14),
+    (16, 0x15),
+    (32, 0x16),
+    (34, 0x17),
+    (31, 0x18),
+    (35, 0x19),
+    (33, 0x1a),
+    (30, 0x1b),
+    (36, 0x1c),
     // A S D F G H J K L ; ' (backslash: ANSI row 2 / ISO key left of Return)
-    (0, 0x1e), (1, 0x1f), (2, 0x20), (3, 0x21), (5, 0x22), (4, 0x23),
-    (38, 0x24), (40, 0x25), (37, 0x26), (41, 0x27), (39, 0x28), (42, 0x2b),
+    (0, 0x1e),
+    (1, 0x1f),
+    (2, 0x20),
+    (3, 0x21),
+    (5, 0x22),
+    (4, 0x23),
+    (38, 0x24),
+    (40, 0x25),
+    (37, 0x26),
+    (41, 0x27),
+    (39, 0x28),
+    (42, 0x2b),
     // Z X C V B N M , . /
-    (6, 0x2c), (7, 0x2d), (8, 0x2e), (9, 0x2f), (11, 0x30), (45, 0x31),
-    (46, 0x32), (43, 0x33), (47, 0x34), (44, 0x35),
+    (6, 0x2c),
+    (7, 0x2d),
+    (8, 0x2e),
+    (9, 0x2f),
+    (11, 0x30),
+    (45, 0x31),
+    (46, 0x32),
+    (43, 0x33),
+    (47, 0x34),
+    (44, 0x35),
     // Escape, grave/section, space, caps lock
-    (53, 0x01), (50, 0x29), (10, 0x56), (49, 0x39), (57, 0x3a),
+    (53, 0x01),
+    (50, 0x29),
+    (10, 0x56),
+    (49, 0x39),
+    (57, 0x3a),
     // Modifiers: Shift, Control, Option(=Alt), Command(=Meta); left then right
-    (56, 0x2a), (60, 0x36), (59, 0x1d), (62, 0x11d), (58, 0x38), (61, 0x138),
-    (55, 0x15b), (54, 0x15c),
+    (56, 0x2a),
+    (60, 0x36),
+    (59, 0x1d),
+    (62, 0x11d),
+    (58, 0x38),
+    (61, 0x138),
+    (55, 0x15b),
+    (54, 0x15c),
     // Menu (PC application key)
     (110, 0x15d),
     // F1..F12
-    (122, 0x3b), (120, 0x3c), (99, 0x3d), (118, 0x3e), (96, 0x3f), (97, 0x40),
-    (98, 0x41), (100, 0x42), (101, 0x43), (109, 0x44), (103, 0x57), (111, 0x58),
+    (122, 0x3b),
+    (120, 0x3c),
+    (99, 0x3d),
+    (118, 0x3e),
+    (96, 0x3f),
+    (97, 0x40),
+    (98, 0x41),
+    (100, 0x42),
+    (101, 0x43),
+    (109, 0x44),
+    (103, 0x57),
+    (111, 0x58),
     // F13..F20
-    (105, 0x64), (107, 0x65), (113, 0x66), (106, 0x67), (64, 0x68), (79, 0x69),
-    (80, 0x6a), (90, 0x6b),
+    (105, 0x64),
+    (107, 0x65),
+    (113, 0x66),
+    (106, 0x67),
+    (64, 0x68),
+    (79, 0x69),
+    (80, 0x6a),
+    (90, 0x6b),
     // Help/Insert, Forward Delete, Home, End, Page Up, Page Down
-    (114, 0x152), (117, 0x153), (115, 0x147), (119, 0x14f), (116, 0x149), (121, 0x151),
+    (114, 0x152),
+    (117, 0x153),
+    (115, 0x147),
+    (119, 0x14f),
+    (116, 0x149),
+    (121, 0x151),
     // Arrows: left right down up
-    (123, 0x14b), (124, 0x14d), (125, 0x150), (126, 0x148),
+    (123, 0x14b),
+    (124, 0x14d),
+    (125, 0x150),
+    (126, 0x148),
     // Keypad: Clear(=Num Lock) / * - + Enter = .
-    (71, 0x145), (75, 0x135), (67, 0x37), (78, 0x4a), (69, 0x4e), (76, 0x11c),
-    (81, 0x59), (65, 0x53),
+    (71, 0x145),
+    (75, 0x135),
+    (67, 0x37),
+    (78, 0x4a),
+    (69, 0x4e),
+    (76, 0x11c),
+    (81, 0x59),
+    (65, 0x53),
     // Keypad digits 0..9
-    (82, 0x52), (83, 0x4f), (84, 0x50), (85, 0x51), (86, 0x4b), (87, 0x4c),
-    (88, 0x4d), (89, 0x47), (91, 0x48), (92, 0x49),
+    (82, 0x52),
+    (83, 0x4f),
+    (84, 0x50),
+    (85, 0x51),
+    (86, 0x4b),
+    (87, 0x4c),
+    (88, 0x4d),
+    (89, 0x47),
+    (91, 0x48),
+    (92, 0x49),
     // JIS: Yen, underscore (Ro), keypad comma, Eisu, Kana
-    (93, 0x7d), (94, 0x73), (95, 0x7e), (102, 0x7b), (104, 0x79),
+    (93, 0x7d),
+    (94, 0x73),
+    (95, 0x7e),
+    (102, 0x7b),
+    (104, 0x79),
     // Volume up / down / mute
-    (72, 0x130), (73, 0x12e), (74, 0x120),
+    (72, 0x130),
+    (73, 0x12e),
+    (74, 0x120),
 ];
 
 /// One-way `(scan -> kVK)` aliases for PC keys a Mac keyboard lacks. Each
@@ -184,8 +284,14 @@ const SCAN_TO_MAC: [u16; SCAN_SPACE] = {
     let mut i = 0;
     while i < MAC_SCAN_ALIASES.len() {
         let (s, k) = MAC_SCAN_ALIASES[i];
-        assert!(t[s as usize] == NO_MAC, "Mac alias shadows a round-trip scan");
-        assert!(MAC_TO_SCAN[k as usize] != 0, "Mac alias targets an unmapped keycode");
+        assert!(
+            t[s as usize] == NO_MAC,
+            "Mac alias shadows a round-trip scan"
+        );
+        assert!(
+            MAC_TO_SCAN[k as usize] != 0,
+            "Mac alias targets an unmapped keycode"
+        );
         t[s as usize] = k;
         i += 1;
     }
@@ -206,7 +312,10 @@ const SCAN_TO_MAC: [u16; SCAN_SPACE] = {
 /// ```
 #[must_use]
 pub fn mac_to_scan(keycode: u16) -> Option<u16> {
-    MAC_TO_SCAN.get(usize::from(keycode)).copied().filter(|&s| s != 0)
+    MAC_TO_SCAN
+        .get(usize::from(keycode))
+        .copied()
+        .filter(|&s| s != 0)
 }
 
 /// Wire scan -> macOS virtual keycode for `CGEventCreateKeyboardEvent`.
@@ -227,7 +336,10 @@ pub fn mac_to_scan(keycode: u16) -> Option<u16> {
 /// ```
 #[must_use]
 pub fn scan_to_mac(scan: u16) -> Option<u16> {
-    SCAN_TO_MAC.get(usize::from(scan)).copied().filter(|&k| k != NO_MAC)
+    SCAN_TO_MAC
+        .get(usize::from(scan))
+        .copied()
+        .filter(|&k| k != NO_MAC)
 }
 
 /// Swap kVK 10 (ISO §) and 50 (grave) — an involution.
@@ -366,8 +478,8 @@ const EVDEV_PAIRS: &[(u16, u16)] = &[
 /// One-way `(KEY_* -> scan)` aliases: evdev keys that are the same physical
 /// key as an existing scan.
 const EVDEV_ALIASES: &[(u16, u16)] = &[
-    (85, 0x29),  // KEY_ZENKAKUHANKAKU: JIS top-left key == grave position
-    (95, 0x7e),  // KEY_KPJPCOMMA -> keypad comma
+    (85, 0x29),   // KEY_ZENKAKUHANKAKU: JIS top-left key == grave position
+    (95, 0x7e),   // KEY_KPJPCOMMA -> keypad comma
     (200, 0x122), // KEY_PLAYCD -> Play/Pause
     (201, 0x122), // KEY_PAUSECD -> Play/Pause
     (171, 0x16d), // KEY_CONFIG (consumer "media select" on some keyboards)
@@ -459,7 +571,10 @@ const SCAN_TO_EVDEV: [u16; SCAN_SPACE] = {
 /// ```
 #[must_use]
 pub fn evdev_to_scan(code: u16) -> Option<u16> {
-    EVDEV_TO_SCAN.get(usize::from(code)).copied().filter(|&s| s != 0)
+    EVDEV_TO_SCAN
+        .get(usize::from(code))
+        .copied()
+        .filter(|&s| s != 0)
 }
 
 /// Wire scan -> Linux evdev `KEY_*` code for uinput.
@@ -475,7 +590,10 @@ pub fn evdev_to_scan(code: u16) -> Option<u16> {
 /// ```
 #[must_use]
 pub fn scan_to_evdev(scan: u16) -> Option<u16> {
-    SCAN_TO_EVDEV.get(usize::from(scan)).copied().filter(|&k| k != 0)
+    SCAN_TO_EVDEV
+        .get(usize::from(scan))
+        .copied()
+        .filter(|&k| k != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -663,7 +781,12 @@ impl Translator {
 
     /// Map one captured key event (scan, down) to zero or more events to send.
     pub fn map(&mut self, scan: u16, down: bool, out: &mut Vec<(u16, bool)>) {
-        let Some(slot) = self.held.get(usize::from(scan)).copied().filter(|_| scan != 0) else {
+        let Some(slot) = self
+            .held
+            .get(usize::from(scan))
+            .copied()
+            .filter(|_| scan != 0)
+        else {
             return;
         };
         let index = usize::from(scan);

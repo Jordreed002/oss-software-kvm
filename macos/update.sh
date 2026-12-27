@@ -1,11 +1,11 @@
 #!/bin/bash
 # Keeps Switchboard up to date on macOS.
 #   bash macos/update.sh              check once: pull, build, install and launch
-#   bash macos/update.sh --now        same, but also retry a failed build and replace an app in use
+#   bash macos/update.sh --now        same, but also retry a failed build and request quit even when in use
 #   bash macos/update.sh --install    check every five minutes in the background
 #   bash macos/update.sh --uninstall  stop checking
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
+
 repo=$PWD
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export GIT_TERMINAL_PROMPT=0
@@ -26,78 +26,126 @@ inputs=(src assets Cargo.toml Cargo.lock build.ps1 macos/Info.plist macos/build.
 say() {
     echo "$1"
     # Skip repeats, so an idle updater does not grow the log.
-    [[ "$(tail -n 1 "$log" 2>/dev/null)" == *"  $1" ]] && return
+    [[ "$(tail -n 1 "$log" 2>/dev/null)" == *"  $1" ]] && return 0
+    put status "$(date '+%Y-%m-%d %H:%M:%S')  $1" || return 1
     { tail -n 200 "$log" 2>/dev/null; echo "$(date '+%Y-%m-%d %H:%M:%S')  $1"; } > "$log.new"
     mv "$log.new" "$log"
 }
-get() { cat "$state/$1" 2>/dev/null; }
-put() { printf '%s\n' "$2" > "$state/$1"; }
-clear_build() { [[ -L "$repo/target" ]] || rm -rf "${repo:?}/target"; }
+get() { [[ ! -f "$state/$1" ]] || cat "$state/$1"; }
+put() { printf '%s\n' "$2" > "$state/$1.new" && mv -f "$state/$1.new" "$state/$1"; }
 drop() { rm -f "$state/$1"; }
-# Only the installed app is ever asked to quit, never a copy from elsewhere.
-pids() { pgrep -U "$UID" -f "^$app/Contents/MacOS/Switchboard\$"; }
-elsewhere() {
-    local pid path
-    for pid in $(pgrep -U "$UID" -x '[Ss]witchboard'); do
-        path=$(ps -o comm= -p "$pid")
-        [[ -z "$path" || "$path" == "$app/Contents/MacOS/Switchboard" ]] || { echo "$path"; return; }
+
+# A single snapshot for stop, launch and health checks. comm excludes
+# arguments such as --minimized. Unknown paths and multiple copies block us.
+installed_pid() {
+    local ids pid path found=
+    ids=$(pgrep -U "$UID" -x '[Ss]witchboard') || { [[ $? == 1 ]] && return 0; return 1; }
+    for pid in $ids; do
+        path=$(ps -ww -o comm= -p "$pid") || return 1
+        [[ "$path" == "$app/Contents/MacOS/Switchboard" && -z "$found" ]] || return 1
+        found=$pid
+    done
+    echo "$found"
+}
+no_app() {
+    local current
+    current=$(installed_pid) && [[ -z "$current" ]]
+}
+clean_main() {
+    local branch dirty
+    branch=$(git branch --show-current) && [[ "$branch" == main ]] &&
+        dirty=$(git status --porcelain) && [[ -z "$dirty" ]]
+}
+current_head() {
+    local ref rev
+    [[ "$1" =~ ^[a-f0-9]{40}$ ]] && clean_main || return 1
+    for ref in HEAD origin/main FETCH_HEAD; do
+        rev=$(git rev-parse --verify "$ref") && [[ "$rev" == "$1" ]] || return 1
     done
 }
 
+signed_digest() {
+    local bundle=$1 requirement digest
+    [[ -d "$bundle" && ! -L "$bundle" && -x "$bundle/Contents/MacOS/Switchboard" ]] || return 1
+    requirement=$(cat "$requests/signing.requirement") && [[ -n "$requirement" ]] || return 1
+    codesign --verify --strict -R="$requirement" "$bundle" 2>/dev/null || return 1
+    digest=$(shasum -a 256 < "$bundle/Contents/MacOS/Switchboard") || return 1
+    printf '%s' "${digest%% *}"
+}
+valid_stage() {
+    local digest
+    [[ "$(get staged)" == "$1" ]] && digest=$(get staged.sha256) &&
+        [[ "$digest" =~ ^[0-9a-f]{64}$ && "$digest" == "$(signed_digest "$staged")" ]]
+}
+
+build_snapshot() (
+    local dir built digest
+    dir=$(mktemp -d "$state/build.XXXXXXXX") || exit 1
+    trap '[[ "$dir" == "$state"/build.???????? && ! -L "$dir" ]] && rm -rf -- "$dir"' EXIT
+    git clone --quiet --local --no-hardlinks --no-checkout -- "$repo" "$dir" &&
+        git -C "$dir" checkout --quiet --detach "$1" || exit 1
+    built="$dir/target/release/signed/Switchboard.app"
+    nice -n 10 bash "$dir/macos/build.sh" && [[ -x "$built/Contents/MacOS/Switchboard" ]] || exit 1
+    digest=$(signed_digest "$built") && drop staged && rm -rf -- "$staged" &&
+        mv "$built" "$staged" && put staged.sha256 "$digest" && put staged "$1"
+)
+
 update_source() {
-    local head ready short built
-    [[ "$(git branch --show-current)" == main ]] || { say 'Waiting: the project is not on main.'; return; }
-    [[ -z "$(git status --porcelain)" ]] || { say 'Waiting: the project has uncommitted changes.'; return; }
-    git fetch --quiet origin main 2>/dev/null || { say 'Waiting: GitHub could not be reached.'; return; }
-    git merge --ff-only --quiet origin/main >/dev/null 2>&1
-    head=$(git rev-parse HEAD)
-    [[ "$head" == "$(git rev-parse origin/main)" ]] || { say 'Waiting: local commits are not on GitHub.'; return; }
-
-    ready=$(get staged)
-    [[ -n "$ready" ]] || ready=$(get installed)
-    if [[ -n "$ready" && ( -d "$app" || -d "$staged" ) ]]; then
-        git diff --quiet "$ready" "$head" -- "${inputs[@]}" 2>/dev/null && return
-    fi
-    [[ -z "$now" && "$(get failed)" == "$head" ]] && return
-    pgrep -U "$UID" -x 'cargo|rustc' >/dev/null && { say 'Waiting: another Rust build is running.'; return; }
-
+    local head ready short
+    clean_main || { say 'Waiting for a clean checkout on main.'; return; }
+    git fetch --quiet origin main 2>/dev/null && clean_main ||
+        { say 'Waiting for a successful fetch on clean main.'; return; }
+    git merge --ff-only --quiet origin/main >/dev/null 2>&1 &&
+        head=$(git rev-parse HEAD) && current_head "$head" ||
+        { say 'Waiting for local and fetched main to match.'; return; }
     short=${head:0:7}
-    say "Building $short."
-    # Keep the old build until an installed copy exists to fall back on.
-    [[ -d "$app" ]] && clear_build
-    built=target/release/signed/Switchboard.app
-    if ! nice -n 10 bash macos/build.sh > "$build_log" 2>&1 || [[ ! -d "$built" ]]; then
-        put failed "$head"
-        say "Build $short failed; the current app stays. See $build_log"
+    if [[ -z "$now" && "$(get failed)" == "$head" ]]; then
+        if [[ -d "$app" ]]; then say "Skipping failed $short. Use --now to retry."
+        else say "Recovery required. $short failed and no previous app exists."; fi
         return
     fi
-    drop staged
-    rm -rf "$staged"
-    mv "$built" "$staged" || { say 'Update stopped: could not store the new build.'; return; }
-    put staged "$head"
-    clear_build
-    say "Built $short and cleared the build files."
+    if [[ ! -d "$app" ]]; then drop installed || return 1; fi
+    if [[ "$(get staged)" == "$head" ]]; then
+        if valid_stage "$head"; then install_build "$head"; return; fi
+        drop staged && drop staged.sha256 && say "Discarded incomplete staging information for $short." || return 1
+    fi
+    ready=$(get installed)
+    if [[ "$ready" =~ ^[a-f0-9]{40}$ && -x "$app/Contents/MacOS/Switchboard" ]]; then
+        git diff --quiet "$ready" "$head" -- "${inputs[@]}" 2>/dev/null && return 0
+    fi
+    say "Building $short." || return 1
+    if ! build_snapshot "$head" > "$build_log" 2>&1; then
+        put failed "$head" && say "Build $short failed. See build.log."
+        return
+    fi
+    install_build "$head"
 }
 
 # Succeeds if the app took the request, which it shows by deleting the file.
 request() {
-    local file="$requests/$1.$2"
-    : > "$file" || return 1
-    for _ in {1..40}; do
+    local file="$requests/$1.$2" polls=40 i
+    # Health depends on a UI round trip, saved settings and displays.
+    [[ "$1" != check ]] || polls=120
+    : > "$file" || return 2
+    for ((i = 0; i < polls; i++)); do
         [[ -e "$file" ]] || return 0
         kill -0 "$2" 2>/dev/null || break
         sleep 0.25
     done
     # rm fails if the app took the request just now, so only one side wins.
-    ! rm "$file" 2>/dev/null
+    if rm "$file" 2>/dev/null; then return 1; fi
+    [[ ! -e "$file" && -x "$requests" ]]
 }
 
-# LaunchServices starts the app, so it outlives this script.
+# Don't ask LaunchServices for a second instance.
 launch() {
-    open -n "$app" || return 1
+    local pid
+    no_app || return 2
+    open "$app" || return 1
     for _ in {1..60}; do
         sleep 0.25
-        pids >/dev/null && return 0
+        pid=$(installed_pid) || return 2
+        [[ -z "$pid" ]] || { echo "$pid"; return 0; }
     done
     return 1
 }
@@ -112,120 +160,180 @@ ended() {
     return 1
 }
 
-# Fails if the app is in use. The app decides, so input cannot be shared meanwhile.
 stop_app() {
     local pid verb=quit
     [[ -n "$now" ]] && verb=quitnow
-    for pid in $(pids); do
-        if ! request "$verb" "$pid" && kill -0 "$pid" 2>/dev/null; then
-            # In use, stuck, or a version that does not know requests.
-            [[ -z "$now" ]] && lsof -a -nP -p "$pid" -iTCP -sTCP:ESTABLISHED >/dev/null 2>&1 && return 1
-            kill "$pid" 2>/dev/null
-        fi
-        ended "$pid" 10 || { kill -9 "$pid" 2>/dev/null; ended "$pid" 5; }
-    done
-    return 0
+    pid=$(installed_pid) || return 1
+    if [[ -n "$pid" ]]; then
+        request "$verb" "$pid" && ended "$pid" 10 || return 1
+    fi
+    no_app
 }
 
-# Succeeds if the new app still runs and answers after half a minute.
+# 0 = healthy or clean exit, 1 = failed, 2 = inconclusive. Keep the clean
+# exit marker in place through both the observation period and the UI check.
 works() {
-    local pid alive
-    pids >/dev/null || launch || return 1
-    pid=$(pids | head -n 1)
-    [[ -n "$pid" ]] || return 1
-    ended "$pid" 3 && return 1
+    local pid alive current result=0
+    pid=$(installed_pid) || return 2
+    [[ -n "$pid" ]] || pid=$(launch) || return $?
     alive="$requests/alive.$pid"
-    : > "$alive"
-    if ended "$pid" 27; then
-        # The app removes the file when the user quits it.
-        ! rm "$alive" 2>/dev/null
-        return
-    fi
-    rm -f "$alive"
-    request check "$pid"
-}
-
-# Keeps the new app if it works. Otherwise goes back to the previous one.
-confirm_build() {
-    local commit=$1 short=${1:0:7} pid
-    if works; then
-        put installed "$commit"
-        drop installing
-        rm -rf "$old"
-        clear_build
-        say "Installed and launched $short."
-        return
-    fi
-    put failed "$commit"
-    for pid in $(pids); do kill -9 "$pid" 2>/dev/null; ended "$pid" 5; done
-    if [[ ! -d "$old" ]]; then
-        drop installing
-        say "Update $short did not work, and there is no previous app."
-        return
-    fi
-    if ! { rm -rf "$app" && mv "$old" "$app"; }; then
-        say "Update $short did not work, and the previous app could not be put back yet."
-        return
-    fi
-    if launch; then say "Update $short did not work; went back to the previous app."
-    else say "Update $short did not work; the previous app is back but did not start."; fi
-    drop installing
-}
-
-# Finishes or undoes an install that was cut short. `installing` holds its commit
-# from before the app is asked to quit until the new one is confirmed.
-restore_app() {
-    local commit restored=
-    [[ -d "$staged" ]] || drop staged
-    if [[ ! -d "$app" && -d "$old" ]]; then
-        mv "$old" "$app" || { say 'Update stopped: could not put the previous app back.'; return 1; }
-        restored=1
-        say 'Put the previous app back after an interrupted update.'
-    fi
-    commit=$(get installing)
-    [[ -n "$commit" ]] || return 0
-    [[ -d "$app" ]] || { drop installing; return 0; }
-    if [[ ! -d "$staged" ]]; then
-        # Without a previous copy, a failed commit has already been undone.
-        if [[ -z "$restored" ]] && [[ "$(get failed)" != "$commit" || -d "$old" ]]; then
-            confirm_build "$commit"
-            return 0
+    : > "$alive" || return 2
+    if ended "$pid" 30; then
+        [[ ! -e "$alive" ]] && return 0
+        result=1
+    elif ! current=$(installed_pid) || [[ "$current" != "$pid" ]]; then
+        result=2
+    else
+        request check "$pid" || result=$?
+        if ! kill -0 "$pid" 2>/dev/null; then
+            [[ ! -e "$alive" ]] && return 0
+            result=1
+        elif ! current=$(installed_pid) || [[ "$current" != "$pid" ]]; then
+            result=2
         fi
-        put failed "$commit"
     fi
-    pids >/dev/null || launch
-    drop installing
-    return 0
+    rm -f "$alive" || return 2
+    return "$result"
+}
+
+repair_login() {
+    local login="$HOME/Library/LaunchAgents/com.switchboard.login.plist" args target temp
+    [[ -x "$app/Contents/MacOS/Switchboard" && -f "$login" && ! -L "$login" ]] || return 0
+    [[ "$(plutil -extract Label raw "$login")" == com.switchboard.login ]] || return 0
+    args=$(plutil -extract ProgramArguments json "$login") || return 1
+    target=$(plutil -extract ProgramArguments.0 raw "$login") || return 1
+    if [[ "$target" == /usr/bin/open ]]; then
+        target=$(plutil -extract ProgramArguments.3 raw "$login") || return 1
+        [[ "$target" == "$repo"/target/*/Switchboard.app &&
+           "$(plutil -extract ProgramArguments.1 raw "$login")" == -g &&
+           "$(plutil -extract ProgramArguments.2 raw "$login")" == -a &&
+           "$(plutil -extract ProgramArguments.4 raw "$login")" == --args &&
+           "$(plutil -extract ProgramArguments raw "$login")" == 6 &&
+           "$(plutil -extract ProgramArguments.5 raw "$login")" == --minimized ]] || return 0
+    else
+        [[ "$target" == "$repo"/target/*/[Ss]witchboard &&
+           "$(plutil -extract ProgramArguments raw "$login")" == 2 &&
+           "$(plutil -extract ProgramArguments.1 raw "$login")" == --minimized ]] || return 0
+    fi
+    [[ "$target" != */../* ]] || return 0
+    temp=$(mktemp "$login.XXXXXXXX") || return 1
+    cp "$login" "$temp" &&
+        plutil -replace ProgramArguments -json '["/usr/bin/open","-g","-a","","--args","--minimized"]' "$temp" &&
+        plutil -replace ProgramArguments.3 -string "$app" "$temp" &&
+        [[ -f "$login" && "$(plutil -extract ProgramArguments json "$login")" == "$args" ]] &&
+        mv -f "$temp" "$login" || { rm -f "$temp"; return 1; }
+}
+
+# Persist rollback before moving either copy. When previous.app is gone,
+# the original is already back in place and only its health check remains.
+resume_rollback() {
+    local commit=$1 short=${1:0:7} mode
+    mode=$(get rollback) && put failed "$commit" || return 1
+    if [[ ! -d "$app" && ! -d "$old" ]]; then mode=first; fi
+    if [[ -d "$old" || "$mode" == first ]]; then
+        stop_app || { say "Recovery required for $short. Quit Switchboard to finish rollback."; return; }
+        if [[ -d "$app" ]]; then
+            rm -rf -- "$state/rejected.app" && mv "$app" "$state/rejected.app" || return 1
+        fi
+        if [[ "$mode" == first ]]; then
+            drop installed && drop installing && drop rollback &&
+                say "Recovery required. $short failed and no previous app exists."
+            return
+        fi
+        mv "$old" "$app" || return 1
+    fi
+    if [[ ! -d "$app" ]] || ! works; then
+        say "Recovery required after $short. Check the previous app before retrying."
+        return
+    fi
+    drop installing && drop rollback && say "Rolled back $short. The previous app passed its health check."
+}
+
+confirm_build() {
+    local commit=$1 short=${1:0:7} mode=first
+    local health=0
+    works || health=$?
+    if [[ "$health" == 2 ]]; then
+        say "Verification of $short deferred. Waiting for a single installed copy."
+        return
+    fi
+    if [[ "$health" == 0 ]]; then
+        put installed "$commit" || return 1
+        if [[ "$(get failed)" == "$commit" ]]; then drop failed || return 1; fi
+        drop installing && say "Installed $short and verified startup." && repair_login
+        return
+    fi
+    [[ ! -d "$old" ]] || mode=restore
+    put rollback "$mode" && resume_rollback "$commit"
+}
+
+restore_app() {
+    local commit
+    commit=$(get installing) || return 1
+    if [[ -z "$commit" ]]; then
+        [[ ! -f "$state/installing" ]] || return 1
+        drop preparing && drop rollback || return 1
+        if [[ ! -d "$app" && -d "$old" ]]; then
+            no_app && mv "$old" "$app" && drop installed &&
+                say 'Restored a previous app after finding an empty install directory.' || return 1
+        fi
+        return 0
+    fi
+    [[ "$commit" =~ ^[a-f0-9]{40}$ ]] || return 1
+    if [[ -f "$state/rollback" ]]; then resume_rollback "$commit"; return; fi
+    if [[ "$(get preparing)" == "$commit" || -d "$staged" ]]; then
+        if [[ ! -d "$app" && -d "$old" ]]; then
+            no_app && mv "$old" "$app" || return 1
+        fi
+        if [[ -d "$app" ]]; then
+            local health=0
+            works || health=$?
+            if [[ "$health" == 2 ]]; then
+                say 'Restored app verification deferred. Quit other copies of Switchboard.'
+                return
+            elif [[ "$health" != 0 ]]; then
+                say 'Recovery required. Restored app did not respond.'
+                return
+            fi
+        fi
+        if [[ ! -d "$staged" ]]; then drop staged && drop staged.sha256 || return 1; fi
+        drop installing && drop preparing && say "Interrupted before installing ${commit:0:7}. Source will be checked again."
+        return
+    fi
+    drop staged && drop staged.sha256 || return 1
+    if [[ -d "$app" && "$(get installed)" == "$commit" ]]; then
+        drop installing && say "Finished recording verified install ${commit:0:7}."
+        return
+    fi
+    if [[ ! -d "$app" || "$(get failed)" == "$commit" ]]; then
+        local mode=restore
+        if [[ ! -d "$app" && ! -d "$old" ]]; then mode=first; fi
+        put rollback "$mode" && resume_rollback "$commit"
+        return
+    fi
+    confirm_build "$commit"
 }
 
 install_build() {
-    local commit short other
-    commit=$(get staged)
-    [[ -n "$commit" && -d "$staged" ]] || return 0
-    short=${commit:0:7}
-    other=$(elsewhere)
-    [[ -z "$other" ]] || { say "Update $short is ready. It installs once you quit the copy running from $other."; return; }
-    # From here on, `failed` means that this install was given up.
-    drop failed
-    put installing "$commit"
+    local commit=$1 short=${1:0:7}
+    valid_stage "$commit" || return 0
+    current_head "$commit" || { say "Staged $short is waiting for clean, matching main."; return; }
+    installed_pid >/dev/null || { say "Staged $short is waiting for other Switchboard copies to quit."; return; }
+    # A missing stage before the backup move cannot be the installed candidate.
+    put preparing "$commit" && put installing "$commit" || return 1
     if ! stop_app; then
-        drop installing
-        say "Update $short is ready. It installs when Switchboard is not in use."
+        drop installing && drop preparing && say "Staged $short is waiting for Switchboard to acknowledge quit and exit."
         return
     fi
-    mkdir -p "$(dirname "$app")"
-    # The previous copy is only removed while there is an app to take its place.
-    if ! { [[ ! -d "$app" ]] || { rm -rf "$old" && mv "$app" "$old"; }; } || ! mv "$staged" "$app"; then
-        [[ ! -d "$app" && -d "$old" ]] && mv "$old" "$app"
-        put failed "$commit"
-        drop staged
-        [[ -d "$app" ]] && launch
-        drop installing
-        say "Update $short could not be installed; the current app stays."
+    if [[ "$(get failed)" == "$commit" ]]; then drop failed || return 1; fi
+    if ! { current_head "$commit" && valid_stage "$commit" && no_app &&
+        { [[ ! -d "$app" ]] || { rm -rf -- "$old" && mv "$app" "$old"; }; } &&
+        drop preparing && no_app && mv "$staged" "$app"; }; then
+        say "Interrupted while installing $short." || true
+        restore_app
         return
     fi
-    drop staged
-    confirm_build "$commit"
+    drop staged && drop staged.sha256 && confirm_build "$commit"
 }
 
 turn_on() {
@@ -245,7 +353,9 @@ turn_on() {
 
 # In a function, so a pull can replace this file while it runs.
 main() {
-    mkdir -p "$state"
+    cd "$(dirname "$0")/.." || return 1
+    repo=$PWD
+    mkdir -p "$state" || return 1
     case "${1:-}" in
         --install) turn_on; return ;;
         --uninstall)
@@ -260,9 +370,16 @@ main() {
     # shlock ignores a lock whose process is gone.
     if ! shlock -f "$state/lock" -p $$; then echo 'An update is already running.'; return; fi
     trap 'rm -f "$state/lock"' EXIT
-    restore_app || return 1
-    update_source
-    install_build
+    mkdir -p "$(dirname "$app")" || return 1
+    local volume
+    volume=$(stat -f %d "$state") || return 1
+    if [[ "$volume" != "$(stat -f %d "$(dirname "$app")")" ]]; then
+        say 'Recovery required. Updates need the app and backup on the same volume.'
+        return 0
+    fi
+    if [[ -f "$state/installing" ]]; then restore_app; return; fi
+    restore_app && repair_login && update_source
 }
-main "$@"
-exit
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@" || { say "Update stopped. Check update.log and recovery files."; exit 1; }
+fi
