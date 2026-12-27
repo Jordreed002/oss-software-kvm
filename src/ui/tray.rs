@@ -1,9 +1,10 @@
 //! Tray / menu bar icon. Shows the connection state at a glance and offers the
 //! main actions. Icons come from assets/tray (see its README).
 
+use super::recovery::{self, Action as Connection, Prompt};
 use crate::core::engine::{Phase, Snapshot, Tone};
 use eframe::egui;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
@@ -166,6 +167,7 @@ fn light_taskbar() -> bool {
 pub enum Action {
     Show,
     Toggle,
+    Connection(Connection),
     /// Keep the pointer on this computer, or let it cross again.
     StayHere(bool),
     Disconnect,
@@ -177,8 +179,19 @@ enum Event {
     Click,
 }
 
+#[derive(PartialEq, Eq)]
+struct MenuState {
+    label: &'static str,
+    enabled: bool,
+    action: Option<Connection>,
+    secondary_label: &'static str,
+    secondary: Option<Connection>,
+    secondary_enabled: bool,
+}
+
 pub struct Tray {
     icon: TrayIcon,
+    restore: Arc<dyn Fn() + Send + Sync>,
     show: MenuItem,
     share: MenuItem,
     stay: CheckMenuItem,
@@ -191,7 +204,7 @@ pub struct Tray {
     quit: MenuItem,
     events: mpsc::Receiver<Event>,
     shown: Option<(State, bool, f32)>,
-    menu_state: Option<(&'static str, bool, bool)>,
+    menu_state: Option<MenuState>,
     tooltip: String,
     light: bool,
     light_at: Instant,
@@ -237,7 +250,7 @@ impl Tray {
         let icon = builder.build().ok()?;
 
         let (tx, events) = mpsc::channel();
-        let restore = std::sync::Arc::new(restore);
+        let restore = Arc::new(restore);
         {
             let (tx, ctx, restore, show_id) =
                 (tx.clone(), ctx.clone(), restore.clone(), show.id().clone());
@@ -250,7 +263,7 @@ impl Tray {
             })));
         }
         {
-            let ctx = ctx.clone();
+            let (ctx, restore) = (ctx.clone(), restore.clone());
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -267,6 +280,7 @@ impl Tray {
 
         Some(Tray {
             icon,
+            restore,
             status,
             update_item,
             last_update: String::new(),
@@ -286,13 +300,21 @@ impl Tray {
         })
     }
 
+    pub fn restore(&self) {
+        (self.restore)();
+    }
+
     /// Mirror the engine state: icon, tooltip and which menu items apply.
-    pub fn update(&mut self, s: &Snapshot, scale: f32, update: Option<&str>) {
+    pub fn update(&mut self, s: &Snapshot, prompt: &Prompt, scale: f32, update: Option<&str>) {
         if self.light_at.elapsed() > Duration::from_secs(3) {
             self.light = light_taskbar();
             self.light_at = Instant::now();
         }
-        let state = State::of(s);
+        let state = if prompt.action == Some(Connection::Firewall) {
+            State::Attention
+        } else {
+            State::of(s)
+        };
         let key = (state, self.light, scale);
         if self.shown != Some(key) {
             let (bytes, px_scale) = icon_png(state, self.light, scale);
@@ -319,14 +341,26 @@ impl Tray {
                     _ => format!("Connected to {name}"),
                 }
             }
-            Phase::Listening => "Waiting for the other computer".to_owned(),
-            Phase::Connecting => "Connecting…".to_owned(),
-            Phase::Confirm(_) | Phase::Approved => "Pairing…".to_owned(),
-            Phase::Idle => "Not connected".to_owned(),
+            _ if s.remembered => {
+                format!("{} · {}", super::connection::paired_name(s), prompt.reason)
+            }
+            _ => prompt.reason.to_owned(),
         };
-        if s.stay_here {
+        if s.stay_here && super::connected(s.phase) {
             status.push_str(" · Edges paused");
         }
+        if s.reconnecting
+            && s.saved_route.is_some()
+            && matches!(
+                s.recovery,
+                None | Some(crate::core::engine::Recovery::Unanswered)
+            )
+            && (s.phase != Phase::Listening || s.saved_route.is_some_and(|link| link.listening))
+            && prompt.action != Some(Connection::Firewall)
+        {
+            status.push_str(" · If disconnected there too, choose Reconnect there");
+        }
+        let tooltip = format!("Switchboard · {status}");
         if status != self.status_text {
             self.status.set_text(&status);
             self.status_text = status;
@@ -348,35 +382,40 @@ impl Tray {
             self.last_update = update;
         }
 
-        let tooltip = format!("Switchboard · {}", s.status);
         if tooltip != self.tooltip {
             let _ = self.icon.set_tooltip(Some(&tooltip));
             self.tooltip = tooltip;
         }
 
         let handoff = matches!(s.phase, Phase::Sending(_) | Phase::Receiving(_));
-        let menu = (
-            match s.phase {
+        let secondary = prompt.alternative(s);
+        let menu = MenuState {
+            label: match s.phase {
                 Phase::Sending(_) => "Return here",
                 Phase::Receiving(_) => "Stop receiving",
-                _ => "Share input",
+                _ => prompt.action.map_or("Share input", Connection::label),
             },
-            handoff
-                || (s.phase == Phase::Ready
-                    && !s.arranging
-                    && !s.peer_locked
-                    && !s.local_locked
-                    && s.permitted),
-            s.phase != Phase::Idle && !handoff,
-        );
+            enabled: prompt.action.is_some() || handoff || s.can_share(),
+            action: prompt.action,
+            secondary,
+            secondary_label: if let Some(action) = secondary {
+                action.label()
+            } else if s.phase == Phase::Idle {
+                "Disconnect"
+            } else {
+                recovery::stop_label(s)
+            },
+            secondary_enabled: secondary.is_some() || (s.phase != Phase::Idle && !handoff),
+        };
         if self.stay_shown != s.stay_here {
             self.stay.set_checked(s.stay_here);
             self.stay_shown = s.stay_here;
         }
-        if self.menu_state != Some(menu) {
-            self.share.set_text(menu.0);
-            self.share.set_enabled(menu.1);
-            self.disconnect.set_enabled(menu.2);
+        if self.menu_state.as_ref() != Some(&menu) {
+            self.share.set_text(menu.label);
+            self.share.set_enabled(menu.enabled);
+            self.disconnect.set_text(menu.secondary_label);
+            self.disconnect.set_enabled(menu.secondary_enabled);
             self.menu_state = Some(menu);
         }
     }
@@ -387,12 +426,20 @@ impl Tray {
             out.push(match e {
                 Event::Click => Action::Show,
                 Event::Menu(id) if id == *self.show.id() => Action::Show,
-                Event::Menu(id) if id == *self.share.id() => Action::Toggle,
+                Event::Menu(id) if id == *self.share.id() => self
+                    .menu_state
+                    .as_ref()
+                    .and_then(|menu| menu.action)
+                    .map_or(Action::Toggle, Action::Connection),
                 // The menu already flipped its check mark.
                 Event::Menu(id) if id == *self.stay.id() => {
                     Action::StayHere(self.stay.is_checked())
                 }
-                Event::Menu(id) if id == *self.disconnect.id() => Action::Disconnect,
+                Event::Menu(id) if id == *self.disconnect.id() => self
+                    .menu_state
+                    .as_ref()
+                    .and_then(|menu| menu.secondary)
+                    .map_or(Action::Disconnect, Action::Connection),
                 Event::Menu(id) if id == *self.quit.id() => Action::Quit,
                 Event::Menu(_) => continue,
             });

@@ -18,11 +18,12 @@ show the same display map. The screen image stays on each computer.
 4. Drag the other computer on the map to match your desk. Move through an orange
    edge to switch. **Press Esc on the sending keyboard to return.**
 
-Each computer remembers one pairing. **Disconnect** ends the connection and
-stops automatic retries on that computer. It keeps the pairing for later.
-To replace a paired computer, disconnect, then choose **Forget paired
-computer…** and confirm. If a pairing has been lost on one side, clear the
-old pairing on the other computer before comparing a fresh code.
+Each computer remembers one pairing. **Disconnect** stops retries on that
+computer, including after restart. It keeps the pairing, the last working
+connection and your display layouts. To replace a computer, disconnect and
+confirm **Forget paired computer…**. This also clears its saved connection and
+layouts on this computer. If one side loses the pairing, forget it on the
+other computer before comparing a fresh code.
 
 ### Permissions and platforms
 
@@ -65,6 +66,20 @@ edge and scroll over it to resize it on the map. **Undo last move** reverses
 the most recent local edit. **Reset layout** restores a side-by-side layout.
 Changes are shared and saved for the pair. Use **Arrange displays** to change
 monitor positions within one computer's operating system.
+
+Use **Save layout…** to name a setup such as *Desk* or *Laptop*. Each pair
+can have up to 16 names of 40 characters each on this computer. To switch,
+choose **Apply layout**, preview the arrangement, then confirm **Apply layout**.
+Only the applied arrangement goes to the other computer. **Undo last move**
+restores the previous arrangement. Removing a saved layout leaves the live
+map in place.
+
+After the displays settle, Switchboard offers a preview if exactly one saved
+layout matches both desktops and it differs from the current map. A match
+uses screen sizes, positions and primary displays. Nothing applies on its own.
+If you unplug a monitor, you can preview an adjusted layout. Save it under a
+new name to keep the original setup. Return input to the local computer before
+editing. If a display group disappears, input stays local until it returns.
 
 - **Identify displays** shows temporary numbers on this computer's monitors.
   On Wayland or when overlays are unavailable, use the map and resolutions.
@@ -113,17 +128,28 @@ control direction, paused crossings and latest local updater message. Use
 
 ## Recover a connection
 
-A connection that was active at exit resumes on the next launch. After a
-network failure, retries wait 2, 5, 10, 30 and then 60 seconds. Incompatible
-versions wait a minute. **Retry now** skips a wait. **Change network** stops
-retries and opens manual setup. **Disconnect** cancels automatic reconnection.
+After **Disconnect**, choose **Reconnect** on the home screen or in the tray
+or menu bar. If you disconnected both computers, choose it on both. Each
+resumes its previous role for up to two minutes. **Cancel** stops the attempt.
+Automatic retries resume only after the paired computer connects successfully.
 
-Switchboard follows the selected adapter when its address changes. A waiting
-paired computer advertises availability without its name during automatic
-reconnect. Nearby addresses are hints. The stored pairing must authenticate
-before a replacement address is remembered. When multiple networks are
-possible, use **Manual setup** to select the right one. **Show VPN and virtual
-networks** reveals adapters hidden from the default list.
+If an older installation has no saved role, choose **Wait for the other
+computer** on one side and **Connect** on the other. A paired computer
+announces its availability without its name. Use **Manual setup** to select
+a nearby computer or enter a different private address. Switchboard checks
+the saved pairing before it remembers a replacement address.
+
+A connection active at exit resumes on launch. After a network failure,
+automatic retries wait 2, 5, 10, 30 and then 60 seconds. **Retry now** skips a
+wait. Incompatible versions retry once a minute.
+
+- Use **Choose network** if the saved adapter is missing or its new address
+  is ambiguous. **Show VPN and virtual networks** reveals hidden adapters.
+- **Review firewall** opens local network settings when incoming traffic
+  appears restricted.
+- **Choose another address** keeps the pairing if a different computer
+  answers. Check the address on the computer you meant to reach.
+- **Open update guide** explains how to update incompatible installations.
 
 - **Connection health** or **Settings → Updates & diagnostics** shows build
   versions when available, the last interruption, connection time,

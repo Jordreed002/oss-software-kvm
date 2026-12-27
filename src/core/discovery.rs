@@ -131,11 +131,13 @@ pub fn listener_address(ips: &[Address], saved: Ipv4Addr, adapter: &str) -> Opti
     {
         return Some(a.ip);
     }
-    if let Some(a) = ips
-        .iter()
-        .find(|a| !adapter.is_empty() && a.name == adapter)
-    {
-        return Some(a.ip);
+    if !adapter.is_empty() {
+        // One adapter can have several private subnets. After an address
+        // change only follow it when there is exactly one possible address.
+        let mut matching = ips.iter().filter(|a| a.name == adapter);
+        if let Some(first) = matching.next() {
+            return matching.next().is_none().then_some(first.ip);
+        }
     }
     if !adapter.is_empty() && is_virtual(adapter) {
         return None;

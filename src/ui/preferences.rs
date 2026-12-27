@@ -81,10 +81,10 @@ impl App {
                         self.network_picker(ui, s, p);
                         ui.add_space(12.0);
                         heading(ui, "Automatic reconnect");
-                        caption(ui, p, if connected(s.phase) || s.reconnecting {
-                            "Switchboard remembers this connection and looks for your paired computer after a network change. Disconnect stops automatic retries."
+                        caption(ui, p, if connected(s.phase) || (s.reconnecting && s.reconnect_until.is_none()) {
+                            "Switchboard retries after interruptions. Disconnect stops retries and keeps your pairing."
                         } else {
-                            "Connect once to enable automatic reconnect. Switchboard verifies the saved pairing before accepting a new address."
+                            "Automatic retries start after a successful connection. Switchboard checks the pairing before saving a new address."
                         });
                         ui.add_space(12.0);
                         self.firewall_card(ui, p, true);

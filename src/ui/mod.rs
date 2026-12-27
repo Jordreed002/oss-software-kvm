@@ -5,6 +5,7 @@ mod connection;
 mod diagnostics;
 mod map;
 mod preferences;
+mod recovery;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -95,6 +96,7 @@ struct App {
     local: Option<Ipv4Addr>,
     peer: String,
     manual: bool,
+    network_first: bool,
     pairing_clipboard: ClipboardMode,
     page: Page,
     health_ack: u64,
@@ -152,6 +154,7 @@ impl App {
             ),
             peer: s.peer_address.clone(),
             manual: false,
+            network_first: false,
             pairing_clipboard: ClipboardMode::Off,
             page: Page::General,
             health_ack: 0,
@@ -361,7 +364,6 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx().send_viewport_cmd(Self::background_window());
         }
-        self.watch_firewall(ui.ctx(), &s);
         self.body(ui, &s);
     }
 
@@ -394,7 +396,7 @@ impl App {
 
     fn background(&mut self, ctx: &egui::Context, s: &Snapshot) {
         use egui::ViewportCommand as Window;
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| !i.focused || i.viewport().visible() == Some(false)) {
             self.map.cancel(&self.engine);
         }
         if s.closing {
@@ -439,22 +441,50 @@ impl App {
             if connected(s.phase) {
                 self.peer.clone_from(&s.peer_address);
                 self.manual = false;
+                self.network_first = false;
             }
         }
+        self.watch_firewall(ctx, s);
         if self.updates.stale() {
             self.updates.refresh();
         }
+        let prompt = self.prompt(s);
         if let Some(tray) = self.tray.as_mut() {
             ctx.request_repaint_after(Duration::from_secs(60));
-            tray.update(s, ctx.pixels_per_point(), self.updates.latest.as_deref());
-            for action in tray.poll() {
+            // Resolve queued clicks against the labels the user actually saw.
+            let actions = tray.poll();
+            tray.update(
+                s,
+                &prompt,
+                ctx.pixels_per_point(),
+                self.updates.latest.as_deref(),
+            );
+            for action in actions {
                 match action {
                     tray::Action::Show => {
                         ctx.send_viewport_cmd(Window::Visible(true));
                         ctx.send_viewport_cmd(Window::Minimized(false));
                         ctx.send_viewport_cmd(Window::Focus);
                     }
-                    tray::Action::Toggle => self.engine.send(Command::Toggle),
+                    tray::Action::Connection(action) => {
+                        use recovery::Action::*;
+                        if prompt.action != Some(action) && prompt.alternative(s) != Some(action) {
+                            continue;
+                        }
+                        self.perform(s, action);
+                        if !matches!(action, Retry | Reconnect)
+                            && (action != Guide || self.updates.guide_failed())
+                        {
+                            if let Some(tray) = &self.tray {
+                                tray.restore();
+                            }
+                            ctx.send_viewport_cmd(Window::Visible(true));
+                            ctx.send_viewport_cmd(Window::Minimized(false));
+                            ctx.send_viewport_cmd(Window::Focus);
+                        }
+                    }
+                    tray::Action::Toggle if connected(s.phase) => self.engine.send(Command::Toggle),
+                    tray::Action::Toggle => (),
                     tray::Action::StayHere(on) => self.engine.send(Command::StayHere(on)),
                     tray::Action::Disconnect => self.engine.send(Command::Disconnect),
                     tray::Action::Quit => {
@@ -552,8 +582,7 @@ impl App {
                 Phase::Receiving(_) => "Stop receiving",
                 _ => "Share input",
             };
-            let allowed =
-                handoff || (!s.arranging && !s.local_locked && !s.peer_locked && s.permitted);
+            let allowed = handoff || s.can_share();
             if wide(ui, allowed, primary(label, p)).clicked() && self.settled() {
                 self.engine.send(Command::Toggle);
             }
@@ -600,9 +629,9 @@ impl App {
             if wide(ui, !handoff, Button::new("Disconnect")).clicked() && self.settled() {
                 self.engine.send(Command::Disconnect);
             }
-        } else if !s.peer_name.is_empty() && s.remembered {
+        } else if self.manual && s.remembered {
             heading(ui, "Paired computer");
-            ui.label(&s.peer_name);
+            ui.label(connection::paired_name(s));
         }
         ui.separator();
         if quiet(ui, "Connection health").clicked() {
@@ -613,11 +642,13 @@ impl App {
                 caption(
                     ui,
                     p,
-                    "Forget this pairing? You’ll compare a new code next time.",
+                    "Forget this computer and delete its saved layouts? You’ll need to pair again.",
                 );
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Forget").color(p.danger)).clicked() {
                         self.peer.clear();
+                        self.manual = false;
+                        self.network_first = false;
                         self.confirm_forget = false;
                         self.engine.send(Command::Forget);
                     }
@@ -632,19 +663,15 @@ impl App {
     }
 
     fn status_box(&self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
-        let title = match s.phase {
-            Phase::Ready | Phase::Sending(_) | Phase::Receiving(_) => s
-                .peer
+        let prompt = self.prompt(s);
+        let title = if connected(s.phase) {
+            s.peer
                 .as_ref()
                 .map(|m| m.name.as_str())
                 .filter(|n| !n.is_empty())
-                .unwrap_or("Connected"),
-            Phase::Connecting | Phase::Listening if s.reconnecting => "Reconnecting",
-            Phase::Listening => "Visible nearby",
-            Phase::Connecting => "Connecting",
-            Phase::Confirm(_) => "Compare the code",
-            Phase::Approved => "Waiting for approval",
-            Phase::Idle => "Not connected",
+                .unwrap_or("Connected")
+        } else {
+            prompt.reason
         };
         Frame::new()
             .fill(p.card)
@@ -657,17 +684,42 @@ impl App {
                 ui.horizontal(|ui| {
                     dot(
                         ui,
-                        theme::tone(p, s.tone),
+                        if prompt.action == Some(recovery::Action::Firewall) {
+                            p.seam
+                        } else {
+                            theme::tone(p, s.tone)
+                        },
                         matches!(
                             s.phase,
                             Phase::Listening | Phase::Connecting | Phase::Approved
                         ),
                     );
-                    ui.add(
-                        egui::Label::new(RichText::new(title).font(theme::strong(14.0))).truncate(),
-                    );
+                    ui.add(if connected(s.phase) {
+                        egui::Label::new(RichText::new(title).font(theme::strong(14.0))).truncate()
+                    } else {
+                        egui::Label::new(RichText::new(title).font(theme::strong(14.0))).wrap()
+                    });
                 });
-                caption(ui, p, &s.status);
+                if let Some(until) = s.reconnect_until {
+                    let seconds = until
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f32()
+                        .ceil() as u64;
+                    caption(
+                        ui,
+                        p,
+                        &format!("Stops in {}:{:02}", seconds / 60, seconds % 60),
+                    );
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                } else if !connected(s.phase)
+                    && (s.recovery.is_some()
+                        || s.reconnecting
+                        || prompt.action == Some(recovery::Action::Firewall))
+                {
+                    caption(ui, p, "Input stays on this computer.");
+                } else {
+                    caption(ui, p, &s.status);
+                }
                 if !s.permitted {
                     if cfg!(target_os = "macos") {
                         if ui.link("Review input permissions").clicked() {

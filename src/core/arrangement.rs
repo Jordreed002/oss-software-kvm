@@ -447,7 +447,13 @@ pub fn snap(
 pub fn initial_doc(local: &Machine, remote: &Machine, author: u64) -> Doc {
     let lp = default_placement(local);
     let scale = remote.scale_hint;
-    let right = world(local, &lp).iter().fold(f64::MIN, |m, r| m.max(r.x1));
+    // A laptop can reconnect while the dock is still enumerating screens.
+    // Avoid creating an unbounded offset for an empty display group.
+    let right = world(local, &lp)
+        .iter()
+        .map(|r| r.x1)
+        .reduce(f64::max)
+        .unwrap_or(0.0);
     let mid = world(local, &lp)
         .iter()
         .find(|_| true)
