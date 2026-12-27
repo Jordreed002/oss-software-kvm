@@ -42,6 +42,24 @@ fn commit(dir: &Path, file: &str) -> Option<String> {
 }
 
 impl Updates {
+    pub fn open_guide(&mut self) {
+        self.guide_error = !platform::open_update_guide();
+    }
+
+    pub fn guide_failed(&self) -> bool {
+        self.guide_error
+    }
+
+    pub fn guide_notice(&self, ui: &mut Ui, p: &theme::Palette) {
+        if self.guide_error {
+            caption(
+                ui,
+                p,
+                "Couldn’t open the browser. See Updating Switchboard in the project README.",
+            );
+        }
+    }
+
     pub fn stale(&self) -> bool {
         self.checked
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
@@ -191,16 +209,10 @@ impl App {
                 env!("CARGO_PKG_VERSION")
             ));
         }
-        if ui.link("Open update guide on GitHub").clicked() {
-            self.updates.guide_error = !platform::open_update_guide();
+        if ui.link("Open update guide").clicked() {
+            self.updates.open_guide();
         }
-        if self.updates.guide_error {
-            caption(
-                ui,
-                p,
-                "Couldn’t open the browser. See Updating Switchboard in the project README.",
-            );
-        }
+        self.updates.guide_notice(ui, p);
     }
 
     pub(super) fn diagnostics(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {

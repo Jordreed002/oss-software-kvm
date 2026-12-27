@@ -1,7 +1,8 @@
 //! Each computer keeps its OS display layout. Only the peer group moves.
-//! Testing an edge and dragging a group both suspend automatic handoff.
+//! Editing the layout and testing edges suspend automatic handoff.
 
 mod identify;
+mod presets;
 mod preview;
 #[cfg(test)]
 mod tests;
@@ -107,6 +108,7 @@ impl Group<'_> {
 #[derive(Default)]
 pub struct Map {
     action: Action,
+    epoch: u64,
     identify_until: Option<Instant>,
 }
 
@@ -116,9 +118,17 @@ enum Action {
     Idle,
     Drag(Drag),
     Test(u64),
+    Layout(presets::Editor),
+}
+
+impl Action {
+    fn inspecting_edges(&self) -> bool {
+        matches!(self, Self::Test(_)) || matches!(self, Self::Layout(editor) if editor.previewing())
+    }
 }
 
 struct Drag {
+    epoch: u64,
     view: View,
     origin: Pos2,
     start: Placement,
@@ -150,9 +160,14 @@ impl Map {
         editable: bool,
         peer_name: Option<&str>,
     ) {
+        self.epoch = s.layout_epoch;
         let focused = ui.input(|i| i.focused && i.viewport().visible() != Some(false));
-        let editable = editable && focused && !s.local_locked;
-        if !editable || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let mut editable = editable
+            && focused
+            && !s.local_locked
+            && !s.peer_locked
+            && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !editable {
             self.cancel(engine);
         }
 
@@ -172,34 +187,82 @@ impl Map {
             || match &self.action {
                 Action::Idle => false,
                 Action::Test(id) => *id != peer.id || s.seams.is_empty(),
-                Action::Drag(d) => d.start != rp,
+                Action::Drag(d) => d.epoch != s.layout_epoch || d.start != rp,
+                Action::Layout(editor) => !editor.current(s),
             }
         {
+            if matches!(self.action, Action::Layout(_) | Action::Drag(_)) {
+                let draft = match &self.action {
+                    Action::Layout(editor) => editor.draft(),
+                    _ => None,
+                };
+                engine.send(Command::LayoutInterrupted {
+                    peer: peer.id,
+                    draft,
+                });
+            }
             self.cancel(engine);
+            editable = false;
         }
-        let local = Group {
-            machine: &s.local,
-            placement: lp,
-            numbers: display_numbers(&s.local.displays),
-            name: nonempty(&s.local.name, "This computer"),
-            remote: false,
-        };
-        let remote = Group {
-            machine: peer,
-            placement: match &self.action {
-                Action::Drag(drag) => drag.preview,
-                _ => rp,
-            },
-            numbers: display_numbers(&peer.displays),
-            name: nonempty(peer_name.unwrap_or(&peer.name), "Other computer"),
-            remote: true,
-        };
         let p = theme::palette(ui.ctx());
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.toolbar(ui, s, editable && has_displays, peer.id, engine);
+                // A click closing the editor must never also move the map.
+                if let Action::Layout(editor) = &mut self.action {
+                    editable = false;
+                    if editor.show(ui, s, engine) {
+                        self.cancel(engine);
+                    }
+                } else {
+                    if let Some(notice) = &s.interrupted_layout {
+                        ui.horizontal_wrapped(|ui| {
+                            let message = if notice.draft.is_some() {
+                                "Layout wasn’t saved. Check the displays and reopen Save layout to continue."
+                            } else {
+                                "Layout edit cancelled. Check the current map and try again."
+                            };
+                            ui.colored_label(p.danger, message);
+                            if ui.small_button("Dismiss").clicked() {
+                                engine.send(Command::DismissLayoutNotice);
+                            }
+                        });
+                    }
+                    self.toolbar(ui, s, editable && has_displays, peer.id, engine);
+                }
+                let preview_doc = match &self.action {
+                    Action::Layout(editor) => editor.preview(s),
+                    _ => None,
+                };
+                let (lp, rp) = if let Some(preview) = preview_doc {
+                    let (Some(&here), Some(&there)) =
+                        (preview.placement(s.local.id), preview.placement(peer.id))
+                    else {
+                        self.cancel(engine);
+                        return;
+                    };
+                    (here, there)
+                } else {
+                    (lp, rp)
+                };
+                let local = Group {
+                    machine: &s.local,
+                    placement: lp,
+                    numbers: display_numbers(&s.local.displays),
+                    name: nonempty(&s.local.name, "This computer"),
+                    remote: false,
+                };
+                let remote = Group {
+                    machine: peer,
+                    placement: match &self.action {
+                        Action::Drag(drag) => drag.preview,
+                        _ => rp,
+                    },
+                    numbers: display_numbers(&peer.displays),
+                    name: nonempty(peer_name.unwrap_or(&peer.name), "Other computer"),
+                    remote: true,
+                };
                 if let Some(until) = self.identify_until {
                     identify::show(ui, &local, until);
                 }
@@ -218,7 +281,10 @@ impl Map {
 
                 // Preview seams follow the snapped layout, never the raw cursor.
                 let preview_seams;
-                let seams = if matches!(self.action, Action::Drag(_)) {
+                let seams = if let Some(preview) = preview_doc {
+                    preview_seams = arrangement::seams(preview, &s.local, peer);
+                    &preview_seams
+                } else if matches!(self.action, Action::Drag(_)) {
                     let mut preview = doc.clone();
                     if let Some(slot) = preview.placement_mut(peer.id) {
                         *slot = remote.placement;
@@ -228,7 +294,8 @@ impl Map {
                 } else {
                     &s.seams
                 };
-                let testing = matches!(self.action, Action::Test(_));
+                let testing = self.action.inspecting_edges();
+                let editable = editable && !matches!(self.action, Action::Layout(_));
                 let Some((response, painter, color)) =
                     self.canvas(ui, s, p, editable, seams.is_empty())
                 else {
@@ -302,8 +369,19 @@ impl Map {
         editable: bool,
         no_seams: bool,
     ) -> Option<(egui::Response, Painter, Color32)> {
-        let testing = matches!(self.action, Action::Test(_));
-        let (active, hint) = edge_hint(s, no_seams, testing);
+        let testing = self.action.inspecting_edges();
+        let (active, hint) = if matches!(self.action, Action::Layout(_)) {
+            (
+                false,
+                if testing {
+                    "Hover a marked edge to check the crossing. Esc cancels."
+                } else {
+                    "Edge crossing is paused. Press Esc to cancel."
+                },
+            )
+        } else {
+            edge_hint(s, no_seams, testing)
+        };
         let color = if active {
             p.seam
         } else if testing {
@@ -350,9 +428,6 @@ impl Map {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 8.0;
             ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            let button = |label: &'static str| {
-                Button::new(RichText::new(label).size(12.5)).wrap_mode(egui::TextWrapMode::Extend)
-            };
             if ui
                 .add_enabled(idle, button("Identify displays"))
                 .on_hover_text(
@@ -393,6 +468,17 @@ impl Map {
             {
                 engine.send(Command::ResetLayout);
             }
+            // Keep the save and apply controls together at narrow widths.
+            if ui.available_size_before_wrap().x < 194.0 {
+                ui.end_row();
+            }
+            if let Some(editor) = presets::controls(ui, s, idle) {
+                self.identify_until = None;
+                if editor.draft().is_some() && s.interrupted_layout.is_some() {
+                    engine.send(Command::DismissLayoutNotice);
+                }
+                self.set_action(Action::Layout(editor), engine);
+            }
         });
     }
 
@@ -415,6 +501,7 @@ impl Map {
             {
                 self.set_action(
                     Action::Drag(Drag {
+                        epoch: self.epoch,
                         view,
                         origin,
                         start: remote.placement,
@@ -451,7 +538,7 @@ impl Map {
             }
             if released || !response.dragged() {
                 if released && drag.preview != drag.start {
-                    engine.send(Command::PlacePeer(drag.preview));
+                    engine.commit_drag(drag.preview, drag.epoch);
                 }
                 self.set_action(Action::Idle, engine);
             }
@@ -460,11 +547,18 @@ impl Map {
             let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.5 {
                 if let Some(placement) = resize(local, remote, scroll) {
-                    engine.send(Command::PlacePeer(placement));
+                    engine.send(Command::ResizePeer {
+                        placement,
+                        epoch: self.epoch,
+                    });
                 }
             }
         }
     }
+}
+
+fn button(label: &'static str) -> Button<'static> {
+    Button::new(RichText::new(label).size(12.5)).wrap_mode(egui::TextWrapMode::Extend)
 }
 
 /// Resize the peer about its centre and snap the whole group again.

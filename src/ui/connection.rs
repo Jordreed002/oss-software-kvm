@@ -2,6 +2,7 @@
 //! even when discovery is unavailable or a trusted device has changed address.
 use super::*;
 use crate::core::discovery::Address;
+use recovery::Action;
 
 pub(super) fn selected_address(
     addresses: &[Address],
@@ -171,20 +172,26 @@ impl App {
     }
 
     pub(super) fn connection_page(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
+        let separate_setup = self.manual
+            && (s.remembered
+                || self.network_first
+                || matches!(
+                    s.recovery,
+                    Some(engine::Recovery::DifferentPeer | engine::Recovery::AddressChanged)
+                ));
         egui::ScrollArea::vertical()
-            .id_salt(("connection", std::mem::discriminant(&s.phase)))
+            .id_salt((
+                "connection",
+                std::mem::discriminant(&s.phase),
+                separate_setup,
+                self.network_first,
+            ))
             .show(ui, |ui| {
                 Frame::new()
                     .inner_margin(Margin::symmetric(26, 22))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width().min(600.0));
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                        if s.last_failure == Some(engine::INCOMPATIBLE)
-                            && (s.reconnecting || s.status == engine::INCOMPATIBLE)
-                        {
-                            self.update_guide(ui, s, p);
-                            ui.separator();
-                        }
                         match s.phase {
                             Phase::Confirm(code) => {
                                 title(ui, "Compare both screens");
@@ -219,6 +226,8 @@ impl App {
                                     }
                                 });
                             }
+                            Phase::Idle if separate_setup => self.manual_page(ui, s, p),
+                            Phase::Idle if s.remembered => self.paired(ui, s, p),
                             Phase::Idle => self.find_computer(ui, s, p),
                             Phase::Listening | Phase::Connecting | Phase::Approved => {
                                 self.waiting(ui, s, p)
@@ -230,15 +239,58 @@ impl App {
     }
 
     fn find_computer(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
+        let prompt = self.prompt(s);
+        if prompt.action.is_some() {
+            self.guidance(ui, s, p, &prompt);
+            ui.separator();
+        }
         title(ui, "Find a computer");
         ui.label("Open Switchboard on both computers. Choose Make visible on one, then select it on the other.");
         ui.add_space(8.0);
+        self.nearby(ui, s, p);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        heading(ui, "Connect from the other computer");
+        caption(
+            ui,
+            p,
+            "Show this computer’s name on your local network for up to two minutes.",
+        );
+        let button = if s.nearby.is_empty() {
+            primary("Make visible", p)
+        } else {
+            Button::new("Make visible")
+        };
+        if ui.add_enabled(self.local.is_some(), button).clicked() && self.settled() {
+            self.listen();
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        if ui
+            .button(if self.manual {
+                "Hide manual setup"
+            } else {
+                "Manual setup"
+            })
+            .clicked()
+        {
+            self.manual = !self.manual;
+        }
+        if self.manual {
+            self.network_picker(ui, s, p);
+            self.address_entry(ui, s, p);
+            self.firewall_card(ui, p, false);
+        }
+    }
+
+    fn nearby(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
         heading(ui, "Nearby computers");
         if s.nearby.is_empty() {
             let note = if !s.discovery_available {
-                "Discovery is unavailable. Close other copies of Switchboard or enter an address below."
+                "Discovery is unavailable. Close other copies of Switchboard or enter an address manually."
             } else if self.local.is_none() {
-                "No Wi-Fi or Ethernet address found. Check the network or choose another adapter under Manual setup."
+                "No Wi-Fi or Ethernet address found. Check the network or choose another adapter."
             } else {
                 "Looking for computers on this network…"
             };
@@ -278,7 +330,15 @@ impl App {
                                     },
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add(primary("Connect", p)).clicked() && self.settled() {
+                                    if ui
+                                        .add(if s.remembered {
+                                            Button::new("Connect")
+                                        } else {
+                                            primary("Connect", p)
+                                        })
+                                        .clicked()
+                                        && self.settled()
+                                    {
                                         self.connect(ip);
                                     }
                                 });
@@ -296,72 +356,191 @@ impl App {
                 },
             );
         }
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-        heading(ui, "Connect from the other computer");
+    }
+
+    fn address_entry(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
+        heading(ui, "Other computer’s address");
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.peer)
+                    .hint_text("e.g. 192.168.1.20")
+                    .desired_width((ui.available_width() - 112.0).max(130.0))
+                    .margin(Margin::symmetric(8, 6)),
+            );
+            let ip = self
+                .peer
+                .trim()
+                .parse::<Ipv4Addr>()
+                .ok()
+                .filter(|ip| ip.is_private() && !s.addresses.iter().any(|a| a.ip == *ip));
+            let go = ui
+                .add_enabled(ip.is_some(), primary("Connect", p))
+                .clicked()
+                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if let Some(ip) = ip.filter(|_| go && self.settled()) {
+                self.connect(ip);
+            }
+        });
         caption(
             ui,
             p,
-            "Show this computer’s name on your local network for up to two minutes.",
+            "Enter the private IPv4 address shown on the other computer.",
         );
-        let button = if s.nearby.is_empty() {
-            primary("Make visible", p)
-        } else {
-            Button::new("Make visible")
-        };
-        if ui.add_enabled(self.local.is_some(), button).clicked() && self.settled() {
-            if let Some(ip) = self.local {
-                self.remember_addresses();
-                self.engine.send(Command::Listen(ip));
-            }
+    }
+
+    pub(super) fn listen(&mut self) {
+        if let Some(ip) = self.local {
+            self.manual = false;
+            self.network_first = false;
+            self.remember_addresses();
+            self.engine.send(Command::Listen(ip));
         }
-        ui.add_space(8.0);
-        ui.separator();
-        if ui
-            .button(if self.manual {
-                "Hide manual setup"
+    }
+
+    fn manual_page(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
+        ui.horizontal_wrapped(|ui| {
+            if quiet(ui, "Back").clicked() {
+                self.manual = false;
+                self.network_first = false;
+            }
+        });
+        title(
+            ui,
+            if self.network_first {
+                "Choose network"
             } else {
                 "Manual setup"
-            })
-            .clicked()
-        {
-            self.manual = !self.manual;
-        }
-        if self.manual {
+            },
+        );
+        if self.network_first {
             self.network_picker(ui, s, p);
-            heading(ui, "Other computer’s address");
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    TextEdit::singleline(&mut self.peer)
-                        .hint_text("e.g. 192.168.1.20")
-                        .desired_width((ui.available_width() - 112.0).max(130.0))
-                        .margin(Margin::symmetric(8, 6)),
+            if self.local.is_none() {
+                caption(
+                    ui,
+                    p,
+                    "Join the same Wi-Fi or Ethernet network as the other computer.",
                 );
-                let ip = self
-                    .peer
-                    .trim()
-                    .parse::<Ipv4Addr>()
-                    .ok()
-                    .filter(|ip| ip.is_private() && !s.addresses.iter().any(|a| a.ip == *ip));
-                let go = ui
-                    .add_enabled(ip.is_some(), Button::new("Connect"))
-                    .clicked()
-                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                if let Some(ip) = ip.filter(|_| go && self.settled()) {
-                    self.connect(ip);
-                }
-            });
-            caption(
-                ui,
-                p,
-                "Enter the private IPv4 address shown on the other computer.",
-            );
+            }
+            let label = if s.remembered {
+                caption(
+                    ui,
+                    p,
+                    "Wait up to two minutes without sharing this computer’s name.",
+                );
+                Action::Wait.label()
+            } else {
+                caption(
+                    ui,
+                    p,
+                    "Share this computer’s name on this network for up to two minutes.",
+                );
+                "Make visible"
+            };
+            if ui
+                .add_enabled(self.local.is_some(), primary(label, p))
+                .clicked()
+                && self.settled()
+            {
+                self.listen();
+            }
             self.firewall_card(ui, p, false);
+            if s.remembered && ui.link("Enter the other computer’s address").clicked() {
+                self.network_first = false;
+            }
+        } else {
+            self.address_entry(ui, s, p);
+            let wait = if s.remembered {
+                Action::Wait.label()
+            } else {
+                "Make this computer visible…"
+            };
+            if ui.link(wait).clicked() {
+                self.network_first = true;
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            self.nearby(ui, s, p);
+        }
+    }
+
+    fn paired(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
+        let prompt = self.prompt(s);
+        caption(ui, p, "Paired computer");
+        title(ui, paired_name(s));
+        self.guidance(ui, s, p, &prompt);
+    }
+
+    fn guidance(
+        &mut self,
+        ui: &mut Ui,
+        s: &Snapshot,
+        p: &theme::Palette,
+        prompt: &recovery::Prompt,
+    ) {
+        ui.label(prompt.hint);
+        let now = Instant::now();
+        if let Some(at) = s
+            .retry_at
+            .filter(|at| *at > now && s.reconnect_until.is_none_or(|until| *at < until))
+        {
+            let seconds = at.saturating_duration_since(now).as_secs_f32().ceil() as u64;
+            caption(ui, p, &format!("Next attempt in {seconds}s"));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(action) = prompt.action {
+                if ui
+                    .add(primary(action.label(), p).min_size(vec2(108.0, 34.0)))
+                    .clicked()
+                    && self.settled()
+                {
+                    self.perform(s, action);
+                }
+            }
+            if s.phase != Phase::Idle {
+                if ui.button(recovery::stop_label(s)).clicked() && self.settled() {
+                    self.engine.send(Command::Disconnect);
+                }
+            } else if let Some(action) = prompt.alternative(s) {
+                if ui.button(action.label()).clicked() && self.settled() {
+                    self.perform(s, action);
+                }
+            }
+            if s.remembered
+                && !matches!(
+                    prompt.action,
+                    Some(Action::Address | Action::Network | Action::Connect)
+                )
+                && prompt.alternative(s) != Some(Action::Connect)
+                && ui
+                    .link("Manual setup")
+                    .on_hover_text(if s.phase == Phase::Idle {
+                        "Use another network or enter an address."
+                    } else {
+                        "Stop this attempt and change the connection details."
+                    })
+                    .clicked()
+                && self.settled()
+            {
+                self.perform(
+                    s,
+                    if s.saved_route.is_some_and(|link| link.listening) {
+                        Action::Network
+                    } else {
+                        Action::Connect
+                    },
+                );
+            }
+        });
+        if prompt.action == Some(Action::Guide) {
+            self.updates.guide_notice(ui, p);
         }
     }
 
     fn connect(&mut self, ip: Ipv4Addr) {
+        self.manual = false;
+        self.network_first = false;
         self.peer = ip.to_string();
         self.remember_addresses();
         self.engine.send(Command::Connect(ip));
@@ -401,7 +580,11 @@ impl App {
             }
         });
         if disabled {
-            caption(ui, p, "Disconnect before changing the incoming network.");
+            caption(
+                ui,
+                p,
+                "End the current connection or attempt to change networks.",
+            );
         } else if selected.is_some_and(|a| a.virtual_) {
             caption(
                 ui,
@@ -412,28 +595,14 @@ impl App {
     }
 
     fn waiting(&mut self, ui: &mut Ui, s: &Snapshot, p: &theme::Palette) {
-        if s.reconnecting {
-            title(ui, "Reconnecting");
-            if let Some(at) = s.retry_at {
-                let seconds = at
-                    .saturating_duration_since(Instant::now())
-                    .as_secs_f32()
-                    .ceil() as u64;
-                ui.label(format!("Next attempt in {seconds}s"));
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            } else {
-                ui.label("Waiting for your paired computer on the local network.");
-            }
-        } else if s.phase == Phase::Listening {
-            title(ui, "Visible nearby");
-            ui.label("Choose this computer on the other screen. If it doesn’t appear, use Manual setup there.");
-        } else if s.phase == Phase::Approved {
-            title(ui, "Waiting for approval");
-            ui.label("Confirm the matching code on the other computer.");
+        let prompt = self.prompt(s);
+        if s.remembered {
+            caption(ui, p, "Paired computer");
+            title(ui, paired_name(s));
         } else {
-            title(ui, "Connecting…");
-            ui.label("Leave Switchboard open on both screens.");
+            title(ui, prompt.reason);
         }
+        self.guidance(ui, s, p, &prompt);
         if let Some(link) = s.active_link.filter(|l| l.listening) {
             ui.add_space(6.0);
             heading(ui, "This computer’s address");
@@ -449,33 +618,14 @@ impl App {
                 }
             });
         }
-        ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            if s.reconnecting {
-                if ui
-                    .add_enabled(s.retry_at.is_some(), primary("Retry now", p))
-                    .clicked()
-                    && self.settled()
-                {
-                    self.engine.send(Command::RetryNow);
-                }
-                if ui.button("Change network").clicked() && self.settled() {
-                    self.manual = true;
-                    self.engine.send(Command::Disconnect);
-                }
-            }
-            let cancel = match s.phase {
-                _ if s.reconnecting => "Disconnect",
-                Phase::Listening => "Stop waiting",
-                _ => "Cancel",
-            };
-            if ui.button(cancel).clicked() && self.settled() {
-                self.engine.send(Command::Disconnect);
-            }
-        });
-        if s.phase == Phase::Listening {
-            self.firewall_card(ui, p, false);
-        }
+    }
+}
+
+pub(super) fn paired_name(s: &Snapshot) -> &str {
+    if s.peer_name.is_empty() {
+        "Other computer"
+    } else {
+        &s.peer_name
     }
 }
 

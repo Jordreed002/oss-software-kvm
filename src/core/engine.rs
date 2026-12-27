@@ -6,7 +6,11 @@
 //! the engine handles events strictly in order without locks on the hot path.
 
 mod connection;
+mod layouts;
 mod sharing;
+
+pub use super::settings::presets::{valid_layout_name, MAX_LAYOUT_NAME, MAX_LAYOUT_PRESETS};
+pub use layouts::{InterruptedLayout, LayoutPreset};
 
 use super::{
     arrangement::{self, contains, inward, Machine, Seam, Side},
@@ -53,8 +57,7 @@ const DIFFERENT: &str =
     "That address belongs to a different computer. Check the pairing on both screens.";
 pub(crate) const INCOMPATIBLE: &str =
     "The other computer runs an incompatible version. Update both.";
-const REFUSED: &str =
-    "The other computer isn't waiting for a connection. Choose Make visible there, then try again.";
+const REFUSED: &str = "The other computer refused the connection.";
 const NO_ANSWER: &str = "The other computer didn't answer. Check that both are on the same network and that its firewall allows Switchboard.";
 const UNREACHABLE: &str =
     "This computer can't reach that address. Check that both computers are on the same network.";
@@ -94,6 +97,19 @@ pub enum Phase {
     Receiving(Inputs),
 }
 
+/// Current, actionable connection problem. Distinct from the last interruption
+/// retained for diagnostics after a connection is restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    Network,
+    Unanswered,
+    WaitExpired,
+    AddressChanged,
+    PortBusy,
+    DifferentPeer,
+    Incompatible,
+}
+
 /// What the UI shows. Replaced wholesale on every change.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -103,12 +119,21 @@ pub struct Snapshot {
     pub local: Machine,
     pub peer: Option<Machine>,
     pub doc: Option<Doc>,
+    pub layout_presets: Vec<LayoutPreset>,
+    pub suggested_layout: Option<String>,
+    pub layout_epoch: u64,
+    pub layouts_available: bool,
+    pub interrupted_layout: Option<InterruptedLayout>,
     pub seams: Vec<Seam>,
     pub nearby: Vec<Nearby>,
     pub addresses: Vec<Address>,
     pub discovery_available: bool,
     pub active_link: Option<Link>,
+    pub saved_route: Option<Link>,
     pub reconnecting: bool,
+    /// Deadline for an explicit reconnect or a private manual wait.
+    pub reconnect_until: Option<Instant>,
+    pub recovery: Option<Recovery>,
     pub retry_at: Option<Instant>,
     pub failed_tries: u32,
     pub last_failure: Option<&'static str>,
@@ -150,9 +175,25 @@ pub struct Snapshot {
     pub closing: bool,
 }
 
+impl Snapshot {
+    pub fn can_share(&self) -> bool {
+        self.phase == Phase::Ready
+            && !self.arranging
+            && !self.local_locked
+            && !self.peer_locked
+            && self.permitted
+            && !self.local.displays.is_empty()
+            && self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| !peer.displays.is_empty())
+    }
+}
+
 pub enum Command {
     Listen(Ipv4Addr),
     Connect(Ipv4Addr),
+    Reconnect,
     Disconnect,
     RetryNow,
     Forget,
@@ -175,13 +216,36 @@ pub enum Command {
     SetCloseToTray(bool),
     UiResponsive(u64),
     DismissNotice,
+    DismissLayoutNotice,
+    LayoutInterrupted {
+        peer: u64,
+        draft: Option<String>,
+    },
     UndoLayout,
     ResetLayout,
+    SaveLayout {
+        name: String,
+        epoch: u64,
+        overwrite: bool,
+    },
+    ApplyLayout {
+        name: String,
+        epoch: u64,
+    },
+    DeleteLayout {
+        name: String,
+        epoch: u64,
+    },
     SetLockTogether(bool),
     SetCrossing(Crossing),
     StayHere(bool),
     /// The user placed the peer machine on the map.
     PlacePeer(Placement),
+    /// A scroll edit, computed from one particular layout.
+    ResizePeer {
+        placement: Placement,
+        epoch: u64,
+    },
     /// The map is being dragged; pause edge crossings.
     Dragging(bool),
     Quit,
@@ -231,6 +295,19 @@ impl Handle {
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(Msg::Ui(command));
     }
+    /// A new frame may have been published since the pointer event was read.
+    /// The engine separately checks for changes pending publication.
+    pub fn commit_drag(&self, placement: Placement, epoch: u64) {
+        let latest = self.snapshot.lock().unwrap();
+        if latest.layout_epoch == epoch {
+            self.send(Command::PlacePeer(placement));
+        } else {
+            self.send(Command::LayoutInterrupted {
+                peer: placement.machine,
+                draft: None,
+            });
+        }
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot.lock().unwrap().clone()
     }
@@ -253,12 +330,20 @@ fn initial_snapshot(settings: &Settings, local: Machine) -> Snapshot {
         local,
         peer: None,
         doc: None,
+        layout_presets: Vec::new(),
+        suggested_layout: None,
+        layout_epoch: 0,
+        layouts_available: false,
+        interrupted_layout: None,
         seams: Vec::new(),
         nearby: Vec::new(),
         addresses: Vec::new(),
         discovery_available: false,
         active_link: None,
+        saved_route: settings.saved_route,
         reconnecting: false,
+        reconnect_until: None,
+        recovery: None,
         retry_at: None,
         failed_tries: 0,
         last_failure: None,
@@ -302,8 +387,13 @@ fn initial_snapshot(settings: &Settings, local: Machine) -> Snapshot {
 pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
     let (tx, rx) = mpsc::channel();
     let trusted = super::trust::load();
-    let remembered = matches!(trusted, Ok(Some(_)));
-    let settings = Settings::load(remembered);
+    // An unreadable credential is not a forgotten pairing. Preserve the
+    // saved route and layouts, but wait for an explicit action before retrying.
+    let remembered = !matches!(trusted, Ok(None));
+    let mut settings = Settings::load(remembered);
+    if trusted.is_err() {
+        settings.link = None;
+    }
     let local = Machine {
         id: settings.machine,
         name: platform::machine_name(),
@@ -312,7 +402,7 @@ pub fn start(repaint: impl Fn() + Send + 'static) -> Handle {
         os: Some(Os::current()),
     };
     let mut initial = initial_snapshot(&settings, local);
-    initial.remembered = remembered || trusted.is_err();
+    initial.remembered = remembered;
     if trusted.is_err() {
         initial.status =
             "Couldn’t read the paired computer. Check the settings folder or forget the pairing."
@@ -479,8 +569,10 @@ struct Engine {
     generation: u64,
     /// The address and role of the latest session.
     link: Option<Link>,
-    /// When to try `settings.link` again; set only without a session.
+    /// Next attempt, set only between sessions.
     retry_at: Option<Instant>,
+    /// A private manual wait or a bounded attempt using the saved route.
+    request: Option<connection::RequestWindow>,
     confirming: bool,
     approved: bool,
     pairing_clipboard: ClipboardMode,
@@ -502,6 +594,8 @@ struct Engine {
     clipboard: Clipboard,
     doc: Option<Doc>,
     undo: Option<Doc>,
+    displays_settle_at: Option<Instant>,
+    drag_epoch: u64,
     last_resize: Option<Instant>,
     seams: Vec<Seam>,
     next_lock_poll: Instant,
@@ -563,6 +657,7 @@ impl Engine {
             generation: 0,
             link: None,
             retry_at,
+            request: None,
             confirming: false,
             approved: false,
             pairing_clipboard: ClipboardMode::Off,
@@ -580,6 +675,8 @@ impl Engine {
             clipboard,
             doc: None,
             undo: None,
+            displays_settle_at: None,
+            drag_epoch: 0,
             last_resize: None,
             seams: Vec::new(),
             next_lock_poll: Instant::now() + LOCK_POLL,
@@ -671,6 +768,8 @@ impl Engine {
         let busy = !matches!(self.handoff, Handoff::None)
             || self.collision.is_some()
             || self.dragging
+            || self.request.is_some()
+            || (self.session.is_some() && !self.paired() && self.settings.link.is_none())
             || self.confirming
             || self.approved;
         if request == Request::Quit && busy {
@@ -746,10 +845,12 @@ impl Engine {
             return;
         }
         self.dirty = false;
+        self.publish_layouts();
+        let route = self.retry_route();
         let s = &mut self.snapshot;
         s.phase = match (&self.session, &self.handoff) {
             // Between attempts: show the same as during one.
-            (None, _) if self.retry_at.is_some() => match self.settings.link {
+            (None, _) if self.retry_at.is_some() => match route {
                 Some(Link {
                     listening: true, ..
                 }) => Phase::Listening,
@@ -768,7 +869,10 @@ impl Engine {
             (Some(_), _) => Phase::Connecting,
         };
         s.active_link = self.link;
-        s.reconnecting = self.settings.link.is_some() && s.connected_at.is_none();
+        s.saved_route = self.settings.saved_route;
+        s.reconnect_until = self.request.map(|r| r.until);
+        s.reconnecting = s.reconnect_until.is_some()
+            || (self.settings.link.is_some() && s.connected_at.is_none());
         s.retry_at = self.retry_at;
         s.failed_tries = self.failed_tries;
         s.can_undo = self.undo.is_some();
@@ -790,6 +894,8 @@ impl Engine {
     fn ready_status(&mut self) {
         let text = if self.peer.is_none() {
             "Exchanging displays…"
+        } else if self.missing_displays() {
+            "Waiting for displays on both computers. Input stays local."
         } else if self.screen_locked || self.locked_by_peer.is_some() {
             "Input paused while this computer is locked."
         } else if self.snapshot.peer_locked {
@@ -797,7 +903,7 @@ impl Engine {
         } else if !self.snapshot.permitted {
             platform::permission_hint()
         } else if self.dragging {
-            "Finish arranging displays or end the edge test to share input."
+            "Finish editing or previewing the layout to share input."
         } else if self.snapshot.stay_here {
             "Edge crossing is paused. Choose Share input to switch."
         } else if self.settings.inputs == Inputs::Keyboard {
@@ -815,7 +921,7 @@ impl Engine {
         };
         self.status(
             text,
-            if self.blocked_by_lock() || !self.snapshot.permitted {
+            if self.blocked_by_lock() || !self.snapshot.permitted || self.missing_displays() {
                 Tone::Attention
             } else {
                 Tone::Success
@@ -885,12 +991,12 @@ impl Engine {
                     self.begin(ip, matches!(c, Command::Listen(_)));
                 }
             }
+            Command::Reconnect => self.reconnect(),
             Command::RetryNow => {
-                if self.settings.link.is_some() && !self.paired() && !self.confirming {
-                    self.stop_attempt();
-                    self.failed_tries = 0;
+                // A delayed tray click must never tear down a live handshake.
+                if self.retry_at.is_some() && self.session.is_none() && self.retry_route().is_some()
+                {
                     self.retry_at = Some(Instant::now());
-                    self.status("Trying the paired computer again…", Tone::Info);
                 }
             }
             Command::Disconnect => {
@@ -948,9 +1054,16 @@ impl Engine {
                 self.dirty = true;
             }
             Command::SetAddresses { local, peer } => {
-                if local != self.settings.local_address || peer != self.settings.peer_address {
+                // A manual entry is a draft. Do not replace a paired address
+                // before the new destination has authenticated.
+                if self.session.is_none()
+                    && (local != self.settings.local_address
+                        || (!self.snapshot.remembered && peer != self.settings.peer_address))
+                {
                     self.settings.local_address = local;
-                    self.settings.peer_address = peer;
+                    if !self.snapshot.remembered {
+                        self.settings.peer_address = peer;
+                    }
                     self.unsaved = true;
                     self.dirty = true;
                 }
@@ -1031,9 +1144,40 @@ impl Engine {
                 self.save();
                 self.dirty = true;
             }
-            Command::PlacePeer(p) => self.place_peer(p),
+            Command::PlacePeer(p) => {
+                if self.dragging
+                    && self.drag_epoch == self.snapshot.layout_epoch
+                    && self.layouts_available()
+                {
+                    self.place_peer(p);
+                } else if self.peer.as_ref().is_some_and(|peer| peer.id == p.machine) {
+                    self.interrupt_layout(None);
+                }
+            }
+            Command::DismissLayoutNotice => {
+                self.snapshot.interrupted_layout = None;
+                self.dirty = true;
+            }
+            Command::LayoutInterrupted { peer, draft } => {
+                if self.peer.as_ref().is_some_and(|p| p.id == peer) {
+                    self.interrupt_layout(draft);
+                }
+            }
+            Command::ResizePeer { placement, epoch } => {
+                if !self.dragging && epoch == self.snapshot.layout_epoch && self.layouts_available()
+                {
+                    self.place_peer(placement);
+                }
+            }
+            Command::SaveLayout {
+                name,
+                epoch,
+                overwrite,
+            } => self.save_layout(name, epoch, overwrite),
+            Command::ApplyLayout { name, epoch } => self.apply_layout(name, epoch),
+            Command::DeleteLayout { name, epoch } => self.delete_layout(name, epoch),
             Command::UndoLayout | Command::ResetLayout => {
-                if self.paired() && matches!(self.handoff, Handoff::None) {
+                if !self.dragging && self.layouts_available() {
                     let reset = matches!(c, Command::ResetLayout);
                     let desired = if reset {
                         self.peer
@@ -1048,6 +1192,11 @@ impl Engine {
                 }
             }
             Command::Dragging(on) => {
+                if on && !self.dragging {
+                    // Capture what the map could see. An edit from the peer
+                    // may already be queued in this batch, before publication.
+                    self.drag_epoch = self.shared.lock().unwrap().layout_epoch;
+                }
                 self.dragging = on;
                 self.armed = false;
                 self.edge = EdgeGuard::default();
@@ -1094,6 +1243,14 @@ impl Engine {
 
     // ----------------------------------------------------------- arrangement
 
+    fn missing_displays(&self) -> bool {
+        self.local.displays.is_empty()
+            || self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.displays.is_empty())
+    }
+
     fn store_doc(&mut self) {
         if let (Some(doc), Some(peer)) = (&self.doc, &self.peer) {
             self.settings.layouts.insert(peer.id, doc.clone());
@@ -1102,6 +1259,7 @@ impl Engine {
     }
 
     fn recompute(&mut self) {
+        self.invalidate_layouts();
         self.seams = match (&self.doc, &self.peer) {
             (Some(doc), Some(peer)) => arrangement::seams(doc, &self.local, peer),
             _ => Vec::new(),
@@ -1180,9 +1338,8 @@ impl Engine {
         }
     }
 
-    fn displays_changed(&mut self, displays: Vec<Display>) -> Result<(), &'static str> {
-        self.undo = None;
-        self.local.displays = displays;
+    /// A peer edit may race a handoff. Release input using the old seams.
+    fn return_input_for_layout(&mut self) -> Result<(), &'static str> {
         if !matches!(self.handoff, Handoff::None) {
             self.stop_handoff()?;
             self.status(
@@ -1190,10 +1347,22 @@ impl Engine {
                 Tone::Attention,
             );
         }
+        Ok(())
+    }
+
+    fn displays_changed(&mut self, displays: Vec<Display>) -> Result<(), &'static str> {
+        self.return_input_for_layout()?;
+        self.undo = None;
+        self.local.displays = displays;
+        self.layout_displays_changed();
         if self.paired() {
             self.send(Message::Displays(self.local.displays.clone()))?;
         }
-        self.settle(false)
+        self.settle(false)?;
+        if self.paired() {
+            self.ready_status();
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------- incoming
@@ -1247,23 +1416,45 @@ impl Engine {
                     .unwrap_or_else(|| arrangement::initial_doc(&self.local, &peer, self.local.id));
                 self.peer = Some(peer);
                 self.doc = Some(doc);
+                self.layout_displays_changed();
                 self.settle(true)?;
                 self.ready_status();
             }
             Message::Displays(displays) => {
+                if !self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|peer| layouts::displays_differ(&peer.displays, &displays))
+                {
+                    return Ok(());
+                }
+                self.return_input_for_layout()?;
                 self.undo = None;
                 if let Some(peer) = self.peer.as_mut() {
                     peer.displays = displays;
                 }
+                self.layout_displays_changed();
                 self.settle(false)?;
+                self.ready_status();
             }
             Message::Layout(doc) => {
                 if self.doc.as_ref().is_none_or(|d| doc.newer_than(d)) {
+                    let sharing = !matches!(self.handoff, Handoff::None);
+                    if sharing
+                        && self.doc.as_ref().is_none_or(|current| {
+                            current
+                                .placements
+                                .iter()
+                                .any(|p| doc.placement(p.machine) != Some(p))
+                        })
+                    {
+                        self.return_input_for_layout()?;
+                    }
                     self.undo = None;
                     self.last_resize = None;
                     self.doc = Some(doc);
                     self.settle(false)?;
-                    if matches!(self.handoff, Handoff::None) && self.paired() {
+                    if !sharing && self.paired() {
                         self.ready_status();
                     }
                 }
@@ -1285,7 +1476,7 @@ impl Engine {
                 if matches!(&self.handoff, Handoff::Sending(h) if h.id == id) {
                     self.stop_handoff()?;
                     self.status(
-                        "The other computer can't accept input yet. Allow Switchboard there, then try again.",
+                        "The other computer can’t accept input. Check its layout editor, lock screen and input permissions.",
                         Tone::Attention,
                     );
                 }
@@ -1392,7 +1583,7 @@ impl Engine {
             return Ok(());
         }
         self.poll_lock()?;
-        if self.blocked_by_lock() {
+        if self.blocked_by_lock() || self.dragging || self.missing_displays() {
             self.send(Message::Denied { id })?;
             self.ready_status();
             return Ok(());
@@ -1411,6 +1602,7 @@ impl Engine {
         if inputs.mouse() && at.is_some() {
             self.platform.warp(start);
         }
+        self.invalidate_layouts();
         self.handoff = Handoff::Receiving(Receiving {
             id,
             inputs,
@@ -1687,7 +1879,11 @@ impl Engine {
         origin: Option<(i32, i32)>,
     ) -> Result<(), &'static str> {
         self.poll_lock()?;
-        if self.blocked_by_lock() || self.dragging || !self.snapshot.permitted {
+        if self.blocked_by_lock()
+            || self.dragging
+            || !self.snapshot.permitted
+            || self.missing_displays()
+        {
             self.ready_status();
             return Ok(());
         }
@@ -1710,6 +1906,7 @@ impl Engine {
         }
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
+        self.invalidate_layouts();
         self.handoff = Handoff::Sending(Sending {
             id,
             inputs,
@@ -1843,20 +2040,12 @@ impl Engine {
                 self.end_handoff_locally();
             }
         }
-        self.poll_edges()?;
-        if matches!(self.handoff, Handoff::None) {
-            self.awake_at = None;
-        } else if self
-            .awake_at
-            .is_none_or(|t| now.duration_since(t) >= KEEP_AWAKE)
-        {
-            self.platform.user_active();
-            self.awake_at = Some(now);
-        }
         if now >= self.next_display_poll {
             self.next_display_poll = now + DISPLAY_POLL;
             let displays = self.platform.displays();
-            if displays != self.local.displays && !displays.is_empty() {
+            // Publish an empty group once, so the peer also suspends input
+            // and cannot save our last-known monitors as a current setup.
+            if layouts::displays_differ(&self.local.displays, &displays) {
                 self.displays_changed(displays)?;
             }
             let edges = self.platform.supports_edges();
@@ -1897,6 +2086,21 @@ impl Engine {
                 self.dirty = true;
             }
         }
+        if self.displays_settle_at.is_some_and(|due| now >= due) {
+            self.displays_settle_at = None;
+            self.dirty = true;
+        }
+        // Process a pending display change before using the crossing map.
+        self.poll_edges()?;
+        if matches!(self.handoff, Handoff::None) {
+            self.awake_at = None;
+        } else if self
+            .awake_at
+            .is_none_or(|t| now.duration_since(t) >= KEEP_AWAKE)
+        {
+            self.platform.user_active();
+            self.awake_at = Some(now);
+        }
         if !self.paired() && now >= self.next_discovery {
             self.next_discovery = now + Duration::from_millis(150);
             let nearby = self
@@ -1910,7 +2114,9 @@ impl Engine {
                 self.dirty = true;
             }
         }
-        if self.session.is_none() && self.retry_at.is_some_and(|t| t <= now) {
+        if self.request.is_some_and(|r| now >= r.until) {
+            self.expire_reconnect();
+        } else if self.session.is_none() && self.retry_at.is_some_and(|t| t <= now) {
             self.retry(now);
         }
         if self.paired() && self.peer_features & FEATURE_DIAGNOSTICS != 0 && now >= self.next_probe

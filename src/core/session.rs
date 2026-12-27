@@ -366,8 +366,12 @@ fn run(
         remember,
     } = handshake;
     drop(known);
+    // Even a trusted handshake can finish after the listening window closed.
+    if until.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     if let Some(code) = sas {
-        if intent != Intent::Pair || until.is_some_and(|deadline| Instant::now() > deadline) {
+        if intent != Intent::Pair {
             return Err(io::ErrorKind::TimedOut.into());
         }
         sink(NetEvent::Confirm(code));

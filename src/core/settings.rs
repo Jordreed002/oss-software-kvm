@@ -1,6 +1,8 @@
 //! Per-user preferences and saved arrangements, stored as plain `key value`
 //! lines in the Switchboard folder next to the pairing secret.
 
+pub(super) mod presets;
+
 use super::clipboard::ClipboardMode;
 use super::proto::{Doc, Inputs, Placement};
 use super::trust;
@@ -22,6 +24,29 @@ pub struct Link {
     pub ip: Ipv4Addr,
 }
 
+impl Link {
+    fn parse(role: &str, address: &str) -> Option<Self> {
+        let listening = match role {
+            "listen" => true,
+            "connect" => false,
+            _ => return None,
+        };
+        let ip = address
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|ip| ip.is_private())?;
+        Some(Self { listening, ip })
+    }
+
+    fn role(self) -> &'static str {
+        if self.listening {
+            "listen"
+        } else {
+            "connect"
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub machine: u64,
@@ -29,10 +54,14 @@ pub struct Settings {
     pub speed: f64,
     pub peer_address: String,
     pub local_address: String,
-    /// Set while connected, until the user disconnects.
+    /// Automatic retry intent, cleared immediately on Disconnect.
     pub link: Option<Link>,
+    /// Last authenticated route. Only an explicit Reconnect can use it by itself.
+    pub saved_route: Option<Link>,
     /// Saved arrangement per peer machine id.
     pub layouts: BTreeMap<u64, Doc>,
+    /// Explicit local snapshots, separate from the last shared document.
+    pub(super) presets: presets::Presets,
     /// Window appearance: follow the OS, or always light or dark.
     pub theme: Theme,
     /// List VPN and virtual network addresses too.
@@ -45,7 +74,7 @@ pub struct Settings {
     pub hotkey: Option<u8>,
     /// Name of the last authenticated computer, never taken from a beacon.
     pub peer_name: String,
-    /// The adapter a listener last used. Only a hint after DHCP changes.
+    /// Last authenticated listening adapter. A new network needs an explicit choice.
     pub adapter: String,
     /// No destination when the existing file was unreadable. Don't replace it with defaults.
     directory: Option<PathBuf>,
@@ -107,7 +136,9 @@ impl Default for Settings {
             peer_address: String::new(),
             local_address: String::new(),
             link: None,
+            saved_route: None,
             layouts: BTreeMap::new(),
+            presets: BTreeMap::new(),
             theme: Theme::System,
             all_networks: false,
             clipboard: ClipboardMode::Off,
@@ -171,6 +202,13 @@ impl Settings {
                 s.parse(&text);
                 if !remembered {
                     s.clear_pair();
+                } else {
+                    // Pre-upgrade listen/connect records came from a successful
+                    // session. A manually typed "peer" value conveys no role.
+                    s.saved_route = s.link.or(s.saved_route);
+                    if let Some(route) = s.saved_route.filter(|route| !route.listening) {
+                        s.peer_address = route.ip.to_string();
+                    }
                 }
                 if !text.lines().any(|line| {
                     line.strip_prefix("machine ")
@@ -198,11 +236,15 @@ impl Settings {
     }
 
     pub fn clear_pair(&mut self) {
+        self.layouts.clear();
+        self.presets.clear();
         self.clipboard = ClipboardMode::Off;
         self.lock_together = false;
         self.peer_address.clear();
         self.peer_name.clear();
         self.link = None;
+        self.saved_route = None;
+        self.adapter.clear();
     }
 
     fn parse(&mut self, text: &str) {
@@ -251,12 +293,13 @@ impl Settings {
                         .unwrap_or_default()
                 }
                 "local" => s.local_address = value.to_owned(),
-                "listen" | "connect" => {
-                    s.link = value.parse().ok().map(|ip| Link {
-                        listening: key == "listen",
-                        ip,
-                    });
+                "listen" | "connect" => s.link = Link::parse(key, value),
+                "route" => {
+                    s.saved_route = value
+                        .split_once(' ')
+                        .and_then(|(role, ip)| Link::parse(role, ip));
                 }
+                "preset" => presets::read(&mut s.presets, value),
                 "layout" => {
                     if let Some((peer, doc)) = value.split_once(' ') {
                         if let (Ok(peer), Some(doc)) = (peer.parse(), parse_doc(doc)) {
@@ -311,10 +354,14 @@ impl Settings {
         if self.all_networks {
             text.push_str("networks all\n");
         }
+        // Older builds read only the active record. Rolling back while
+        // disconnected must leave automatic retries off.
         if let Some(link) = self.link {
-            let role = if link.listening { "listen" } else { "connect" };
-            text.push_str(&format!("{role} {}\n", link.ip));
+            text.push_str(&format!("{} {}\n", link.role(), link.ip));
+        } else if let Some(route) = self.saved_route {
+            text.push_str(&format!("route {} {}\n", route.role(), route.ip));
         }
+        presets::write(&self.presets, &mut text);
         for (peer, doc) in &self.layouts {
             text.push_str(&format!("layout {peer} {} {}", doc.version, doc.author));
             for p in &doc.placements {
