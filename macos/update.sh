@@ -374,13 +374,13 @@ restore_app() {
 }
 
 install_build() {
-    local commit=$1 short=${1:0:7}
+    local commit=$1 short=${1:0:7} running
     valid_stage "$commit" || return 0
     current_head "$commit" || { say "Staged $short is waiting for clean, matching main."; return; }
     # An explicit retry has produced a verified stage. If the screen locks
     # while it builds, the next automatic check can resume it without --now.
     if [[ -n "$now" && "$(get failed)" == "$commit" ]]; then drop failed || return 1; fi
-    installed_pid >/dev/null || { say "Staged $short is waiting for other Switchboard copies to quit."; return; }
+    running=$(installed_pid) || { say "Staged $short is waiting for other Switchboard copies to quit."; return; }
     desktop_ready || { say "Staged $short is waiting for an unlocked, awake display."; return; }
     # A missing stage before the backup move cannot be the installed candidate.
     put preparing "$commit" && put installing "$commit" || return 1
@@ -388,9 +388,16 @@ install_build() {
         drop installing && drop preparing && say "Staged $short is waiting for Switchboard to acknowledge quit and exit."
         return
     fi
-    # Quit can take several seconds. Leave the original in place and let
-    # restore_app handle the preparation journal if the desktop went away.
-    desktop_ready || { say "Installation of $short paused. Waiting for an unlocked, awake display."; return; }
+    # A lock during graceful shutdown leaves the original in place. Reopen
+    # it in the background only if it was running. Keep the preparation
+    # journal so restore_app can verify it after unlock, even if open fails.
+    if ! desktop_ready; then
+        if [[ -n "$running" ]] && no_app; then
+            open -g "$app" || { say "Installation of $short paused. Waiting to reopen the previous app."; return; }
+        fi
+        say "Installation of $short paused. Waiting for an unlocked, awake display."
+        return
+    fi
     if ! { current_head "$commit" && valid_stage "$commit" && no_app &&
         { [[ ! -d "$app" ]] || { rm -rf -- "$old" && mv "$app" "$old"; }; } &&
         drop preparing && no_app && mv "$staged" "$app"; }; then
