@@ -51,6 +51,34 @@ no_app() {
     local current
     current=$(installed_pid) && [[ -z "$current" ]]
 }
+
+# A launchd check can run behind loginwindow. The app's health reply needs
+# a responsive UI and a display. An unavailable desktop is inconclusive.
+desktop_ready() {
+    local locked ready
+    locked=$(/usr/sbin/ioreg -a -n Root -d1 | /usr/bin/plutil -extract IOConsoleLocked raw -) || return 1
+    [[ "$locked" == false ]] || return 1
+    ready=$(/usr/bin/osascript -l JavaScript - "$UID" 2>/dev/null <<'JXA'
+ObjC.import('CoreGraphics')
+ObjC.import('Foundation')
+function run(argv) {
+    const session = ObjC.castRefToObject($.CGSessionCopyCurrentDictionary())
+    function value(key) {
+        const entry = session.objectForKey(key)
+        return entry.isNil() ? '' : ObjC.unwrap(entry.description)
+    }
+    const display = $.CGMainDisplayID()
+    return value('kCGSSessionUserIDKey') === argv[0] &&
+        value('kCGSSessionOnConsoleKey') === '1' &&
+        value('kCGSessionLoginDoneKey') === '1' &&
+        value('CGSSessionScreenIsLocked') !== '1' &&
+        display !== 0 && !!$.CGDisplayIsActive(display) && !$.CGDisplayIsAsleep(display)
+}
+JXA
+    ) || return 1
+    [[ "$ready" == true ]]
+}
+
 clean_main() {
     local branch dirty
     branch=$(git branch --show-current) && [[ "$branch" == main ]] &&
@@ -170,12 +198,19 @@ stop_app() {
     no_app
 }
 
-# 0 = healthy or clean exit, 1 = failed, 2 = inconclusive. Keep the clean
-# exit marker in place through both the observation period and the UI check.
+# 0 = healthy or clean exit, 1 = failed, 2 = inconclusive, 3 = desktop
+# unavailable. Keep the exit marker through observation and the UI check.
 works() {
     local pid alive current result=0
+    desktop_ready || return 3
     pid=$(installed_pid) || return 2
-    [[ -n "$pid" ]] || pid=$(launch) || return $?
+    if [[ -z "$pid" ]]; then
+        pid=$(launch) || {
+            result=$?
+            desktop_ready || return 3
+            return "$result"
+        }
+    fi
     alive="$requests/alive.$pid"
     : > "$alive" || return 2
     if ended "$pid" 30; then
@@ -183,6 +218,8 @@ works() {
         result=1
     elif ! current=$(installed_pid) || [[ "$current" != "$pid" ]]; then
         result=2
+    elif ! desktop_ready; then
+        result=3
     else
         request check "$pid" || result=$?
         if ! kill -0 "$pid" 2>/dev/null; then
@@ -190,6 +227,14 @@ works() {
             result=1
         elif ! current=$(installed_pid) || [[ "$current" != "$pid" ]]; then
             result=2
+        elif [[ "$result" == 1 ]]; then
+            # A relock during the UI round trip is not evidence of a bad
+            # build. Leave installing and previous.app for the next check.
+            if desktop_ready; then
+                say 'Switchboard did not answer the startup check on an active desktop.'
+            else
+                result=3
+            fi
         fi
     fi
     rm -f "$alive" || return 2
@@ -227,7 +272,7 @@ repair_login() {
 # Persist rollback before moving either copy. When previous.app is gone,
 # the original is already back in place and only its health check remains.
 resume_rollback() {
-    local commit=$1 short=${1:0:7} mode
+    local commit=$1 short=${1:0:7} mode health=0
     mode=$(get rollback) && put failed "$commit" || return 1
     if [[ ! -d "$app" && ! -d "$old" ]]; then mode=first; fi
     if [[ -d "$old" || "$mode" == first ]]; then
@@ -242,7 +287,15 @@ resume_rollback() {
         fi
         mv "$old" "$app" || return 1
     fi
-    if [[ ! -d "$app" ]] || ! works; then
+    if [[ -d "$app" ]]; then
+        works || health=$?
+    else
+        health=1
+    fi
+    if [[ "$health" == 3 ]]; then
+        say "Rollback of $short is waiting for an unlocked, awake display to verify the previous app."
+        return
+    elif [[ "$health" != 0 ]]; then
         say "Recovery required after $short. Check the previous app before retrying."
         return
     fi
@@ -253,7 +306,10 @@ confirm_build() {
     local commit=$1 short=${1:0:7} mode=first
     local health=0
     works || health=$?
-    if [[ "$health" == 2 ]]; then
+    if [[ "$health" == 3 ]]; then
+        say "Verification of $short deferred. Waiting for an unlocked, awake display."
+        return
+    elif [[ "$health" == 2 ]]; then
         say "Verification of $short deferred. Waiting for a single installed copy."
         return
     fi
@@ -288,7 +344,10 @@ restore_app() {
         if [[ -d "$app" ]]; then
             local health=0
             works || health=$?
-            if [[ "$health" == 2 ]]; then
+            if [[ "$health" == 3 ]]; then
+                say 'Restored app verification deferred. Waiting for an unlocked, awake display.'
+                return
+            elif [[ "$health" == 2 ]]; then
                 say 'Restored app verification deferred. Quit other copies of Switchboard.'
                 return
             elif [[ "$health" != 0 ]]; then
@@ -318,14 +377,20 @@ install_build() {
     local commit=$1 short=${1:0:7}
     valid_stage "$commit" || return 0
     current_head "$commit" || { say "Staged $short is waiting for clean, matching main."; return; }
+    # An explicit retry has produced a verified stage. If the screen locks
+    # while it builds, the next automatic check can resume it without --now.
+    if [[ -n "$now" && "$(get failed)" == "$commit" ]]; then drop failed || return 1; fi
     installed_pid >/dev/null || { say "Staged $short is waiting for other Switchboard copies to quit."; return; }
+    desktop_ready || { say "Staged $short is waiting for an unlocked, awake display."; return; }
     # A missing stage before the backup move cannot be the installed candidate.
     put preparing "$commit" && put installing "$commit" || return 1
     if ! stop_app; then
         drop installing && drop preparing && say "Staged $short is waiting for Switchboard to acknowledge quit and exit."
         return
     fi
-    if [[ "$(get failed)" == "$commit" ]]; then drop failed || return 1; fi
+    # Quit can take several seconds. Leave the original in place and let
+    # restore_app handle the preparation journal if the desktop went away.
+    desktop_ready || { say "Installation of $short paused. Waiting for an unlocked, awake display."; return; }
     if ! { current_head "$commit" && valid_stage "$commit" && no_app &&
         { [[ ! -d "$app" ]] || { rm -rf -- "$old" && mv "$app" "$old"; }; } &&
         drop preparing && no_app && mv "$staged" "$app"; }; then

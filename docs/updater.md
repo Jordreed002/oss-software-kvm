@@ -29,6 +29,12 @@ output. Windows also writes `build.log.errors`.
   `-Now` or `--now` can interrupt sharing by asking the engine to quit
   immediately. It can retry a failed build. It still needs acknowledgment
   and exit, including during rollback.
+- On macOS, a build can finish while the screen is locked. Installation
+  waits until your desktop is active, unlocked and awake, even with
+  `--now`. If the desktop becomes unavailable during startup verification,
+  the updater keeps the backup and retries verification on a later check.
+  Unlock the Mac and leave the display awake for the next check. There is
+  no need to change permissions or remove any update files.
 
 ## After an interruption
 
